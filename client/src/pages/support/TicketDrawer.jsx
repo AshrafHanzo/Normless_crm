@@ -318,7 +318,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
             {!isNew && (
               <div className="packed-sub">
                 Raised {day(ticket.raised_on)} · {ticket.aging} day{ticket.aging === 1 ? '' : 's'}
-                {ticket.status === 'Closed' ? ` · closed ${day(ticket.resolved_on)}` : ' open'}
+                {ticket.status === 'Closed' ? ` · closed ${day(ticket.resolved_on)}` : ticket.status === 'Cancelled' ? ` · cancelled ${day(ticket.resolved_on)}` : ' open'}
                 {ticket.created_by ? ` · by ${String(ticket.created_by).split('@')[0]}` : ''}
                 {ticket.wa_conversation_id && <> · <a href={`/whatsapp?c=${ticket.wa_conversation_id}`}>Open the WhatsApp chat</a></>}
               </div>
@@ -544,7 +544,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                     status: e.target.value,
                     // Closing stamps today unless a date is already set; reopening clears it, so
                     // the clock starts again rather than staying frozen.
-                    resolved_on: e.target.value === 'Closed' ? (form.resolved_on || today()) : '',
+                    resolved_on: ['Closed', 'Cancelled'].includes(e.target.value) ? (form.resolved_on || today()) : '',
                     progress: e.target.value === 'Closed' && form.progress === 'Pending' ? 'Completed' : form.progress,
                   })}>
                   {(options.statuses || []).map(v => <option key={v} value={v}>{v}</option>)}

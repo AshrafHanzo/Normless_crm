@@ -14,7 +14,7 @@ const day = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit'
 const TABS = [
   { key: 'open', label: 'Open' },
   { key: 'top', label: 'Top priority' },
-  { key: 'closed', label: 'Closed' },
+  { key: 'closed', label: 'Closed & cancelled' },
   { key: 'all', label: 'All' },
 ]
 // What each stage looks like at a glance. Closed is quiet on purpose — the eye should land on the
@@ -191,12 +191,13 @@ export default function Support() {
               </tr></thead>
               <tbody>
                 {tickets.map(x => {
-                  const stale = x.status !== 'Closed' && x.aging > 7
+                  const done = ['Closed', 'Cancelled'].includes(x.status)
+                  const stale = !done && x.aging > 7
                   return (
                     <tr key={x.id} onClick={() => setTarget(x)} style={{ cursor: 'pointer' }}
                       className={stale ? 'support-row-stale' : undefined}>
                       <td data-label="Ticket" className="cell-primary support-nowrap">{refOf(x)}
-                        {x.priority === 'Top' && x.status !== 'Closed' && <div><span className="status-badge cancelled" title="Do this one first">Top priority</span></div>}</td>
+                        {x.priority === 'Top' && !done && <div><span className="status-badge cancelled" title="Do this one first">Top priority</span></div>}</td>
                       <td data-label="Order">
                         {x.order_number || '—'}
                         {/* Followed from the list without opening the ticket — the row click opens
@@ -231,8 +232,8 @@ export default function Support() {
                         {x.payment_status === 'Pending' && <div className="packed-sub" style={{ color: 'var(--warning)' }}>Payment pending</div>}
                       </td>
                       <td data-label="Stage">
-                        <span className={`status-badge ${x.status === 'Closed' ? 'fulfilled' : PROGRESS_CLASS[x.progress] || 'pending'}`}>
-                          {x.status === 'Closed' ? 'Closed' : x.progress || 'Pending'}
+                        <span className={`status-badge ${x.status === 'Closed' ? 'fulfilled' : x.status === 'Cancelled' ? 'cancelled' : PROGRESS_CLASS[x.progress] || 'pending'}`}>
+                          {done ? x.status : x.progress || 'Pending'}
                         </span>
                       </td>
                       <td data-label="Raised" className="support-nowrap">{day(x.raised_on)}</td>

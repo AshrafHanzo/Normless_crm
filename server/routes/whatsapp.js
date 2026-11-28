@@ -853,7 +853,7 @@ const ORDER_BILLING_NAME = `(SELECT NULLIF(TRIM(o.billing_name), '') FROM crewfi
                                      OR RIGHT(REGEXP_REPLACE(COALESCE(o.whatsapp_number, o.contact_number, ''), '\\D', '', 'g'), 10) = RIGHT(k.phone, 10))
                               ORDER BY o.sl_no DESC LIMIT 1)`;
 // A Normless chat with a support ticket still open on it.
-const HAS_OPEN_TICKET = `EXISTS (SELECT 1 FROM support_tickets t WHERE t.wa_conversation_id = c.id AND t.status <> 'Closed')`;
+const HAS_OPEN_TICKET = `EXISTS (SELECT 1 FROM support_tickets t WHERE t.wa_conversation_id = c.id AND t.status NOT IN ('Closed','Cancelled'))`;
 // Normless with the AI agent: "Needs a person" leaves out what the agent is about to answer and
 // adds what it asked the team about; "AI agent" is what it has worked on (nl-agent.inboxSql).
 const NL_BASE_WAITING = `c.status = 'open' AND c.mode = 'human' AND ${LAST_DIRECTION} = 'in' AND ${NOT_SETTLED}`;
@@ -875,7 +875,7 @@ const LIST_FIELDS = `c.id, c.status, c.mode, c.assigned_to, c.unread_count, c.la
                      l.product_interest, l.quantity,
                      NULLIF(TRIM(CONCAT(cu.first_name, ' ', cu.last_name)), '') AS customer_name,
                      ${LAST_DIRECTION} AS last_direction,
-                     (SELECT t.ref_no FROM support_tickets t WHERE t.wa_conversation_id = c.id AND t.status <> 'Closed'
+                     (SELECT t.ref_no FROM support_tickets t WHERE t.wa_conversation_id = c.id AND t.status NOT IN ('Closed','Cancelled')
                        ORDER BY t.id DESC LIMIT 1) AS open_ticket_ref,
                      -- A vendor (Purchasing) writing to us: tagged, named, and never answered by the bot.
                      (SELECT json_build_object('id', v.id, 'name', v.name) FROM vendors v WHERE v.phone IS NOT NULL AND v.phone = RIGHT(k.phone, 10) LIMIT 1) AS vendor`;

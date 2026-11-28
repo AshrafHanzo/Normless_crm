@@ -313,7 +313,8 @@ async function fetchProducts({ force = false } = {}) {
             const byId = new Map((p.images || []).map(img => [img.id, img.src]));
             // Normless keeps each product's size chart as one of its photos, named for what it
             // is (Oversized_Tshirt_Size_Chart.png, Tanks_size_chart.png). Picked out by name.
-            const chart = (p.images || []).find(img => SIZE_CHART.test(String(img.src || '').split('/').pop().split('?')[0]));
+            // Or, when the file name doesn't say so, its alt text ("Size chart") does.
+            const chart = (p.images || []).find(img => SIZE_CHART.test(String(img.src || '').split('/').pop().split('?')[0]) || SIZE_CHART.test(String(img.alt || '')));
             all.push({
                 id: p.id,
                 title: p.title,

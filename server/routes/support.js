@@ -32,13 +32,16 @@ const router = express.Router();
 const SOURCES = ['WhatsApp', 'Email', 'Instagram', 'Phone', 'Other'];
 const NATURES = [
     'Order Edits (Pre-fulfilment)', 'Return & Replacement', 'Return & Refund', 'Refund', 'Cancel & Refund', 'Reship',
+    'Store Pickup', 'Other',
 ];
 const REASONS = [
     'Size Change', 'Address update', 'Initiate Return', 'Initiate Replacement', 'Initiate Refund',
-    'Failed Shipment', 'Damaged product', 'Wrong product', 'Order Cancelled', 'Cancel & Refund', 'Hold order', 'Other',
+    'Failed Shipment', 'Damaged product', 'Wrong product', 'Order Cancelled', 'Cancel & Refund', 'Hold order', 'Legal complaint', 'Store pickup', 'Return QC', 'Other',
 ];
 const PAYMENTS = ['Paid', 'Pending', 'Not applicable'];
-const STATUSES = ['Open', 'Closed'];
+// Cancelled: the customer no longer wants it (the AI agent cancels a ticket when they say so).
+const STATUSES = ['Open', 'Closed', 'Cancelled'];
+const FINISHED = `status IN ('Closed','Cancelled')`;
 const PROGRESS = ['Pending', 'In Progress', 'Completed'];
 const ACTIONS = [
     'Return Initiated', 'Replacement Initiated', 'Reshipped', 'Size Updated', 'Address Changed',
@@ -151,9 +154,9 @@ router.get('/tickets', async (req, res) => {
         const where = [];
         const vals = [];
         const view = String(req.query.view || 'open').toLowerCase();
-        if (view === 'open') where.push(`status <> 'Closed'`);
-        else if (view === 'closed') where.push(`status = 'Closed'`);
-        else if (view === 'top') where.push(`status <> 'Closed' AND priority = 'Top'`);
+        if (view === 'open') where.push(`NOT ${FINISHED}`);
+        else if (view === 'closed') where.push(FINISHED);
+        else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top'`);
 
         for (const [col, q] of [['nature', req.query.nature], ['source', req.query.source], ['action', req.query.action]]) {
             const v = trim(q);
@@ -176,17 +179,17 @@ router.get('/tickets', async (req, res) => {
         // Top-priority tickets still open come first, whatever the sort.
         const rows = (await db.query(
             `SELECT ${FIELDS} FROM support_tickets ${clause}
-              ORDER BY (status <> 'Closed' AND priority = 'Top') DESC${t.orderBy.replace(/^\s*ORDER BY/i, ',')}
+              ORDER BY (NOT ${FINISHED} AND priority = 'Top') DESC${t.orderBy.replace(/^\s*ORDER BY/i, ',')}
               LIMIT ${t.limit} OFFSET ${t.offset}`, vals)).rows;
         const total = (await db.query(`SELECT COUNT(*)::int AS n FROM support_tickets ${clause}`, vals)).rows[0].n;
 
         // The whole desk at a glance, not just the page being looked at.
         const s = (await db.query(
-            `SELECT COUNT(*) FILTER (WHERE status <> 'Closed')::int AS open,
-                    COUNT(*) FILTER (WHERE status = 'Closed')::int AS closed,
-                    COUNT(*) FILTER (WHERE status <> 'Closed' AND ${AGING} > 7)::int AS stale,
+            `SELECT COUNT(*) FILTER (WHERE NOT ${FINISHED})::int AS open,
+                    COUNT(*) FILTER (WHERE ${FINISHED})::int AS closed,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
-                    COUNT(*) FILTER (WHERE status <> 'Closed' AND priority = 'Top')::int AS top,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top')::int AS top,
                     COUNT(*)::int AS total
                FROM support_tickets`)).rows[0];
 
@@ -203,7 +206,7 @@ router.get('/open-count', async (req, res) => {
         const r = await db.query(
             `SELECT COUNT(*)::int AS open,
                     COUNT(*) FILTER (WHERE ${AGING} > 7)::int AS stale
-               FROM support_tickets WHERE status <> 'Closed'`);
+               FROM support_tickets WHERE NOT ${FINISHED}`);
         res.json({ open: r.rows[0].open, stale: r.rows[0].stale });
     } catch (err) {
         console.error('support open-count error:', err);
@@ -314,7 +317,7 @@ router.post('/tickets', canEdit, async (req, res) => {
         // Work finished is the ticket finished. Closing was a second step nobody took, which is
         // how the spreadsheet ended up with settled requests sitting in the open list for weeks.
         if (body.progress === 'Completed' && !STATUSES.includes(trim(req.body.status))) body.status = 'Closed';
-        if (body.status === 'Closed' && !body.resolved_on) body.resolved_on = today();
+        if (['Closed', 'Cancelled'].includes(body.status) && !body.resolved_on) body.resolved_on = today();
 
         const cols = Object.keys(body);
         const ticket = await db.transaction(async (tx) => {
@@ -395,10 +398,10 @@ router.patch('/tickets/:id', canEdit, async (req, res) => {
         if (patch.progress === 'Completed' && before.progress !== 'Completed' && patch.status === undefined) {
             patch.status = 'Closed';
         }
-        if (patch.status === 'Closed' && before.status !== 'Closed' && patch.resolved_on === undefined && !before.resolved_on) {
+        if (['Closed', 'Cancelled'].includes(patch.status) && !['Closed', 'Cancelled'].includes(before.status) && patch.resolved_on === undefined && !before.resolved_on) {
             patch.resolved_on = today();
         }
-        if (patch.status && patch.status !== 'Closed' && before.status === 'Closed' && patch.resolved_on === undefined) {
+        if (patch.status === 'Open' && ['Closed', 'Cancelled'].includes(before.status) && patch.resolved_on === undefined) {
             patch.resolved_on = null;
         }
         if (!Object.keys(patch).length) return res.status(400).json({ error: 'Nothing to change' });

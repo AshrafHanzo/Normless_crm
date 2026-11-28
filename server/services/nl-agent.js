@@ -32,6 +32,7 @@ const usage = require('./ai-usage');
 const files = require('./support-files');
 const { readSettings, isOpen, clock, EXCHANGE_CENTER } = require('./nl-settings');
 const exchangeFee = require('./exchange-fee');
+const ticketTools = require('./ticket-tools');
 
 const MAX_ROUNDS = 8;          // tool rounds before it gives up and asks the team
 const HISTORY = 20;            // messages of context
@@ -67,6 +68,10 @@ const TICKET_REASONS = {
     'Failed Shipment': 'Reship',
     'Cancel & Refund': 'Cancel & Refund',               // holds the order until the team cancels it
     'Hold order': 'Order Edits (Pre-fulfilment)',        // holds the order until the team releases it
+    'Legal complaint': 'Refund',                         // a legal threat: the team calls or refunds in full
+    'Store pickup': 'Store Pickup',                      // the customer wants to collect: team checks stock, calls
+    'Return QC': 'Return & Replacement',                 // return reached us: team confirms QC, releases replacement/refund
+    'Other': 'Other',
 };
 // Reasons whose ticket also puts the order on hold, so it doesn't ship while the team decides.
 const HOLDING_REASONS = ['Cancel & Refund', 'Hold order'];
@@ -209,6 +214,11 @@ const EXCHANGE_FEE_TOOL = {
     },
 };
 
+/** A product's size chart image, for the model to read. */
+async function chartUrl(handle) {
+    try { return (await shop.productByHandle(handle))?.size_chart || null; } catch { return null; }
+}
+
 /** After a ticket is raised: top priority, and the hold its reason asks for. Returns what to tell the agent. */
 async function afterTicket(id, ref, reason, num, input) {
     const out = {};
@@ -257,8 +267,11 @@ ${AFTER_DELIVERY}- Once Delhivery has picked the parcel up from our warehouse (t
   A change within the same pincode (house or flat number, landmark, phone) can still go on an
   "Address update" ticket. The size can't change after pickup either: once it is delivered they can ask
   for a size exchange. Before pickup (no AWB yet, or an AWB not picked up), these go on a ticket as usual.
-- Their tickets are in "This chat" below with status, progress and what the team did. When a customer
-  asks about one, tell them where it stands in plain words (never quote internal notes).
+- Their tickets are below with status, what the team did, the team's note and comments. When a customer
+  asks about one, tell them every update in plain words (summarise the note and comments, don't paste
+  them). Whenever a customer asks about a ticket or tells us anything about it, also call
+  comment_on_ticket so the team sees it. If they clearly no longer want what an open ticket asks for
+  (e.g. they now want to keep an order they asked to cancel), call cancel_ticket with why.
 - When you don't know the answer, the customer asks for something only the team can decide (a refund,
   a call back, an exception), they are angry after two replies, or anything is unclear: call ask_team
   with a precise question and what you already checked, and write nothing else. Never guess.
@@ -318,6 +331,7 @@ const TOOLS = [
         },
     },
     EXCHANGE_FEE_TOOL,
+    ...ticketTools.TOOLS,
     {
         name: 'ask_team',
         description: "Ask the Normless team when you don't know or it isn't yours to decide. The customer is told we are checking; the team's answer comes back to you. Write nothing else in the same reply.",
@@ -378,10 +392,8 @@ async function contextFor(c, settings) {
     for (const o of recent) {
         try { live.push(await trackShipment(o.order)); } catch { /* the tool is still there */ }
     }
-    const tickets = (data.tickets || []).slice(0, 6).map(t => ({
-        ref: `CS-${String(t.ref_no).padStart(4, '0')}`, order: t.order_number, reason: t.reason, raised: t.raised_on,
-        status: t.status, progress: t.progress, done_by_team: t.action || null,
-    }));
+    // Everything the team recorded on their tickets: action, note and comments, so updates reach them.
+    const tickets = c.id ? await ticketTools.ticketsFor({ convId: c.id, phone: c.phone }).catch(() => []) : [];
     const fees = c.id ? await exchangeFee.forCustomer({ wa_conversation_id: c.id, orders: orders.map(o => o.order) }).catch(() => []) : [];
     return [
         `Now: ${istNow()} (India). Team hours ${clock(settings.hours.start)} to ${clock(settings.hours.end)}; the team is ${isOpen(settings.hours) ? 'online' : 'offline'} now.`,
@@ -603,6 +615,11 @@ async function think({ c, lineId, settings, task = null, turns = null, dry = fal
                 } else if (call.name === 'raise_ticket') {
                     result = dry ? { raised: 'CS-TEST', customer_told: 'yes, automatically (test: nothing raised)' }
                         : await raiseTicket(c, call.input || {}, 'ai-agent');
+                } else if (ticketTools.NAMES.includes(call.name)) {
+                    result = dry ? { ok: true, note: 'Test: nothing changed.' }
+                        : await ticketTools.run(call.name, call.input || {}, { convId: c.id, phone: c.phone }, 'WhatsApp');
+                    if (result?.cancelled) did.push(`cancelled ${result.cancelled}`);
+                    if (result?.added) did.push('added an influencer');
                 } else {
                     const sent = [];
                     result = await bot.runTool(call.name, call.input || {}, { conversation: c, dry, sent });
@@ -615,7 +632,13 @@ async function think({ c, lineId, settings, task = null, turns = null, dry = fal
             } catch (err) { result = { error: `That didn't work: ${err.message}` }; }
             const json = JSON.stringify(result);
             seen += ` ${json}`;
-            results.push({ type: 'tool_result', tool_use_id: call.id, content: json, ...(result?.error ? { is_error: true } : {}) });
+            // A size chart is a picture: the agent gets to see it, so it can read the numbers and suggest a size.
+            const chart = call.name === 'send_size_chart' && result?.sent ? await chartUrl(call.input?.handle) : null;
+            results.push({
+                type: 'tool_result', tool_use_id: call.id,
+                content: chart ? [{ type: 'text', text: json }, { type: 'image', source: { type: 'url', url: chart } }] : json,
+                ...(result?.error ? { is_error: true } : {}),
+            });
         }
         msgs.push({ role: 'user', content: results });
     }
@@ -954,4 +977,4 @@ async function tryIt(turns) {
     });
 }
 
-module.exports = { run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, mediaArrived, requestFor, createTicket, afterTicket, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };
+module.exports = { run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, mediaArrived, requestFor, createTicket, afterTicket, chartUrl, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };

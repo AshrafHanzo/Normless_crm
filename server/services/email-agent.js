@@ -18,6 +18,7 @@ const shop = require('./nl-shop');
 const bot = require('./nl-bot');
 const agent = require('./nl-agent');
 const exchangeFee = require('./exchange-fee');
+const ticketTools = require('./ticket-tools');
 const inbox = require('./email-inbox');
 const files = require('./support-files');
 const usage = require('./ai-usage');
@@ -84,7 +85,12 @@ ${agent.AFTER_DELIVERY}
   A change within the same pincode (house or flat number, landmark, phone) can still go on an
   "Address update" ticket. The size can't change after pickup either: once it is delivered they can ask
   for a size exchange. Before pickup (no AWB yet, or an AWB not picked up), these go on a ticket as usual.
-- Their tickets are in "This email" with status and what the team did. Explain where one stands in plain words.
+- Their tickets are below with status, what the team did, the team's note and comments. When they ask
+  about one, give them every update in plain words (summarise the note and comments, don't paste them).
+  Whenever a customer asks about a ticket or tells us anything about it, also call comment_on_ticket so
+  the team sees it. If they clearly no longer want what an open ticket asks for, call cancel_ticket with why.
+- For sizes, call size_chart with the product handle (from search_products): you see the chart, so read
+  the numbers to suggest a size, and paste the chart link in the email.
 - When you don't know, the customer asks for something only the team can decide (a refund, an exception),
   they are angry after two replies, or anything is unclear: call ask_team with a precise question and what
   you checked, and write nothing else. Never guess.
@@ -135,6 +141,12 @@ const TOOLS = [
         },
     },
     agent.EXCHANGE_FEE_TOOL,
+    ...ticketTools.TOOLS,
+    {
+        name: 'size_chart',
+        description: "One product's size chart (from Shopify): returns its link to paste in the email, and shows you the chart so you can read the measurements.",
+        input_schema: { type: 'object', properties: { handle: { type: 'string' } }, required: ['handle'] },
+    },
     {
         name: 'ask_team',
         description: "Ask the Normless team when you don't know or it isn't yours to decide. Write nothing else.",
@@ -166,12 +178,7 @@ async function contextFor(thread, settings) {
     for (const o of orders.filter(x => x.state !== 'Cancelled' && Date.now() - new Date(x.placed || 0).getTime() < 45 * 86400000).slice(0, 2)) {
         try { live.push(await agent.trackShipment(o.order)); } catch { /* the tool is there */ }
     }
-    const tickets = (await db.query(
-        `SELECT ref_no, order_number, reason, status, progress, action, TO_CHAR(raised_on,'YYYY-MM-DD') AS raised
-           FROM support_tickets
-          WHERE email_thread_id = $1 OR LOWER(customer_email) = $2 OR order_number = ANY($3)
-          ORDER BY id DESC LIMIT 6`, [thread.id, thread.customer_email, orders.map(o => o.order)])).rows
-        .map(t => ({ ref: `CS-${String(t.ref_no).padStart(4, '0')}`, order: t.order_number, reason: t.reason, raised: t.raised, status: t.status, progress: t.progress, done_by_team: t.action || null }));
+    const tickets = await ticketTools.ticketsFor({ threadId: thread.id, email: thread.customer_email, orders: orders.map(o => o.order) }).catch(() => []);
     // The same customer often writes several separate emails: what was said in the others counts.
     const others = (await db.query(
         `SELECT t.subject, m.direction, m.sender_type, LEFT(m.body, 600) AS body
@@ -308,6 +315,14 @@ async function think({ thread, lineId, settings, task }) {
                 else if (call.name === 'find_orders') result = await shop.ordersByContact(input);
                 else if (call.name === 'lookup_order') result = await shop.orderByNumber({ phone: '' }, input.order_number, { email: thread.customer_email, pincode: input.pincode });
                 else if (call.name === 'raise_ticket') { result = await raiseTicket(thread, input); if (result.raised) did.push(`ticket ${result.raised}`); }
+                else if (ticketTools.NAMES.includes(call.name)) {
+                    result = await ticketTools.run(call.name, input, { threadId: thread.id, email: thread.customer_email }, 'email');
+                    if (result?.cancelled) did.push(`cancelled ${result.cancelled}`);
+                    if (result?.added) did.push('added an influencer');
+                } else if (call.name === 'size_chart') {
+                    const url = await agent.chartUrl(input.handle);
+                    result = url ? { size_chart: url } : { error: 'This product has no size chart on Shopify; ask_team for the measurements.' };
+                }
                 else if (call.name === 'exchange_fee_link') {
                     const phone = (await db.query(`SELECT customer_phone FROM packed_orders WHERE order_number = $1 AND customer_phone IS NOT NULL LIMIT 1`,
                         [`#${String(input.order_number || '').match(/\d{3,}/)?.[0] || ''}`])).rows[0]?.customer_phone || null;
@@ -318,7 +333,12 @@ async function think({ thread, lineId, settings, task }) {
             } catch (err) { result = { error: `That didn't work: ${err.message}` }; }
             const json = JSON.stringify(result);
             seen += ` ${json}`;
-            results.push({ type: 'tool_result', tool_use_id: call.id, content: json, ...(result?.error ? { is_error: true } : {}) });
+            // The size chart is a picture the agent gets to see, so it can read the measurements.
+            results.push({
+                type: 'tool_result', tool_use_id: call.id,
+                content: call.name === 'size_chart' && result?.size_chart ? [{ type: 'text', text: json }, { type: 'image', source: { type: 'url', url: result.size_chart } }] : json,
+                ...(result?.error ? { is_error: true } : {}),
+            });
         }
         msgs.push({ role: 'user', content: results });
     }
