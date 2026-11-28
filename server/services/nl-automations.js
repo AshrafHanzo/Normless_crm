@@ -43,6 +43,7 @@ const EVENTS = [
     { key: 'ticket_raised', group: 'order', label: 'Support ticket raised', hint: 'When a support ticket is raised: the ticket number and what it is about. Inside the 24-hour window it goes as a plain message; outside it, as this template. On unless switched off.', links: ['store'] },
     { key: 'cod_confirm', group: 'cod', label: 'COD confirmation', hint: 'Asks a COD customer to confirm or cancel before it ships.', links: ['order', 'store'] },
     { key: 'fulfilled', group: 'fulfillment', label: 'Shipped with tracking', hint: 'When an order is fulfilled with a tracking number.', links: ['tracking', 'order', 'store'] },
+    { key: 'picked_up', group: 'fulfillment', label: 'Picked up from our warehouse', hint: 'When Delhivery picks the parcel up from our warehouse (the CRM’s own Delhivery tracking), so the customer knows it has left us.', links: ['tracking', 'store'] },
     { key: 'out_for_delivery', group: 'fulfillment', label: 'Out for delivery', hint: 'When the courier marks the parcel out for delivery (Delhivery’s tracking, as Shopify has it).', links: ['tracking', 'order', 'store'] },
     { key: 'delivered', group: 'fulfillment', label: 'Delivered', hint: 'When the courier marks the parcel delivered.', links: ['order', 'store', 'tracking'] },
     { key: 'refund', group: 'payment', label: 'Refund issued', hint: 'When a refund is made in Shopify.', links: ['order', 'store'] },
@@ -920,7 +921,29 @@ async function sendTrackingUpdate(shopifyOrderId, awb) {
         { label: o.name, force: true });
 }
 
+/**
+ * Delhivery picked a parcel up from our warehouse (seen in the CRM's own tracking): tell the
+ * customer it has left us. Once per AWB; Shopify orders only.
+ */
+async function pickedUp(s) {
+    const line = lines.get('normless');
+    if (!line?.id || !s?.awb || !s.order_number) return null;
+    const o = (await db.query(
+        `SELECT o.order_number, o.phones, c.first_name, c.last_name, c.phone
+           FROM orders o LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id WHERE o.order_number = $1`, [s.order_number])).rows[0];
+    if (!o) return null;
+    const phone = wa.normalisePhone(s.consignee_phone || o.phone || (o.phones || [])[0]);
+    const tracking = `https://www.delhivery.com/track-v2/package/${encodeURIComponent(s.awb)}`;
+    return fire(line.id, 'picked_up', s.awb, {
+        phone, name: [o.first_name, o.last_name].filter(Boolean).join(' ') || s.consignee_name || null,
+        first_name: firstNameOf(o.first_name, String(s.consignee_name || '').split(' ')[0]),
+        order_number: o.order_number, tracking_number: s.awb, courier: 'Delhivery', store_name: STORE_NAME, itemList: [],
+        urls: { tracking, order: tracking, store: STORE },
+    }, { label: o.order_number });
+}
+
 module.exports = {
+    pickedUp,
     ticketUpdated,
     sendTrackingUpdate,
     EVENTS, config, saveEvents, fire, onAbandoned, onText, onOptOut, cartTick, orderTick, shipmentTick, orderEvents, onReply, recent, cartStats,

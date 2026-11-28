@@ -130,6 +130,11 @@ const SET = [
         vars: ['first_name', 'order_number', 'courier', 'tracking_number'], link: { text: 'Track my order', source: 'tracking' },
     },
     {
+        event: 'picked_up', name: 'nlcrm_order_picked_up', category: 'UTILITY', image: false,
+        body: 'Hi {{1}}, your Normless order {{2}} has been picked up from our warehouse by Delhivery 📦\n\nTracking number: {{3}}\nDelivery usually takes 5–7 days, depending on your location.\n\nTap below to follow your parcel.',
+        vars: ['first_name', 'order_number', 'tracking_number'], link: { text: 'Track my order', source: 'tracking' },
+    },
+    {
         event: 'out_for_delivery', name: 'nlcrm_out_for_delivery', category: 'UTILITY', image: true,
         body: 'Hi {{1}}, your Normless order {{2}} is out for delivery today 🚚\n\nPlease keep your phone handy so the courier can reach you.',
         vars: ['first_name', 'order_number'], link: { text: 'Track my order', source: 'tracking' },

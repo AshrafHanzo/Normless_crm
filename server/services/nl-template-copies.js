@@ -215,6 +215,7 @@ const PREFERRED = {
     cod_confirm: ['nlcrm_cod_confirm', 'newcodorderwithcancel'],
     order_cancelled: ['nlcrm_order_cancelled', 'ordercancelled'],
     fulfilled: ['nl_orderdispatchedwithimage', 'nl_orderdispatched', 'nl_orderfulfilledwithimage', 'nl_orderfulfilled', 'nlcrm_order_shipped'],
+    picked_up: ['nlcrm_order_picked_up'],
     out_for_delivery: ['nlcrm_out_for_delivery'],
     delivered: ['nlcrm_order_delivered'],
     refund: ['nlcrm_refund_issued', 'refundconfirmation'],

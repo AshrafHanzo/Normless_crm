@@ -303,6 +303,7 @@ async function applyTracking(S, { createdVia = 'portal' } = {}) {
                     last_tracked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
               WHERE awb = $1 RETURNING *`,
             [t.awb, ...vals, cancelKind, cancelledAt, t.payment_mode]);
+        pickupNews(r.rows[0], prev);
         return { row: r.rows[0], was: prev };
     }
     const orderNumber = orderOf(t.delhivery_order);
@@ -313,7 +314,20 @@ async function applyTracking(S, { createdVia = 'portal' } = {}) {
         `INSERT INTO shipments (${ins.join(', ')}) VALUES (${ins.map((_, i) => `$${i + 1}`).join(', ')})
          ON CONFLICT (awb) DO NOTHING RETURNING *`, vals);
     if (r.rows[0]) await linkRemake(r.rows[0]);
+    pickupNews(r.rows[0], null);
     return { row: r.rows[0], was: null };
+}
+
+/**
+ * A parcel to a customer that tracking shows picked up for the first time: they get the "picked up
+ * from our warehouse" WhatsApp (if that automation is on). Only pickups from the last two days, so
+ * catching up on old parcels never messages anyone. Not awaited; never throws.
+ */
+function pickupNews(row, prev) {
+    if (!row?.picked_up_at || prev?.picked_up_at) return;
+    if ((row.direction || 'forward') !== 'forward' || (row.source || 'shopify') === 'manual' || !row.order_number) return;
+    if (Date.now() - new Date(row.picked_up_at).getTime() > 2 * 86400000) return;
+    require('./nl-automations').pickedUp(row).catch(err => console.error('picked-up message:', err.message));
 }
 
 /* ───────────────────────────── alerts ───────────────────────────── */
