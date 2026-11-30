@@ -209,11 +209,12 @@ function BroadcastDrawer({ id, onClose, onChanged, onEdit, canSend }) {
           </div>
         )}
         {b && canSend && (
-          <div className="drawer-footer">
+          <div className="drawer-footer wmk-footer">
             {b.status === 'draft' && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => onEdit(b)}><Icon name="edit" size={13} /> Edit</button>}
             {['draft', 'paused'].includes(b.status) && left > 0 && (
               <span className="wmk-batch">
-                <input type="number" min={1} max={left} aria-label="Batch size" value={batch} onChange={e => setBatch(e.target.value)} />
+                <label htmlFor="wmk-batch-size">Send in batches of</label>
+                <input id="wmk-batch-size" type="number" min={1} max={left} aria-label="Batch size" value={batch} onChange={e => setBatch(e.target.value)} />
                 <button type="button" className="btn btn-secondary" disabled={busy || !(Number(batch) > 0)} onClick={() => act('start', Number(batch))}>Send batch</button>
               </span>
             )}

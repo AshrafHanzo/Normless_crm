@@ -4842,5 +4842,9 @@ p.wdb-sub { margin: 0; }
 .wmk-quality { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-secondary); }
 .wmk-quality > div { display: flex; flex-direction: column; gap: 4px; }
 .wmk-quality p { grid-column: 1 / -1; margin: 0; }
-.wmk-batch { display: inline-flex; gap: 6px; align-items: center; }
+/* Four actions don't fit one line: the batch row sits on top, the rest wrap under it. */
+.drawer-footer.wmk-footer { flex-wrap: wrap; }
+.wmk-batch { display: flex; flex-basis: 100%; order: -1; gap: 10px; align-items: center; }
+.wmk-batch label { font-size: 13px; color: var(--text-secondary); white-space: nowrap; }
 .wmk-batch input { width: 88px; }
+.drawer-footer .wmk-batch .btn { flex: 1; }

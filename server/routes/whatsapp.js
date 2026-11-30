@@ -682,7 +682,7 @@ router.use(async (req, res, next) => {
  * until then these answer 404 there rather than acting on a Normless chat with Crewfit's tools.
  */
 const CREWFIT_ONLY = [
-    /^\/leads\//, /^\/statuses$/, /^\/catalogue(-pdf)?$/, /^\/orders\//, /^\/flows/, /^\/admin(\/|$)/,
+    /^\/leads\//, /^\/statuses$/, /^\/catalogue(-pdf)?$/, /^\/orders\//, /^\/flows/, /^\/admin(?!\/costs$)(\/|$)/, // costs covers both numbers
     /^\/settings$/, /^\/conversations\/\d+\/(product|orders|catalogue-pdf|billing|payment-qr|quotes|mockups|samples)(\/|$)/,
 ];
 router.use((req, res, next) => {
