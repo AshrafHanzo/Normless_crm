@@ -1279,6 +1279,12 @@ router.post('/marketing/test', settingsOnly, async (req, res) => {
     } catch (err) { mkError(res, err, 'Could not send the test'); }
 });
 
+/** The number's quality rating and messaging limit, live from Meta. */
+router.get('/marketing/health', async (req, res) => {
+    try { res.json({ health: await marketing.health() }); }
+    catch (err) { mkError(res, err, 'Could not read the number’s quality rating'); }
+});
+
 router.get('/marketing/test/:wamid', async (req, res) => {
     try { res.json({ test: await marketing.testStatus(req.waLine, req.params.wamid) }); }
     catch (err) { mkError(res, err, 'Could not check the test'); }
@@ -1305,7 +1311,9 @@ router.get('/marketing/broadcasts/:id', async (req, res) => {
 router.post('/marketing/broadcasts/:id/:action', settingsOnly, async (req, res) => {
     try {
         if (!['start', 'pause', 'cancel'].includes(req.params.action)) return res.status(404).json({ error: 'No such action' });
-        const b = await marketing[req.params.action](req.waLine.id, req.params.id);
+        const b = req.params.action === 'start'
+            ? await marketing.start(req.waLine.id, req.params.id, { count: req.body?.count })
+            : await marketing[req.params.action](req.waLine.id, req.params.id);
         if (!b) return res.status(409).json({ error: 'That broadcast can’t do that now' });
         res.json({ broadcast: await marketing.report(req.waLine.id, b.id) });
     } catch (err) { mkError(res, err, 'Could not change that broadcast'); }

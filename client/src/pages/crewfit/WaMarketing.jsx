@@ -26,6 +26,7 @@ const keyOf = (t) => `${t.name}|${t.language}`
 
 const SOURCES = {
   normless: [
+    ['delivered', 'Delivered customers'],
     ['customers', 'Shopify customers'],
     ['carts', 'Abandoned carts'],
     ['chatted', 'People who have chatted on WhatsApp'],
@@ -37,6 +38,42 @@ const SOURCES = {
     ['chatted', 'People who have chatted on WhatsApp'],
     ['numbers', 'Paste numbers'],
   ],
+}
+
+const QUALITY = { GREEN: ['success', 'High'], YELLOW: ['pending', 'Medium'], RED: ['error', 'Low'] }
+const tierText = (t) => {
+  const m = String(t || '').match(/^TIER_(\d+)(K?)$/)
+  if (m) return `${(Number(m[1]) * (m[2] ? 1000 : 1)).toLocaleString('en-IN')} people a day`
+  return t === 'TIER_UNLIMITED' ? 'no daily limit' : t || '—'
+}
+/** The number's quality rating and daily limit, live from Meta, with what each means for sending. */
+function QualityCard() {
+  const apiFetch = useApi()
+  const brand = useWaBrand()
+  const [h, setH] = useState(null)
+  const [err, setErr] = useState('')
+  const load = () => apiFetch(`${brand.api}/marketing/health`).then(r => { if (!r || r.error) setErr(r?.error || 'Could not read it'); else { setErr(''); setH(r.health) } })
+  useEffect(() => { load() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const q = QUALITY[h?.quality]
+  return (
+    <div className="wmk-quality">
+      <div>
+        <span className="wdb-lbl">Number quality</span>
+        {err ? <span className="was-bad">{err}</span> : !h ? <span className="was-hint">Checking with Meta…</span> : (
+          <span className="was-inline">
+            <span className={`status-badge ${q?.[0] || ''}`}>{q?.[1] || h.quality || 'Unknown'}</span>
+            <span className="was-hint">{h.phone} · can start conversations with {tierText(h.tier)}</span>
+          </span>
+        )}
+      </div>
+      <button type="button" className="mini-btn" onClick={load}>Refresh</button>
+      <p className="was-hint">
+        {h?.quality === 'RED' ? 'Low: stop sending marketing until it recovers, or Meta may restrict the number.'
+          : h?.quality === 'YELLOW' ? 'Medium: people have been blocking or reporting. Pause and wait a few days before the next batch.'
+            : 'Meta lowers this when people block or report the number. Send in batches and check it here before each one.'}
+      </p>
+    </div>
+  )
 }
 
 function Progress({ b }) {
@@ -106,11 +143,18 @@ function BroadcastDrawer({ id, onClose, onChanged, onEdit, canSend }) {
     const t = setInterval(load, 3000)
     return () => clearInterval(t)
   }, [b?.status]) // eslint-disable-line react-hooks/exhaustive-deps
-  const act = async (action) => {
-    if (action === 'start' && !await toast.confirm({ title: `Send to ${num(b.total)} people?`, message: 'Meta charges for each marketing message delivered. People who replied STOP are left out. This can be paused while it sends.', confirmLabel: 'Send now' })) return
+  const [batch, setBatch] = useState('500')
+  const left = b ? Math.max(0, (b.total || 0) - (b.sent || 0) - (b.failed || 0) - (b.skipped || 0)) : 0
+  const act = async (action, count = null) => {
+    const n = count ? Math.min(count, left) : left
+    if (action === 'start' && !await toast.confirm({
+      title: count ? `Send a batch of ${num(n)}?` : `Send to ${num(n)} people?`,
+      message: `${count ? `The next ${num(n)} on the list (most recent customers first) get it, then it pauses so you can check the quality rating. ` : ''}Meta charges for each marketing message delivered. People who replied STOP are left out. This can be paused while it sends.`,
+      confirmLabel: 'Send now',
+    })) return
     if (action === 'cancel' && !await toast.confirm({ title: 'Cancel this broadcast?', message: 'Nobody else gets it. What has gone stays gone.', confirmLabel: 'Cancel it', danger: true })) return
     setBusy(true)
-    const r = await apiFetch(`${brand.api}/marketing/broadcasts/${id}/${action}`, { method: 'POST' })
+    const r = await apiFetch(`${brand.api}/marketing/broadcasts/${id}/${action}`, { method: 'POST', body: JSON.stringify(count ? { count: n } : {}) })
     setBusy(false)
     if (!r || r.error) return toast.error(r?.error || 'Could not do that')
     setB(r.broadcast); onChanged()
@@ -136,7 +180,12 @@ function BroadcastDrawer({ id, onClose, onChanged, onEdit, canSend }) {
               <div><span className="wdb-lbl">Replied</span><b>{num(c.replied)}</b></div>
               <div><span className="wdb-lbl">Link taps</span><b>{num(c.taps)}</b></div>
               <div><span className="wdb-lbl">Not sent</span><b className={c.failed ? 'wdb-bad' : ''}>{num(c.failed)}</b><span className="wdb-sub">{num(b.skipped)} opted out since</span></div>
+              <div title="Reached by this broadcast, then replied STOP or tapped Stop promotions">
+                <span className="wdb-lbl">Stopped promotions</span><b className={c.stopped ? 'wdb-bad' : ''}>{num(c.stopped)}</b>
+                <span className="wdb-sub">{c.sent ? `${((c.stopped || 0) / c.sent * 100).toFixed(1)}% of sent` : 'after it went'}</span>
+              </div>
             </div>
+            {canSend && <QualityCard />}
             {!!b.errors?.length && (
               <div className="wmk-errors">
                 <span className="wdb-lbl">Why some weren’t sent</span>
@@ -162,7 +211,13 @@ function BroadcastDrawer({ id, onClose, onChanged, onEdit, canSend }) {
         {b && canSend && (
           <div className="drawer-footer">
             {b.status === 'draft' && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => onEdit(b)}><Icon name="edit" size={13} /> Edit</button>}
-            {['draft', 'paused'].includes(b.status) && <button type="button" className="btn btn-primary" disabled={busy} onClick={() => act('start')}>{b.status === 'paused' ? 'Carry on sending' : `Send to ${num(b.total)}`}</button>}
+            {['draft', 'paused'].includes(b.status) && left > 0 && (
+              <span className="wmk-batch">
+                <input type="number" min={1} max={left} aria-label="Batch size" value={batch} onChange={e => setBatch(e.target.value)} />
+                <button type="button" className="btn btn-secondary" disabled={busy || !(Number(batch) > 0)} onClick={() => act('start', Number(batch))}>Send batch</button>
+              </span>
+            )}
+            {['draft', 'paused'].includes(b.status) && left > 0 && <button type="button" className="btn btn-primary" disabled={busy} onClick={() => act('start')}>{b.status === 'paused' ? `Send the other ${num(left)}` : `Send to all ${num(left)}`}</button>}
             {b.status === 'sending' && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => act('pause')}>Pause</button>}
             {['draft', 'sending', 'paused'].includes(b.status) && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => act('cancel')}>Cancel broadcast</button>}
           </div>
@@ -424,6 +479,7 @@ export default function WaMarketing() {
         <p className="was-hint">Offers and news to many customers at once. Meta charges for each marketing message delivered, and may hold some back for people who get a lot of marketing. Everyone can reply STOP or tap “Stop promotions” to opt out.</p>
         {data.canSend && <button type="button" className="btn btn-primary btn-sm" disabled={!data.approved.length} onClick={() => setMaking(true)}><Icon name="plus" size={13} /> New broadcast</button>}
       </div>
+      {data.canSend && <section className="was-card"><QualityCard /></section>}
 
       <section className="was-card">
         <div className="was-card-head"><h3>Broadcasts</h3></div>

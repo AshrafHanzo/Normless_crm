@@ -4837,3 +4837,10 @@ p.wdb-sub { margin: 0; }
   border: 1px solid color-mix(in srgb, var(--primary) 45%, var(--border)); background: color-mix(in srgb, var(--primary) 8%, transparent); }
 .wa-tray-mock input { width: auto; margin: 2px 0 0; accent-color: var(--primary); }
 .wa-tray-mock b { color: var(--text-primary); font-weight: 600; }
+
+/* Broadcasts: the number's quality rating, and sending a batch. */
+.wmk-quality { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-secondary); }
+.wmk-quality > div { display: flex; flex-direction: column; gap: 4px; }
+.wmk-quality p { grid-column: 1 / -1; margin: 0; }
+.wmk-batch { display: inline-flex; gap: 6px; align-items: center; }
+.wmk-batch input { width: 88px; }

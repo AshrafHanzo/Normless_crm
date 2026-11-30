@@ -2115,6 +2115,8 @@ async function ensureWaLinesSchema() {
                 sent_at TIMESTAMPTZ
             );
             CREATE INDEX IF NOT EXISTS wa_broadcast_recipients_queue_idx ON wa_broadcast_recipients (broadcast_id, status, id);
+            -- A batch: the broadcast pauses once this many recipients have been dealt with.
+            ALTER TABLE wa_broadcasts ADD COLUMN IF NOT EXISTS batch_stop INTEGER;
             CREATE INDEX IF NOT EXISTS wa_calls_thread_idx ON wa_calls (conversation_id, id);
             -- A chat somebody has muted: no sound, no badge for them. Per person, not per chat.
             CREATE TABLE IF NOT EXISTS wa_conversation_mutes (

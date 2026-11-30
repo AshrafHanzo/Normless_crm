@@ -42,6 +42,11 @@ const TEMPLATES = {
             gaps: [['first_name', 'Meera'], ['Product', 'the AMG Petronas oversized tee']],
         },
         {
+            name: 'normless_mkt_new_instagram', label: 'New Instagram page', image: true, link: 'Follow @normless.in',
+            body: 'Hi {{1}}, a small request from all of us at Normless 🖤\n\nOur Instagram page was taken down recently, and we’re starting again from zero at @normless.in. You’ve worn Normless, and the support of customers like you means everything to a small team like ours.\n\nWould you follow us there? New drops, restocks and offers will go up there first.\n\nThank you for being part of Normless.',
+            gaps: [['first_name', 'Meera']],
+        },
+        {
             name: 'normless_mkt_thank_you', label: 'Thank-you offer', image: false, link: 'Shop now',
             body: 'Hi {{1}}, thank you for being a Normless customer! Here is {{2}} off your next order with code {{3}}, valid till {{4}}. We can’t wait to see you again.',
             gaps: [['first_name', 'Meera'], ['Discount', '10%'], ['Coupon code', 'THANKYOU10'], ['Valid till', '30 November']],
@@ -161,6 +166,44 @@ async function audience(line, a = {}) {
                FROM crewfit_orders WHERE COALESCE(whatsapp_number, contact_number, billing_mobile, '') <> '' AND COALESCE(status, '') <> 'Cancelled'
               ORDER BY RIGHT(REGEXP_REPLACE(COALESCE(whatsapp_number, contact_number, billing_mobile, ''), '\\D', '', 'g'), 10), order_date DESC`)).rows;
         people.push(...rows);
+    } else if (source === 'delivered' && line.brand === 'normless') {
+        // Customers whose every order has reached them: someone still waiting for a parcel, or whose
+        // parcel came back, is the customer most likely to report a promotional message. By phone
+        // (an order carries every number on it, last ten digits). An order is delivered when
+        // Delhivery says so; one fulfilled more than 60 days ago with no shipment on record (from
+        // before the shipping module) is taken as delivered. Left out: any order not yet delivered
+        // (cancelled ones aside), any RTO or return, any refund, and an open support ticket.
+        const rows = (await db.query(`
+            WITH o AS (
+                SELECT o.order_number, o.customer_shopify_id, o.created_at, o.cancelled_at, o.financial_status, o.fulfillment_status, p AS phone10
+                  FROM orders o, unnest(o.phones) p WHERE COALESCE(p, '') <> ''
+            ), s AS (
+                SELECT order_number,
+                       bool_or(bucket = 'delivered' AND COALESCE(direction, 'forward') = 'forward') AS delivered,
+                       bool_or(bucket IN ('rto_transit', 'rto_returned') OR bucket LIKE 'return%' OR direction = 'return') AS bad
+                  FROM shipments GROUP BY order_number
+            ), j AS (
+                SELECT o.*, COALESCE(s.delivered, false)
+                         OR (s.order_number IS NULL AND o.fulfillment_status = 'FULFILLED' AND o.created_at < NOW() - INTERVAL '60 days') AS done,
+                       COALESCE(s.bad, false) OR o.financial_status IN ('REFUNDED', 'PARTIALLY_REFUNDED') AS bad
+                  FROM o LEFT JOIN s ON s.order_number = o.order_number
+            ), per AS (
+                SELECT phone10,
+                       bool_or(cancelled_at IS NULL AND done) AS has_delivered,
+                       bool_or(cancelled_at IS NULL AND NOT done) AS has_open,
+                       bool_or(bad) AS has_bad,
+                       MAX(created_at) AS last_order,
+                       (ARRAY_AGG(customer_shopify_id ORDER BY created_at DESC))[1] AS cust
+                  FROM j GROUP BY phone10
+            )
+            SELECT per.phone10 AS phone, TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')) AS name
+              FROM per LEFT JOIN customers c ON c.shopify_id = per.cust
+             WHERE has_delivered AND NOT has_open AND NOT has_bad
+               AND NOT EXISTS (SELECT 1 FROM support_tickets t WHERE t.status = 'Open'
+                                 AND RIGHT(REGEXP_REPLACE(COALESCE(t.customer_phone, ''), '\\D', '', 'g'), 10) = per.phone10)
+             ORDER BY per.last_order DESC`)).rows;
+        // Most recent customers first: a batch goes to the people who remember the brand best.
+        people.push(...rows);
     } else if (source === 'carts' && line.brand === 'normless') {
         // Checkouts left unpaid (Razorpay's abandoned carts), optionally only those holding a
         // product. Left out: carts that became an order, and anybody who has since bought that
@@ -233,7 +276,7 @@ async function audience(line, a = {}) {
 
 const SEND_PER_TICK = 8;          // every second: well under Meta's throughput, gentle on quality
 const SHAPE = `id, line_id, name, template, language, vars, header_image, link_url, audience, status, total, sent, failed,
-               skipped, created_by, created_at, started_at, finished_at, error`;
+               skipped, created_by, created_at, started_at, finished_at, error, batch_stop`;
 const safeJson = (v, f) => { try { return typeof v === 'string' ? (JSON.parse(v || 'null') ?? f) : (v ?? f); } catch { return f; } };
 const shape = (b) => b && ({ ...b, vars: safeJson(b.vars, []), audience: safeJson(b.audience, {}) });
 
@@ -360,10 +403,16 @@ async function testStatus(line, wamid) {
           WHERE m.wamid = $1 AND c.line_id = $2`, [wamid, line.id])).rows[0] || null;
 }
 
-async function start(lineId, id) {
+/**
+ * Start (or carry on). `count`: send only this many more, then pause — a batch, so the number's
+ * quality rating can be checked before the rest go. Without it, everything left goes.
+ */
+async function start(lineId, id, { count = null } = {}) {
+    const n = Math.floor(Number(count));
     const r = await db.query(
-        `UPDATE wa_broadcasts SET status = 'sending', started_at = COALESCE(started_at, CURRENT_TIMESTAMP)
-          WHERE id = $1 AND line_id = $2 AND status IN ('draft', 'paused') RETURNING ${SHAPE}`, [id, lineId]);
+        `UPDATE wa_broadcasts SET status = 'sending', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), error = NULL,
+                batch_stop = CASE WHEN $3::int > 0 THEN (SELECT COUNT(*) FROM wa_broadcast_recipients WHERE broadcast_id = $1 AND status <> 'pending') + $3::int END
+          WHERE id = $1 AND line_id = $2 AND status IN ('draft', 'paused') RETURNING ${SHAPE}`, [id, lineId, n > 0 ? n : 0]);
     return shape(r.rows[0]);
 }
 async function pause(lineId, id) {
@@ -394,8 +443,13 @@ async function report(lineId, id) {
     const errors = (await db.query(
         `SELECT error, COUNT(*)::int AS n FROM wa_broadcast_recipients WHERE broadcast_id = $1 AND status = 'failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5`, [id])).rows;
     const taps = (await db.query(`SELECT COALESCE(SUM(clicks), 0)::int AS n FROM nl_links WHERE kind = 'broadcast' AND (ref = $1 OR ref LIKE $1 || ':%')`, [String(id)])).rows[0].n;
+    // People it reached who said STOP or tapped "Stop promotions" after it went: the early warning
+    // for the quality rating, which Meta lowers when people block or report.
+    const stopped = (await db.query(
+        `SELECT COUNT(*)::int AS n FROM wa_broadcast_recipients r JOIN wa_contacts k ON k.line_id = $2 AND k.phone = r.phone
+          WHERE r.broadcast_id = $1 AND r.status = 'sent' AND k.opted_out_at >= r.sent_at`, [id, lineId])).rows[0].n;
     const t = await templateRow(lineId, `${b.template}|${b.language}`);
-    return { ...b, counts: { ...counts, taps }, errors, components: t ? safeJson(t.components, []) : [] };
+    return { ...b, counts: { ...counts, taps, stopped }, errors, components: t ? safeJson(t.components, []) : [] };
 }
 
 async function list(lineId) {
@@ -433,10 +487,20 @@ async function tick() {
                     await db.query(`UPDATE wa_broadcasts SET status = 'paused', error = $2 WHERE id = $1`, [b.id, `The template is ${t ? String(t.status).toLowerCase() : 'gone'} at Meta`]);
                     return;
                 }
+                // A batch: stop once that many have been dealt with, and wait for the next Send.
+                let room = SEND_PER_TICK;
+                if (b.batch_stop != null) {
+                    const done = Number((await db.query(`SELECT COUNT(*) AS n FROM wa_broadcast_recipients WHERE broadcast_id = $1 AND status <> 'pending'`, [b.id])).rows[0].n);
+                    room = Math.min(room, b.batch_stop - done);
+                    if (room <= 0) {
+                        await db.query(`UPDATE wa_broadcasts SET status = 'paused', batch_stop = NULL WHERE id = $1 AND status = 'sending'`, [b.id]);
+                        return;
+                    }
+                }
                 const batch = (await db.query(
                     `UPDATE wa_broadcast_recipients SET status = 'sending'
                       WHERE id IN (SELECT id FROM wa_broadcast_recipients WHERE broadcast_id = $1 AND status = 'pending' ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
-                      RETURNING id, phone, name`, [b.id, SEND_PER_TICK])).rows;
+                      RETURNING id, phone, name`, [b.id, room])).rows;
                 if (!batch.length) {
                     await db.query(
                         `UPDATE wa_broadcasts SET status = 'done', finished_at = CURRENT_TIMESTAMP,
@@ -484,6 +548,18 @@ async function tick() {
     }
 }
 
+/**
+ * The number's standing with Meta: quality rating (GREEN / YELLOW / RED), how many people it may
+ * start conversations with a day, and its name. Read live; null fields when Meta does not say.
+ */
+async function health() {
+    const r = await wa.graph(`/${wa.phoneNumberId()}?fields=quality_rating,messaging_limit_tier,display_phone_number,verified_name,status`);
+    return {
+        quality: r?.quality_rating || null, tier: r?.messaging_limit_tier || null, phone: r?.display_phone_number || null,
+        name: r?.verified_name || null, status: r?.status || null,
+    };
+}
+
 let timer = null;
 function startWorker() {
     if (timer) return;
@@ -495,5 +571,5 @@ function startWorker() {
 
 module.exports = {
     TEMPLATES, components, listTemplates, submitTemplates, audience,
-    create, update, testSend, testStatus, start, pause, cancel, report, list, tick, startWorker,
+    create, update, testSend, testStatus, start, health, pause, cancel, report, list, tick, startWorker,
 };
