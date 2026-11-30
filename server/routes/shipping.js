@@ -241,6 +241,7 @@ async function counts() {
     out.ready_for_pickup = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments s WHERE ${READY_FOR_PICKUP}`)).rows[0].n;
     out.manual = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE source = 'manual'`)).rows[0].n;
     out.recreated = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE recreated_from IS NOT NULL AND bucket = 'waiting_pickup'`)).rows[0].n;
+    out.unserviceable = await shipping.unserviceableCount();
     return out;
 }
 
@@ -532,6 +533,20 @@ router.post('/manual', manage, async (req, res) => {
 router.post('/recreate', manage, async (req, res) => {
     try { res.json(await shipping.recreate(ids(req.body?.ids || []), { box: req.body?.box }, { actor: me(req) })); }
     catch (err) { fail(res, err, 're-create shipments'); }
+});
+
+/** Orders Delhivery won't deliver to (pincode not serviceable), open or sorted (?done=1). */
+router.get('/unserviceable', async (req, res) => {
+    try { res.json({ orders: await shipping.unserviceableList({ done: req.query.done === '1' }) }); }
+    catch (err) { fail(res, err, 'load non-serviceable orders'); }
+});
+router.post('/unserviceable/:num/resolve', manage, async (req, res) => {
+    try { res.json({ ok: await shipping.resolveUnserviceable(req.params.num, req.body?.note, me(req)) }); }
+    catch (err) { fail(res, err, 'update the order'); }
+});
+router.get('/unserviceable/:num/check', async (req, res) => {
+    try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
+    catch (err) { fail(res, err, 'check the pincode'); }
 });
 
 router.post('/not-shipping', manage, async (req, res) => {

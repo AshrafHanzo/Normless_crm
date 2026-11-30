@@ -198,6 +198,36 @@ async function ensureShippingSchema() {
             -- A failed job someone has seen and dismissed from the Shipping page.
             ALTER TABLE shipping_jobs ADD COLUMN IF NOT EXISTS dismissed_at TIMESTAMP;
 
+            -- Orders Delhivery refused because it doesn't deliver to the pincode. They stay on the
+            -- Shipping page's "Non-serviceable pincodes" tab until a new AWB is made for the order
+            -- or someone records how it went out instead.
+            CREATE TABLE IF NOT EXISTS shipping_unserviceable (
+                order_number TEXT PRIMARY KEY,
+                pincode TEXT,
+                error TEXT,
+                shipment_id INTEGER,            -- the cancelled parcel it was a re-create of, if any
+                job_id INTEGER,
+                first_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_by TEXT,
+                resolved_at TIMESTAMP,
+                resolved_by TEXT,
+                resolution TEXT                 -- 'shipped' (a new AWB) or the team's note
+            );
+            -- Refusals from before this list existed (the last 30 days of job errors).
+            INSERT INTO shipping_unserviceable (order_number, pincode, error, job_id, first_at, last_at, last_by)
+            SELECT DISTINCT ON (e->>'order_number') e->>'order_number', substring(e->>'error' from '([0-9]{6})'), LEFT(e->>'error', 400),
+                   j.id, j.started_at, j.started_at, j.actor
+              FROM shipping_jobs j, jsonb_array_elements(COALESCE(j.errors, '[]'::jsonb)) e
+             WHERE j.started_at > NOW() - INTERVAL '30 days' AND e->>'order_number' IS NOT NULL
+               AND e->>'error' ~* 'non[ -]?serviceable'
+             ORDER BY e->>'order_number', j.started_at DESC
+            ON CONFLICT (order_number) DO NOTHING;
+            UPDATE shipping_unserviceable u SET shipment_id = (
+                SELECT s.id FROM shipments s WHERE s.order_number = u.order_number AND COALESCE(s.direction, 'forward') = 'forward'
+                  AND s.created_at <= u.last_at ORDER BY s.created_at DESC LIMIT 1)
+             WHERE u.shipment_id IS NULL;
+
             CREATE TABLE IF NOT EXISTS shipping_settings (
                 id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
                 data JSONB NOT NULL DEFAULT '{}',

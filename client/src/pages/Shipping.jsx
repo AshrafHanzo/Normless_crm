@@ -14,6 +14,7 @@ import ShipDrawer from './shipping/ShipDrawer'
 import ShipmentDrawer from './shipping/ShipmentDrawer'
 import ManualShipDrawer from './shipping/ManualShipDrawer'
 import Recreated from './shipping/Recreated'
+import Unserviceable from './shipping/Unserviceable'
 import TeamGuide from '../components/TeamGuide'
 import { ago } from './shipping/common'
 
@@ -22,6 +23,7 @@ const TABS = [
   { key: 'shipments', label: 'Shipments' },
   { key: 'cancelled', label: 'Auto-cancelled', count: 'cancelled_open', hot: true },
   { key: 'recreated', label: 'Re-created', count: 'recreated' },
+  { key: 'unserviceable', label: 'Non-serviceable pincodes', count: 'unserviceable', hot: true },
   { key: 'pickups', label: 'Pickups' },
   { key: 'ndr', label: 'Failed deliveries', count: 'ndr_open' },
   { key: 'activity', label: 'Activity' },
@@ -50,6 +52,7 @@ export default function Shipping() {
   const [findBy, setFindBy] = useState('any')
   const [finding, setFinding] = useState(false)
   const [errs, setErrs] = useState([])
+  const [unserved, setUnserved] = useState([])   // orders Delhivery won't deliver to
   const [openId, setOpenId] = useState(null)            // shipment in the detail drawer
   const [syncing, setSyncing] = useState(false)
   const [manual, setManual] = useState(false)
@@ -62,6 +65,7 @@ export default function Shipping() {
     ])
     if (st && !st.error) setStatus(st)
     apiFetch('/api/shipping/errors').then(e => { if (e && !e.error) setErrs(e.errors || []) })
+    apiFetch('/api/shipping/unserviceable').then(u => { if (u && !u.error) setUnserved(u.orders || []) })
     if (c && !c.error) setCounts(c)
     if (s && !s.error) setSettings(s.settings)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -157,6 +161,19 @@ export default function Shipping() {
         <button type="submit" className="btn btn-primary" disabled={finding || !find.trim()}>{finding ? 'Searching…' : 'Find'}</button>
       </form>
 
+      {unserved.length > 0 && tab !== 'unserviceable' && (
+        <div className="ship-alert danger" role="alert">
+          <strong>{unserved.length === 1 ? '1 order has' : `${unserved.length} orders have`} no courier: Delhivery doesn't deliver to the pincode.</strong>
+          <span>
+            {unserved.slice(0, 5).map(u => `${u.order_number}${u.pincode ? ` (${u.pincode})` : ''}`).join(', ')}
+            {unserved.length > 5 ? ` and ${unserved.length - 5} more` : ''} · send with another courier
+          </span>
+          <span className="ship-alert-action">
+            <button className="btn btn-secondary btn-sm" onClick={() => go('unserviceable')}>See them</button>
+          </span>
+        </div>
+      )}
+
       {errs.length > 0 && (
         <div className="ship-errors" role="alert">
           {errs.map(e => (
@@ -194,6 +211,7 @@ export default function Shipping() {
       {tab === 'shipments' && <Shipments key={`${bucket}|${searchSeed}`} {...shared} bucket={bucket} searchSeed={searchSeed} setBucket={(b) => { setSearchSeed(''); go('shipments', b) }} />}
       {tab === 'cancelled' && <AutoCancelled {...shared} />}
       {tab === 'recreated' && <Recreated {...shared} />}
+      {tab === 'unserviceable' && <Unserviceable {...shared} />}
       {tab === 'pickups' && <Pickups {...shared} />}
       {tab === 'ndr' && <FailedDeliveries {...shared} />}
       {tab === 'activity' && <Activity {...shared} />}

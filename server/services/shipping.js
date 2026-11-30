@@ -122,6 +122,7 @@ async function finishJob(id, { ok = 0, failed = 0, summary = '', errors = [] }) 
     const job = (await db.query(`UPDATE shipping_jobs SET status = $2, ok = $3, failed = $4, summary = $5, errors = $6, finished_at = CURRENT_TIMESTAMP
                                   WHERE id = $1 RETURNING kind, title, actor`,
         [id, status, ok, failed, summary, JSON.stringify(errors)])).rows[0];
+    try { await noteUnserviceable(id, errors, job?.actor); } catch (err) { console.error('unserviceable note error:', err.message); }
     // What Delhivery refused reaches the bell of everyone on Shipping, with its own words. The
     // tracking sync is left out: it retries by itself every half hour.
     const hard = (errors || []).filter(e => !e.soft && e.error);
@@ -1369,6 +1370,86 @@ async function bulkCheck(codes = [], { live = true } = {}) {
     return { items: out, live: live && !liveError, live_error: liveError, checked_at: new Date().toISOString() };
 }
 
+/* ── Non-serviceable pincodes ─────────────────────────────────────────────────────────────────
+   Delhivery answers "400053 is non serviceable pincode" and the order is stuck until it goes
+   with another courier. Each refusal is kept per order so the Shipping page can list them. */
+
+const UNSERVICEABLE = /non[\s-]?serviceable|not serviceable|pincode is not serviced/i;
+const pinIn = (text) => (String(text || '').match(/\b(\d{6})\b/) || [])[1] || null;
+
+async function noteUnserviceable(jobId, errors, actor) {
+    for (const e of errors || []) {
+        if (e.soft || !e.order_number || !UNSERVICEABLE.test(e.error || '')) continue;
+        const ship = (await db.query(
+            `SELECT id, consignee_pincode FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
+              ORDER BY created_at DESC LIMIT 1`, [e.order_number])).rows[0];
+        await db.query(
+            `INSERT INTO shipping_unserviceable (order_number, pincode, error, shipment_id, job_id, last_by)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (order_number) DO UPDATE SET pincode = EXCLUDED.pincode, error = EXCLUDED.error, job_id = EXCLUDED.job_id,
+                    shipment_id = COALESCE(EXCLUDED.shipment_id, shipping_unserviceable.shipment_id), last_at = CURRENT_TIMESTAMP,
+                    last_by = EXCLUDED.last_by, resolved_at = NULL, resolved_by = NULL, resolution = NULL`,
+            [e.order_number, pinIn(e.error) || ship?.consignee_pincode || null, String(e.error).slice(0, 400), ship?.id || null, jobId, actor || null]);
+    }
+}
+
+/**
+ * The open ones. An order counts as sorted once it has a live AWB made after Delhivery refused it,
+ * or is cancelled in Shopify, or the team recorded how it went out.
+ */
+const UNSERVICEABLE_OPEN = `u.resolved_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM shipments n WHERE n.order_number = u.order_number AND COALESCE(n.direction, 'forward') = 'forward'
+                     AND n.created_at > u.last_at AND n.bucket <> 'cancelled')
+    AND NOT EXISTS (SELECT 1 FROM orders o2 WHERE o2.order_number = u.order_number AND o2.cancelled_at IS NOT NULL)`;
+
+async function unserviceableList({ done = false } = {}) {
+    // Sorted by a new AWB: say so, so the "done" view shows how each one ended.
+    await db.query(`UPDATE shipping_unserviceable u SET resolved_at = CURRENT_TIMESTAMP, resolution = 'New AWB ' || n.awb
+                      FROM shipments n WHERE u.resolved_at IS NULL AND n.order_number = u.order_number
+                       AND COALESCE(n.direction, 'forward') = 'forward' AND n.created_at > u.last_at AND n.bucket <> 'cancelled'`);
+    await db.query(`UPDATE shipping_unserviceable u SET resolved_at = CURRENT_TIMESTAMP, resolution = 'Order cancelled in Shopify'
+                      FROM orders o WHERE u.resolved_at IS NULL AND o.order_number = u.order_number AND o.cancelled_at IS NOT NULL`);
+    const rows = (await db.query(
+        `SELECT u.*, s.awb AS old_awb, s.bucket AS old_bucket, s.cancel_handled,
+                COALESCE(s.consignee_name, NULLIF(TRIM(CONCAT(c.first_name, ' ', c.last_name)), '')) AS name,
+                COALESCE(s.consignee_city, '') AS city, COALESCE(s.consignee_state, '') AS state,
+                COALESCE(s.consignee_phone, c.phone) AS phone, s.payment_mode, s.cod_amount,
+                COALESCE(s.products_desc, '') AS products, o.total_price, o.created_at AS ordered_at
+           FROM shipping_unserviceable u
+           LEFT JOIN shipments s ON s.id = u.shipment_id
+           LEFT JOIN orders o ON o.order_number = u.order_number
+           LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
+          WHERE ${done ? 'u.resolved_at IS NOT NULL' : UNSERVICEABLE_OPEN}
+          ORDER BY ${done ? 'u.resolved_at DESC LIMIT 100' : 'u.first_at'}`)).rows;
+    return rows;
+}
+
+async function unserviceableCount() {
+    return (await db.query(`SELECT COUNT(*)::int AS n FROM shipping_unserviceable u WHERE ${UNSERVICEABLE_OPEN}`)).rows[0].n;
+}
+
+/** The team sent it another way (another courier, by hand) or isn't sending it: off the list. */
+async function resolveUnserviceable(orderNumber, note, actor) {
+    const text = String(note || '').trim();
+    if (!text) throw Object.assign(new Error('Say how it went out, e.g. "DTDC 1234567890"'), { status: 400 });
+    const r = await db.query(`UPDATE shipping_unserviceable SET resolved_at = CURRENT_TIMESTAMP, resolved_by = $2, resolution = $3
+                               WHERE order_number = $1 AND resolved_at IS NULL RETURNING order_number, shipment_id`, [orderNumber, actor || null, text.slice(0, 300)]);
+    if (!r.rowCount) throw Object.assign(new Error('That order isn\u2019t on the list'), { status: 404 });
+    // Its cancelled Delhivery parcel needs nothing more either.
+    if (r.rows[0].shipment_id) {
+        await db.query(`UPDATE shipments SET cancel_handled = 'not_shipping', cancel_handled_by = $2, cancel_handled_at = CURRENT_TIMESTAMP
+                         WHERE id = $1 AND bucket = 'cancelled' AND cancel_handled IS NULL`, [r.rows[0].shipment_id, actor || null]);
+    }
+    return true;
+}
+
+/** Ask Delhivery again whether it delivers to the pincode (it does add pincodes now and then). */
+async function recheckUnserviceable(orderNumber) {
+    const row = (await db.query('SELECT pincode FROM shipping_unserviceable WHERE order_number = $1', [orderNumber])).rows[0];
+    if (!row?.pincode) throw Object.assign(new Error('No pincode recorded for that order'), { status: 400 });
+    return { pincode: row.pincode, ...(await dlv.pincode(row.pincode)) };
+}
+
 async function markNotShipping(ids, actor) {
     const r = await db.query(`UPDATE shipments SET cancel_handled = 'not_shipping', cancel_handled_by = $2, cancel_handled_at = CURRENT_TIMESTAMP
                                WHERE id = ANY($1) AND bucket = 'cancelled' AND cancel_handled IS NULL RETURNING id`, [ids, actor || null]);
@@ -1540,6 +1621,7 @@ function start() {
 }
 
 module.exports = {
+    unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
     getSettings, saveSettings, sync, quote, createMany, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
 };
