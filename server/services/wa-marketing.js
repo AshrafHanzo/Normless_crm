@@ -168,15 +168,22 @@ async function audience(line, a = {}) {
         people.push(...rows);
     } else if (source === 'delivered' && line.brand === 'normless') {
         // Customers whose every order has reached them: someone still waiting for a parcel, or whose
-        // parcel came back, is the customer most likely to report a promotional message. By phone
-        // (an order carries every number on it, last ten digits). An order is delivered when
-        // Delhivery says so; one fulfilled more than 60 days ago with no shipment on record (from
-        // before the shipping module) is taken as delivered. Left out: any order not yet delivered
-        // (cancelled ones aside), any RTO or return, any refund, and an open support ticket.
+        // parcel came back, is the customer most likely to report a promotional message. By phone:
+        // every number on an order, or the customer's own when the order has none (older orders
+        // were saved without). An order is delivered when Delhivery says so, or when it was
+        // fulfilled three weeks ago and Delhivery has no record of it (shipments are tracked from
+        // 21 Nov 2026). A buyer with no order in the CRM at all bought before its history starts,
+        // long since delivered. Left out: any order not yet delivered (cancelled ones aside), any RTO
+        // or return, any refund, and an open support ticket.
         const rows = (await db.query(`
-            WITH o AS (
+            WITH cph AS (
+                SELECT shopify_id, RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '\\D', '', 'g'), 10) AS phone10, orders_count, first_name, last_name
+                  FROM customers
+            ), o AS (
                 SELECT o.order_number, o.customer_shopify_id, o.created_at, o.cancelled_at, o.financial_status, o.fulfillment_status, p AS phone10
-                  FROM orders o, unnest(o.phones) p WHERE COALESCE(p, '') <> ''
+                  FROM orders o LEFT JOIN cph c ON c.shopify_id = o.customer_shopify_id,
+                       unnest(CASE WHEN COALESCE(array_length(o.phones, 1), 0) > 0 THEN o.phones ELSE ARRAY[c.phone10] END) p
+                 WHERE LENGTH(COALESCE(p, '')) = 10
             ), s AS (
                 SELECT order_number,
                        bool_or(bucket = 'delivered' AND COALESCE(direction, 'forward') = 'forward') AS delivered,
@@ -184,24 +191,30 @@ async function audience(line, a = {}) {
                   FROM shipments GROUP BY order_number
             ), j AS (
                 SELECT o.*, COALESCE(s.delivered, false)
-                         OR (s.order_number IS NULL AND o.fulfillment_status = 'FULFILLED' AND o.created_at < NOW() - INTERVAL '60 days') AS done,
+                         OR (s.order_number IS NULL AND o.fulfillment_status = 'FULFILLED' AND o.created_at < NOW() - INTERVAL '21 days') AS done,
                        COALESCE(s.bad, false) OR o.financial_status IN ('REFUNDED', 'PARTIALLY_REFUNDED') AS bad
                   FROM o LEFT JOIN s ON s.order_number = o.order_number
             ), per AS (
-                SELECT phone10,
-                       bool_or(cancelled_at IS NULL AND done) AS has_delivered,
-                       bool_or(cancelled_at IS NULL AND NOT done) AS has_open,
-                       bool_or(bad) AS has_bad,
-                       MAX(created_at) AS last_order,
+                SELECT phone10, bool_or(cancelled_at IS NULL AND done) AS has_delivered, bool_or(cancelled_at IS NULL AND NOT done) AS has_open,
+                       bool_or(bad) AS has_bad, MAX(created_at) AS last_order,
                        (ARRAY_AGG(customer_shopify_id ORDER BY created_at DESC))[1] AS cust
                   FROM j GROUP BY phone10
+                UNION ALL
+                SELECT c.phone10, true, false, false, NULL, c.shopify_id FROM cph c
+                 WHERE c.orders_count > 0 AND LENGTH(c.phone10) = 10
+                   AND NOT EXISTS (SELECT 1 FROM orders x WHERE x.customer_shopify_id = c.shopify_id)
+                   AND NOT EXISTS (SELECT 1 FROM orders x WHERE c.phone10 = ANY(x.phones))
+            ), each AS (
+                SELECT phone10, bool_or(has_delivered) AS d, bool_or(has_open) AS op, bool_or(has_bad) AS bad,
+                       MAX(last_order) AS last_order, (ARRAY_AGG(cust ORDER BY last_order DESC NULLS LAST))[1] AS cust
+                  FROM per GROUP BY phone10
             )
-            SELECT per.phone10 AS phone, TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')) AS name
-              FROM per LEFT JOIN customers c ON c.shopify_id = per.cust
-             WHERE has_delivered AND NOT has_open AND NOT has_bad
+            SELECT each.phone10 AS phone, TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')) AS name
+              FROM each LEFT JOIN customers c ON c.shopify_id = each.cust
+             WHERE d AND NOT op AND NOT bad
                AND NOT EXISTS (SELECT 1 FROM support_tickets t WHERE t.status = 'Open'
-                                 AND RIGHT(REGEXP_REPLACE(COALESCE(t.customer_phone, ''), '\\D', '', 'g'), 10) = per.phone10)
-             ORDER BY per.last_order DESC`)).rows;
+                                 AND RIGHT(REGEXP_REPLACE(COALESCE(t.customer_phone, ''), '\\D', '', 'g'), 10) = each.phone10)
+             ORDER BY each.last_order DESC NULLS LAST`)).rows;
         // Most recent customers first: a batch goes to the people who remember the brand best.
         people.push(...rows);
     } else if (source === 'carts' && line.brand === 'normless') {

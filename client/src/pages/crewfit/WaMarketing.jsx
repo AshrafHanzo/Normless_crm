@@ -62,7 +62,7 @@ function QualityCard() {
         {err ? <span className="was-bad">{err}</span> : !h ? <span className="was-hint">Checking with Meta…</span> : (
           <span className="was-inline">
             <span className={`status-badge ${q?.[0] || ''}`}>{q?.[1] || h.quality || 'Unknown'}</span>
-            <span className="was-hint">{h.phone} · can start conversations with {tierText(h.tier)}</span>
+            <span className="was-hint">{h.phone}{h.tier ? ` · can start conversations with ${tierText(h.tier)}` : ''}</span>
           </span>
         )}
       </div>
