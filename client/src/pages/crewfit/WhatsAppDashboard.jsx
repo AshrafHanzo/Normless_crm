@@ -109,6 +109,7 @@ function useWaGrants(brand) {
 }
 
 function Frame({ brand, me, children }) {
+  const { user } = useAuth()
   const { openMenu } = useMainMenu()
   const can = useWaGrants(brand)
   return (
