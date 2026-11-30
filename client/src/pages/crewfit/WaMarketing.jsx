@@ -494,7 +494,7 @@ export default function WaMarketing() {
                     <td data-label=""><button type="button" className="wmk-link" onClick={(e) => { e.stopPropagation(); setOpen(b.id) }}>{b.name}</button></td>
                     <td data-label="Template">{data.ours.find(o => o.name === b.template)?.label || b.template}</td>
                     <td data-label="People">{num(b.total)}</td>
-                    <td data-label="Progress"><div className="wmk-prog-cell"><Progress b={b} /><span className="was-hint">{num(b.sent)} sent{b.failed ? ` · ${num(b.failed)} not` : ''}</span></div></td>
+                    <td data-label="Progress"><div className="wmk-prog-cell"><Progress b={b} /><span className="was-hint">{num((b.sent || 0) - (b.refused || 0))} sent{(b.failed || 0) + (b.refused || 0) ? ` · ${num((b.failed || 0) + (b.refused || 0))} not` : ''}</span></div></td>
                     <td data-label="Status"><span className={`status-badge ${STATUS[b.status]?.[0] || ''}`}>{STATUS[b.status]?.[1] || b.status}</span></td>
                     <td data-label="Made">{fmtWhen(b.created_at)}</td>
                   </tr>

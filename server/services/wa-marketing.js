@@ -440,13 +440,17 @@ async function cancel(lineId, id) {
     return shape(r.rows[0]);
 }
 
-/** A broadcast with how it went: sent, delivered, read, replied, failed. */
+/**
+ * A broadcast with how it went: sent, delivered, read, replied, failed. WhatsApp can accept a
+ * message and refuse it moments later ("healthy ecosystem", undeliverable); that verdict lands on
+ * the message, not the recipient, so it counts here as not sent, with its reason.
+ */
 async function report(lineId, id) {
     const b = shape((await db.query(`SELECT ${SHAPE} FROM wa_broadcasts WHERE id = $1 AND line_id = $2`, [id, lineId])).rows[0]);
     if (!b) return null;
     const counts = (await db.query(
-        `SELECT COUNT(*) FILTER (WHERE r.status = 'sent')::int AS sent,
-                COUNT(*) FILTER (WHERE r.status = 'failed')::int AS failed,
+        `SELECT COUNT(*) FILTER (WHERE r.status = 'sent' AND m.status IS DISTINCT FROM 'failed')::int AS sent,
+                COUNT(*) FILTER (WHERE r.status = 'failed' OR m.status = 'failed')::int AS failed,
                 COUNT(*) FILTER (WHERE r.status = 'pending')::int AS pending,
                 COUNT(*) FILTER (WHERE m.status IN ('delivered', 'read'))::int AS delivered,
                 COUNT(*) FILTER (WHERE m.status = 'read')::int AS read,
@@ -454,7 +458,9 @@ async function report(lineId, id) {
            FROM wa_broadcast_recipients r LEFT JOIN wa_messages m ON m.wamid = r.wamid
           WHERE r.broadcast_id = $1`, [id])).rows[0];
     const errors = (await db.query(
-        `SELECT error, COUNT(*)::int AS n FROM wa_broadcast_recipients WHERE broadcast_id = $1 AND status = 'failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5`, [id])).rows;
+        `SELECT COALESCE(CASE WHEN r.status = 'failed' THEN r.error ELSE m.error END, 'WhatsApp did not say why') AS error, COUNT(*)::int AS n
+           FROM wa_broadcast_recipients r LEFT JOIN wa_messages m ON m.wamid = r.wamid
+          WHERE r.broadcast_id = $1 AND (r.status = 'failed' OR m.status = 'failed') GROUP BY 1 ORDER BY 2 DESC LIMIT 5`, [id])).rows;
     const taps = (await db.query(`SELECT COALESCE(SUM(clicks), 0)::int AS n FROM nl_links WHERE kind = 'broadcast' AND (ref = $1 OR ref LIKE $1 || ':%')`, [String(id)])).rows[0].n;
     // People it reached who said STOP or tapped "Stop promotions" after it went: the early warning
     // for the quality rating, which Meta lowers when people block or report.
@@ -466,7 +472,12 @@ async function report(lineId, id) {
 }
 
 async function list(lineId) {
-    return (await db.query(`SELECT ${SHAPE} FROM wa_broadcasts WHERE line_id = $1 ORDER BY id DESC LIMIT 50`, [lineId])).rows.map(shape);
+    // `refused`: accepted when sent, then turned down by WhatsApp.
+    return (await db.query(
+        `SELECT ${SHAPE},
+                (SELECT COUNT(*) FROM wa_broadcast_recipients r JOIN wa_messages m ON m.wamid = r.wamid
+                  WHERE r.broadcast_id = wa_broadcasts.id AND r.status = 'sent' AND m.status = 'failed')::int AS refused
+           FROM wa_broadcasts WHERE line_id = $1 ORDER BY id DESC LIMIT 50`, [lineId])).rows.map(shape);
 }
 
 /** The chat for a number on this line, made quietly (closed, unassigned) if there isn't one. */
