@@ -19,6 +19,7 @@ const bot = require('./nl-bot');
 const agent = require('./nl-agent');
 const exchangeFee = require('./exchange-fee');
 const ticketTools = require('./ticket-tools');
+const outage = require('./ai-outage');
 const inbox = require('./email-inbox');
 const files = require('./support-files');
 const usage = require('./ai-usage');
@@ -374,9 +375,11 @@ async function run(threadId, { task = null } = {}) {
             }
             const started = Date.now();
             let out;
-            try { out = await think({ thread, lineId: line.id, settings, task }); }
+            try { out = await think({ thread, lineId: line.id, settings, task }); outage.ok(); }
             catch (err) {
                 console.error('email agent failed:', err.message);
+                // The AI itself is down: the email stays as it is and the sweep answers it once it is back.
+                if (outage.isOutage(err)) { await outage.failed(err); return { skipped: 'The AI service is unavailable; answered once it is back', outage: true }; }
                 out = { ask: { question: `The AI agent ran into a problem (${String(err.message).slice(0, 150)}). Please reply to this customer.` } };
             }
             const after = (await db.query(
@@ -463,7 +466,13 @@ async function answer(threadId, { answer: text, remember = false, by }) {
     }
     const q = t.ai_question;
     await db.query(`UPDATE email_threads SET ai_state = NULL, ai_question = NULL WHERE id = $1`, [threadId]);
-    return run(threadId, { task: `${String(by || '').split('@')[0]} answered your question "${q}": ${clean}\nNow reply to the customer using this answer.` });
+    const result = await run(threadId, { task: `${String(by || '').split('@')[0]} answered your question "${q}": ${clean}\nNow reply to the customer using this answer.` });
+    if (result?.outage) {
+        // Nothing reached the customer: the question stays open for the answer to be sent again.
+        await db.query(`UPDATE email_threads SET ai_state = 'asked', ai_question = $2 WHERE id = $1`, [threadId, q]);
+        throw Object.assign(new Error('The AI service is unavailable right now, so your answer wasn’t sent to the customer. Try again in a few minutes.'), { status: 503 });
+    }
+    return result;
 }
 
 let started = false;

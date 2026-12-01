@@ -33,6 +33,7 @@ const files = require('./support-files');
 const { readSettings, isOpen, clock, EXCHANGE_CENTER } = require('./nl-settings');
 const exchangeFee = require('./exchange-fee');
 const ticketTools = require('./ticket-tools');
+const outage = require('./ai-outage');
 
 const MAX_ROUNDS = 8;          // tool rounds before it gives up and asks the team
 const HISTORY = 20;            // messages of context
@@ -674,9 +675,12 @@ async function run(conversationId, { task = null, force = false } = {}) {
 
             const started = Date.now();
             let out;
-            try { out = await think({ c, lineId: line.id, settings, task }); }
+            try { out = await think({ c, lineId: line.id, settings, task }); outage.ok(); }
             catch (err) {
                 console.error('normless agent failed:', err.message);
+                // The AI itself is down (credit, overload, network): not the team's chat to answer.
+                // It stays as it is, and the sweep answers it once the AI is back.
+                if (outage.isOutage(err)) { await outage.failed(err); return { skipped: 'The AI service is unavailable; answered once it is back', outage: true }; }
                 out = { ask: { question: `The AI agent ran into a problem (${String(err.message).slice(0, 150)}). Please reply to this customer.` } };
             }
 
@@ -858,6 +862,11 @@ async function answer(questionId, { answer: text, remember = false, lesson = nul
         force: true,
         task: `${String(by || '').split('@')[0]} answered your question "${q.question}": ${clean}\nNow reply to the customer using this answer.`,
     });
+    if (result?.outage) {
+        // Nothing reached the customer: the question stays open for the answer to be sent again.
+        await db.query(`UPDATE nl_ai_questions SET status = 'open', answer = NULL, answered_by = NULL, answered_at = NULL WHERE id = $1`, [q.id]);
+        throw Object.assign(new Error('The AI service is unavailable right now, so your answer wasn’t sent to the customer. Try again in a few minutes.'), { status: 503 });
+    }
     return { lesson_id: lessonId, ...result };
 }
 
@@ -908,9 +917,11 @@ async function emailUpdate(after, { news, message, ref, subject }) {
         const ea = require('./email-agent');
         const st = await ea.status();
         if (st.on) {
-            return await ea.run(after.email_thread_id, {
+            const r = await ea.run(after.email_thread_id, {
                 task: `Support ticket ${ref} (${subject}) was just updated by the team. ${message ? `They wrote this for the customer: "${message}".` : `The update: ${news}.`} Write a short email telling the customer this update, with the ticket number. Keep every fact and don't promise anything beyond it.`,
             });
+            if (!r?.outage) return r;
+            // The AI is down: the plain email below goes instead.
         }
         const first = String(after.customer_name || '').trim().split(/\s+/)[0];
         const line = message ? await polish(message, { ref, subject }) : `${news.charAt(0).toUpperCase()}${news.slice(1)}.`;
@@ -952,7 +963,8 @@ async function ticketUpdated(before, after, { message = null } = {}) {
                     ? `The team wrote this update for the customer about support ticket ${ref} (${subject}): "${message}". Pass it on in your own words: warm, professional, one to three short sentences, with the ticket number. Keep every fact and don't promise anything beyond it.`
                     : `Support ticket ${ref} (${subject}) was just updated by the team: ${news}.${after.request ? ` The request was: ${String(after.request).slice(0, 300)}.` : ''} Tell the customer this update in one or two friendly sentences, with the ticket number. Don't promise anything beyond it.`,
             });
-            return out;
+            if (!out.whatsapp?.outage) return out;
+            // The AI is down: the approved ticket-update template carries it instead.
         }
         const words = message ? await polish(message, { ref, subject }) : news;
         out.whatsapp = await require('./nl-automations').ticketUpdated?.(after, words) || null;
