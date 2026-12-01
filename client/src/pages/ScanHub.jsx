@@ -33,8 +33,11 @@ const ScanHub = () => {
     try {
       // Aggressive normalization: Strip all words, spaces, and stray small numbers (like 1x). 
       // Extract ONLY a sequence of 4 or more digits which represents the order ID!
+      // AWBs and Delhivery order ids ("13584A" re-made, "13584S" support, "M1001") go as they are;
+      // anything else is narrowed to its order number.
+      const flat = currentScan.replace(/\s+/g, '');
       const numberMatch = currentScan.match(/\d{4,}/);
-      let cleanValue = numberMatch ? numberMatch[0] : currentScan.replace(/^#/, '');
+      let cleanValue = /^(\d{10,20}|#?\d{3,8}[A-Za-z]\d{0,2}|M\d{3,}|EXC-.+)$/i.test(flat) ? flat.replace(/^#/, '') : (numberMatch ? numberMatch[0] : currentScan.replace(/^#/, ''));
 
       // CALL THE NEW VIP ROUTE
       const endpoint = `/api/scanner/lookup/${encodeURIComponent(cleanValue)}`;
@@ -116,12 +119,19 @@ const ScanHub = () => {
       message: 'Shopify says this order is on hold, so it should not be going out. Record it as packed anyway?',
       confirmLabel: 'Pack it anyway', cancelLabel: 'Stop', danger: true,
     })) return;
+    // Delhivery already has it, or the label is dead: a second dispatch of the same parcel.
+    if (order.parcel_warning && !await toast.confirm({
+      title: order.parcel_warning.kind === 'with_delhivery' ? 'Already picked up — duplicate?' : 'Cancelled label',
+      message: `${order.parcel_warning.text} Record it as packed anyway?`,
+      confirmLabel: 'Record anyway', cancelLabel: 'Stop', danger: true,
+    })) return;
     setPacking(true);
     const res = await apiFetch('/api/scanner/packed', {
       method: 'POST',
-      // The hold was shown and acknowledged in the dialog above — tell the server so, since it
-      // refuses a held order on its own.
-      body: JSON.stringify({ order_number: order.order_number, ...(order.on_hold ? { force: true } : {}) }),
+      // The hold or warning was shown and acknowledged in the dialog above — tell the server so,
+      // since it refuses those on its own.
+      body: JSON.stringify({ code: order.parcel?.ref || order.order_number, order_number: order.order_number,
+        ...(order.on_hold || order.parcel_warning ? { force: true } : {}) }),
     });
     setPacking(false);
     if (!res || res.error) { toast.error(res?.error || 'Could not record this parcel'); return; }
@@ -225,6 +235,26 @@ const ScanHub = () => {
             <div>
               <b>This order is ON HOLD in Shopify — do not pack it.</b>
               <div className="rto-scan-hint">Someone put it on hold deliberately. Check with the team before it goes anywhere.</div>
+            </div>
+          </div>
+        )}
+
+        {/* A parcel Delhivery already picked up (or delivered) is a duplicate scan. */}
+        {order?.parcel_warning?.kind === 'with_delhivery' && (
+          <div className="scan-hold-alert">
+            <span className="scan-hold-icon">⚠</span>
+            <div>
+              <b>{order.parcel_warning.text}</b>
+              <div className="rto-scan-hint">Check the parcel: this one should already have left with Delhivery.</div>
+            </div>
+          </div>
+        )}
+        {order?.parcel && order.parcel.kind !== 'order' && (
+          <div className="scan-ship-status">
+            <span className="scan-hold-icon">📦</span>
+            <div>
+              <b>{({ recreated: 'Re-made parcel', support: 'Support ticket parcel', marketing: 'Marketing parcel', manual: 'Manual parcel' })[order.parcel.kind] || 'Parcel'} {order.parcel.ref}</b>
+              <div className="rto-scan-hint">Packed and counted on its own{order.parcel.products ? ` · ${order.parcel.products}` : ''}</div>
             </div>
           </div>
         )}

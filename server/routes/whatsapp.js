@@ -1505,9 +1505,18 @@ router.get('/conversations/:id/messages', async (req, res) => {
                 `SELECT id, status, error FROM wa_messages
                   WHERE conversation_id = $1 AND direction = 'out' ORDER BY id DESC LIMIT 100`, [conversation.id])).rows
             : undefined;
+        // A photo or file the customer sends is saved as a message first and downloaded from
+        // WhatsApp a moment later: the file then lands on a message already on screen, so the
+        // poll also carries the latest messages' files.
+        const media = Number.isFinite(after)
+            ? (await db.query(
+                `SELECT id, media_url, media_mime, media_name FROM wa_messages
+                  WHERE conversation_id = $1 AND type IN ('image', 'video', 'audio', 'document', 'sticker')
+                  ORDER BY id DESC LIMIT 30`, [conversation.id])).rows
+            : undefined;
         res.json({
             messages: rows.rows.map(m => ({ ...m, interactive_payload: safeJson(m.interactive_payload, null) })),
-            ticks,
+            ticks, media,
         });
     } catch (err) {
         console.error('whatsapp messages error:', err);

@@ -47,9 +47,12 @@ export default function BulkScanPanel({ onRecorded, onClose }) {
   const record = async (raw) => {
     const scanned = String(raw || '').trim()
     if (!scanned) return
-    // Same normalisation the single scanner uses: labels carry other text around the number.
+    // An AWB or a Delhivery order id ("13584A", "13584S", "M1001") is sent as it is; anything else
+    // is narrowed to its order number. The server works out which parcel it is.
+    const flat = scanned.replace(/\s+/g, '')
     const digits = scanned.match(/\d{4,}/)
-    const orderNumber = digits ? `#${digits[0]}` : scanned.replace(/^#/, '')
+    const code = /^(\d{10,20}|#?\d{3,8}[A-Za-z]\d{0,2}|M\d{3,}|EXC-.+)$/i.test(flat) ? flat : (digits ? `#${digits[0]}` : scanned.replace(/^#/, ''))
+    const orderNumber = code
 
     // Caught here as well as on the server so the bench is told instantly, without a round trip,
     // when the same label goes under the gun twice in a row.
@@ -60,12 +63,16 @@ export default function BulkScanPanel({ onRecorded, onClose }) {
     }
 
     setBusy(true)
-    const res = await apiFetch('/api/scanner/packed', { method: 'POST', body: JSON.stringify({ order_number: orderNumber }) })
+    const res = await apiFetch('/api/scanner/packed', { method: 'POST', body: JSON.stringify({ code }) })
     setBusy(false)
 
     if (!res || res.error) {
-      add({ order_number: orderNumber, state: 'problem', note: res?.error || 'Could not record this parcel' })
-      toast.error(res?.error || 'Could not record this parcel')
+      // Picked up already: the same parcel scanned again, so a duplicate, not a problem to fix.
+      const dup = res?.warning === 'with_delhivery'
+      if (dup && res.ref) seen.current.add(res.ref)
+      add({ order_number: res?.ref || orderNumber, state: dup ? 'duplicate' : 'problem', note: res?.error || 'Could not record this parcel' })
+      if (dup) toast.warning(res.error, { title: 'Already picked up' })
+      else toast.error(res?.error || 'Could not record this parcel')
       return
     }
 

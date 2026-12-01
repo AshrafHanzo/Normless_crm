@@ -253,6 +253,8 @@ After about three failed attempts Delhivery sends it back by itself: **RTO in tr
 
 A cancelled label that goes out with the parcel is not picked up, so this check saves a lost day.
 
+**Every parcel counts, not just Shopify orders.** Scan Order and **Packed → Scan parcels** accept the AWB, the order number or the Delhivery order id of any parcel: a re-made one (13584A), one sent from a support ticket (13584S, then 13584S2), or a marketing or manual one (M1001). Each is recorded in the Packed log on its own line, so the day's count matches what Delhivery collects. A parcel Delhivery has already picked up, or that is in transit or delivered, is flagged as a duplicate and isn't recorded (Scan Order asks before recording it anyway).
+
 **Checking many parcels at once: Status check**
 
 Before the pickup, open **Scan Order → Status check** and scan the label on each parcel, one after another (AWB or order barcode). Or press **Paste a list** and paste AWBs or order numbers. Each one is checked live with Delhivery and appears at the top of the list:

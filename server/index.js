@@ -76,6 +76,23 @@ app.get('/api/scanner/lookup/:id', authMiddleware, async (req, res) => {
     console.log(`🎯 [VIP SCAN HIT] Looking for order: "${id}"`);
     
     try {
+        // Which parcel the code means: an AWB, a re-made "13584A", a support "13584S", a manual or
+        // marketing "M1001", or an order number. Each is packed and counted on its own.
+        let parcel = null;
+        try { parcel = await require('./routes/packing').resolveParcel(id); } catch (e) { console.error('parcel resolve failed:', e.message); }
+        // A manual or marketing parcel has no Shopify order: shown from the shipment itself.
+        if (parcel && !parcel.order && parcel.ship) {
+            const s = parcel.ship;
+            const st = await require('./services/shipping').statusOf({ awbs: [s.awb] }).catch(() => ({ by_awb: {} }));
+            return res.json({
+                id: `parcel-${s.id}`, order_number: parcel.ref, first_name: s.consignee_name || '', last_name: '',
+                created_at: s.created_at, fulfillment_status: 'UNFULFILLED', total_price: s.total_amount,
+                line_items: [{ title: s.products_desc || 'Parcel', quantity: Number(s.pieces) || 1, variant: '', options: [] }],
+                rto_matches: [], packed: await require('./routes/packing').packedRow(parcel.ref),
+                shipment: st.by_awb[s.awb] || null,
+                parcel: { ref: parcel.ref, kind: parcel.kind, awb: s.awb, source_ref: s.source_ref }, parcel_warning: parcel.warning,
+            });
+        }
         // Search logic (Try exact, then try with/without #)
         let order = await db.prepare(`
             SELECT o.*, c.first_name, c.last_name, c.email as customer_email
@@ -84,6 +101,14 @@ app.get('/api/scanner/lookup/:id', authMiddleware, async (req, res) => {
             WHERE o.order_number = ?
         `).get(id);
 
+        if (!order && parcel?.order) {
+            order = await db.prepare(`
+                SELECT o.*, c.first_name, c.last_name, c.email as customer_email
+                FROM orders o
+                LEFT JOIN customers c ON o.customer_shopify_id = c.shopify_id
+                WHERE o.order_number = ?
+            `).get(parcel.order.order_number);
+        }
         // A Delhivery label carries the AWB, not the order number: find the order through it.
         let scannedShipment = null;
         if (!order && /^\d{10,16}$/.test(id)) {
@@ -217,7 +242,22 @@ app.get('/api/scanner/lookup/:id', authMiddleware, async (req, res) => {
                 order.shipment = null;
             }
 
-            console.log(`✅ [FOUND] Order ${order.order_number} with ${(order.line_items || []).length} items`);
+            // The parcel scanned (re-made, support…): its own packed line, status and warning.
+            if (parcel) {
+                const s = parcel.ship;
+                order.parcel = { ref: parcel.ref, kind: parcel.kind, awb: s?.awb || null, source_ref: s?.source_ref || null, products: s?.products_desc || null };
+                order.parcel_warning = parcel.warning;
+                if (parcel.kind !== 'order') {
+                    try { order.packed = await require('./routes/packing').packedRow(parcel.ref); } catch { /* keep the order's */ }
+                    if (s?.awb) {
+                        try {
+                            const st = await require('./services/shipping').statusOf({ awbs: [s.awb] });
+                            if (st.by_awb[s.awb]) order.shipment = st.by_awb[s.awb];
+                        } catch { /* keep the order's */ }
+                    }
+                }
+            }
+            console.log(`✅ [FOUND] Order ${order.order_number}${parcel && parcel.ref !== order.order_number ? ` (parcel ${parcel.ref})` : ''} with ${(order.line_items || []).length} items`);
             return res.json(order);
         } else {
             console.log(`❌ [NOT FOUND] No order matches "${id}"`);

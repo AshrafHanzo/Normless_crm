@@ -859,6 +859,21 @@ export default function WhatsAppInbox({ brand: brandKey = 'crewfit' }) {
         return moved ? next : list
       })
     }
+    // A customer's photo or file is downloaded a moment after its message arrives: put the file on
+    // the message already on screen as soon as it lands, without a reload.
+    if (m && !m.error && m.media?.length) {
+      const now = new Map(m.media.map(x => [x.id, x]))
+      setMessages(list => {
+        let moved = false
+        const next = list.map(x => {
+          const f = now.get(x.id)
+          if (!f || (f.media_url === x.media_url && f.media_mime === x.media_mime && f.media_name === x.media_name)) return x
+          moved = true
+          return { ...x, media_url: f.media_url, media_mime: f.media_mime, media_name: f.media_name }
+        })
+        return moved ? next : list
+      })
+    }
     // The 24-hour countdown moves whether or not anything new arrives, so the header is
     // refreshed too. The lead form is left alone:
     // somebody may be typing in it.

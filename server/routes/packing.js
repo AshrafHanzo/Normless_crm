@@ -104,6 +104,77 @@ async function localOrder(orderNumber) {
 
 const hydrate = (row) => (row ? { ...row, items: safeJson(row.items_json, []) } : null);
 
+// Delhivery already has the parcel: picked up, on the way, delivered or coming back.
+const WITH_DELHIVERY = ['in_transit', 'out_for_delivery', 'ndr', 'delivered', 'rto_transit', 'rto_returned', 'lost'];
+const BUCKET_WORDS = {
+    in_transit: 'in transit', out_for_delivery: 'out for delivery', ndr: 'a failed delivery attempt',
+    delivered: 'delivered', rto_transit: 'coming back to us (RTO)', rto_returned: 'returned to us (RTO)', lost: 'lost',
+};
+const bare = (v) => String(v || '').trim().replace(/^#/, '').toUpperCase();
+
+/**
+ * Which parcel a scanned code means: an AWB, a Delhivery order id ("13584A" re-made, "13584S" from
+ * a support ticket, "M1001" manual or marketing, "EXC-…"), or a plain order number. Each parcel has
+ * its own line in the dispatch log (`ref`): the order number for the order's own parcel, else its
+ * Delhivery order id, so re-made, support and marketing parcels are counted too.
+ */
+async function resolveParcel(code) {
+    const raw = String(code ?? '').trim();
+    if (!raw) return null;
+    const flat = raw.replace(/\s+/g, '');
+    let ship = null;
+    if (/^\d{10,20}$/.test(flat)) {
+        ship = (await db.query(`SELECT * FROM shipments WHERE awb = $1`, [flat])).rows[0] || null;
+    }
+    if (!ship && /[A-Za-z]/.test(flat)) {
+        ship = (await db.query(
+            `SELECT * FROM shipments WHERE UPPER(LTRIM(delhivery_order, '#')) = $1 AND COALESCE(direction, 'forward') = 'forward'
+              ORDER BY id DESC LIMIT 1`, [bare(flat)])).rows[0] || null;
+    }
+    let order = null;
+    if (ship?.order_number) order = await localOrder(ship.order_number);
+    if (!ship) {
+        const num = orderKey(flat);
+        order = await localOrder(num);
+        if (!order && !/^\d{10,20}$/.test(flat)) return null;
+        if (order) {
+            // The order's current parcel: a live one before a cancelled one, the newest first.
+            ship = (await db.query(
+                `SELECT * FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
+                  ORDER BY (bucket = 'cancelled'), COALESCE(manifested_at, created_at) DESC LIMIT 1`, [order.order_number])).rows[0] || null;
+        }
+    }
+    if (!ship && !order) return null;
+    const own = !ship || !ship.delhivery_order || bare(ship.delhivery_order) === bare(order?.order_number);
+    const ref = own && order ? order.order_number
+        : (/^\d/.test(bare(ship.delhivery_order)) ? `#${bare(ship.delhivery_order)}` : bare(ship.delhivery_order));
+    const kind = own ? 'order'
+        : ship.source === 'manual' ? (String(ship.source_ref || '').startsWith('marketing:') ? 'marketing' : String(ship.source_ref || '').startsWith('support:') ? 'support' : 'manual')
+            : /S\d*$/.test(bare(ship.delhivery_order)) ? 'support' : ship.recreated_from || /[A-Z]$/.test(bare(ship.delhivery_order)) ? 'recreated' : 'other';
+    let warning = null;
+    if (ship && WITH_DELHIVERY.includes(ship.bucket)) {
+        warning = { kind: 'with_delhivery', text: `Delhivery already has this parcel: it is ${BUCKET_WORDS[ship.bucket] || ship.status}. This looks like a duplicate.` };
+    } else if (ship?.bucket === 'cancelled') {
+        warning = { kind: 'cancelled', text: ship.recreated_as ? `This label (AWB ${ship.awb}) was cancelled: use the new label, AWB ${ship.recreated_as}.` : `AWB ${ship.awb} is CANCELLED by Delhivery: don't send this label.` };
+    }
+    return { ref, kind, ship, order, warning };
+}
+
+/** A dispatch-log row for a parcel that isn't an order's own (re-made, support, marketing, manual). */
+function parcelRowValues(p, extra) {
+    const s = p.ship || {};
+    const lines = safeJson(p.order?.line_items_json, []);
+    const items = (p.kind === 'recreated' && lines.length)
+        ? lines.map(it => ({ title: it.title, variant: it.variant || null, quantity: Number(it.quantity) || 0, shopify_variant_id: it.shopify_variant_id || null }))
+        : [{ title: s.products_desc || 'Parcel', variant: null, quantity: Number(s.pieces) || 1 }];
+    return [p.ref, p.order?.shopify_id || null, s.awb || null, 'Delhivery',
+        s.awb ? `https://www.delhivery.com/track-v2/package/${encodeURIComponent(s.awb)}` : null,
+        s.consignee_name || null, s.consignee_phone || null, p.order?.customer_email || null, s.consignee_address || null,
+        s.consignee_city || null, s.consignee_state || null, s.consignee_pincode || null,
+        Number(s.total_amount) || null, items.reduce((n, it) => n + it.quantity, 0), JSON.stringify(items),
+        extra.note, extra.by];
+}
+
 /** One row of the dispatch log, by order number. Used by the scanner to say "already packed". */
 async function packedRow(orderNumber) {
     const r = await db.query('SELECT * FROM packed_orders WHERE order_number = $1', [orderNumber]);
@@ -119,13 +190,37 @@ async function packedRow(orderNumber) {
  */
 router.post('/packed', async (req, res) => {
     try {
-        const orderNumber = orderKey(req.body?.order_number);
-        if (!orderNumber) return res.status(400).json({ error: 'Which order was packed?' });
+        const code = trim(req.body?.code) || trim(req.body?.order_number);
+        if (!code) return res.status(400).json({ error: 'Which order was packed?' });
+        const parcel = await resolveParcel(code);
+        if (!parcel) return res.status(404).json({ error: `"${code}" isn't an order, AWB or shipment the CRM knows — run a sync and scan it again.` });
+        const orderNumber = parcel.ref;
 
         const existing = await packedRow(orderNumber);
         if (existing) return res.json({ packed: existing, already: true });
 
-        const order = await localOrder(orderNumber);
+        // Already picked up / delivered, or a dead label: refused unless the bench insists (force).
+        if (parcel.warning && !req.body?.force) {
+            return res.status(409).json({ error: `${orderNumber}: ${parcel.warning.text}`, warning: parcel.warning.kind, ref: orderNumber });
+        }
+
+        // Re-made, support, marketing and manual parcels: recorded from the shipment itself.
+        if (parcel.kind !== 'order') {
+            if (parcel.order?.cancelled_at) return res.status(409).json({ error: `Order ${parcel.order.order_number} is cancelled — it should not be going out.` });
+            const r = await db.query(
+                `INSERT INTO packed_orders
+                   (order_number, shopify_order_id, awb, courier, tracking_url, customer_name,
+                    customer_phone, customer_email, ship_address, ship_city, ship_state, ship_pincode,
+                    total_price, total_qty, items_json, note, packed_by)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                 ON CONFLICT (order_number) DO NOTHING RETURNING *`,
+                parcelRowValues(parcel, { note: trim(req.body?.note) || `${parcel.kind} parcel`, by: req.user?.username || null }));
+            if (!r.rows[0]) return res.json({ packed: await packedRow(orderNumber), already: true });
+            console.log(`📦 ${orderNumber} (${parcel.kind}) packed by ${req.user?.username || 'unknown'} · AWB ${r.rows[0].awb || '-'}`);
+            return res.status(201).json({ packed: hydrate(r.rows[0]), already: false });
+        }
+
+        const order = parcel.order;
         if (!order) return res.status(404).json({ error: `Order ${orderNumber} is not in the CRM yet — run a sync and scan it again.` });
         if (order.cancelled_at) return res.status(409).json({ error: `Order ${orderNumber} is cancelled — it should not be going out.` });
         // A held order is one somebody deliberately stopped. The bench can still record it after
@@ -152,7 +247,7 @@ router.post('/packed', async (req, res) => {
              ON CONFLICT (order_number) DO NOTHING
              RETURNING *`,
             [orderNumber, order.shopify_id,
-                trim(req.body?.awb) || fromShopify.awb || null, fromShopify.courier || null, fromShopify.tracking_url || null,
+                trim(req.body?.awb) || parcel.ship?.awb || fromShopify.awb || null, fromShopify.courier || null, fromShopify.tracking_url || null,
                 fromShopify.customer_name || trim(localName), fromShopify.customer_phone || trim(order.customer_phone),
                 fromShopify.customer_email || trim(order.customer_email), fromShopify.ship_address || null,
                 fromShopify.ship_city || null, fromShopify.ship_state || null, fromShopify.ship_pincode || null,
@@ -291,3 +386,4 @@ router.delete('/packed/:id', async (req, res) => {
 
 module.exports = router;
 module.exports.packedRow = packedRow;
+module.exports.resolveParcel = resolveParcel;

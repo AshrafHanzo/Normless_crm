@@ -227,7 +227,8 @@ const orderOf = (ref) => {
     if (!r) return null;
     // A re-made order carries a suffix: "12654A" when cloned in the portal (the team's way, and
     // now the CRM's too), "#13584-R1" from the CRM's first version.
-    const base = r.replace(/-R\d+$/i, '').replace(/^(#?\d+)[A-Z]$/i, '$1');
+    // A support ticket's parcel is "13584S", "13584S2"…
+    const base = r.replace(/-R\d+$/i, '').replace(/^(#?\d+)(?:S\d+|[A-Z])$/i, '$1');
     return base.startsWith('#') ? base : `#${base}`;
 };
 const digitsOf = (orderNumber) => String(orderNumber || '').replace(/\D/g, '');
@@ -1161,8 +1162,22 @@ async function createManual(input = {}, { actor } = {}) {
     if (pin && !pin.serviceable) throw bad(`Delhivery doesn't deliver to ${facts.pin}`);
     if (pin && facts.payment_mode === 'COD' && !pin.cod) throw bad(`Delhivery has no COD at ${facts.pin}`);
 
-    const n = (await db.query(`SELECT nextval('shipments_manual_seq') AS n`)).rows[0].n;
-    const ref = `M${n}`;
+    // A parcel sent from a support ticket for an order is "<order>S" (13584S, then 13584S2…), so it
+    // reads as that order's support parcel; anything else typed in is M1001, M1002…
+    const ticketOrder = /^support:\d+$/.test(String(input.source_ref || '')) && clean(input.order_number)
+        ? String(orderOf(input.order_number) || '').replace(/^#/, '') : '';
+    let ref;
+    if (/^\d{3,8}$/.test(ticketOrder)) {
+        const used = (await db.query(
+            `SELECT UPPER(LTRIM(delhivery_order, '#')) AS r FROM shipments WHERE UPPER(LTRIM(delhivery_order, '#')) ~ $1`,
+            [`^${ticketOrder}S[0-9]*$`])).rows.map(x => x.r);
+        let k = 1;
+        while (used.includes(k === 1 ? `${ticketOrder}S` : `${ticketOrder}S${k}`)) k++;
+        ref = k === 1 ? `${ticketOrder}S` : `${ticketOrder}S${k}`;
+    } else {
+        const n = (await db.query(`SELECT nextval('shipments_manual_seq') AS n`)).rows[0].n;
+        ref = `M${n}`;
+    }
     const box = s.boxes.find(b => b.key === input.box) || s.boxes.find(b => b.key === s.default_box) || s.boxes[0];
     const pack = { box: box.key, items_g: facts.quantity * (s.default_item_g || 300) };
     const choice = { box: box.key, weight_g: input.weight_g, length_cm: input.l, width_cm: input.b, height_cm: input.h,
