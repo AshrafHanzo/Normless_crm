@@ -33,6 +33,7 @@ const FEATURES = {
     email_agent: 'Email agent (contact@)',
     cf_assistant: 'Crewfit assistant',
     cf_billing: 'Crewfit billing reader',
+    invoice_reader: 'Purchase invoice reader',
 };
 
 function costOf(model, usage = {}) {
@@ -107,4 +108,54 @@ async function summary(days = 30) {
     };
 }
 
-module.exports = { record, monthSpend, summary, costOf, PRICES, FEATURES };
+/**
+ * The spend report: for each month (or day) between `from` and `to` (India dates), what the AI
+ * cost by feature and what it did for that money — chats the WhatsApp agent worked, replies it
+ * sent, questions it passed to the team, tickets it raised, emails it answered.
+ */
+async function report({ from, to, by = 'month' } = {}) {
+    const day = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : null);
+    const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+    to = day(to) || today;
+    from = day(from) || `${to.slice(0, 4)}-${to.slice(5, 7)}-01`;
+    if (from > to) [from, to] = [to, from];
+    const unit = by === 'day' ? 'day' : 'month';
+    const P = (col) => `TO_CHAR(date_trunc('${unit}', ${col} AT TIME ZONE 'Asia/Kolkata'), '${unit === 'day' ? 'YYYY-MM-DD' : 'YYYY-MM'}')`;
+    const IN = (col) => `(${col} AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $1::date AND $2::date`;
+    const q = (sql) => db.query(sql, [from, to]).then(r => r.rows).catch(() => []);
+    const [spend, replies, asked, tickets, emails] = await Promise.all([
+        q(`SELECT ${P('created_at')} AS p, SUM(cost_usd)::float AS usd, COUNT(*)::int AS calls,
+                  COALESCE(SUM(cost_usd) FILTER (WHERE feature = 'nl_agent'), 0)::float AS agent,
+                  COALESCE(SUM(cost_usd) FILTER (WHERE feature = 'nl_bot'), 0)::float AS bot,
+                  COALESCE(SUM(cost_usd) FILTER (WHERE feature = 'email_agent'), 0)::float AS email,
+                  COALESCE(SUM(cost_usd) FILTER (WHERE feature NOT IN ('nl_agent', 'nl_bot', 'email_agent')), 0)::float AS other,
+                  COUNT(DISTINCT conversation_id) FILTER (WHERE feature = 'nl_agent')::int AS chats
+             FROM ai_usage WHERE ${IN('created_at')} GROUP BY 1`),
+        q(`SELECT ${P('created_at')} AS p, COUNT(*)::int AS n FROM wa_messages
+            WHERE direction = 'out' AND sender_type = 'ai' AND ${IN('created_at')} GROUP BY 1`),
+        q(`SELECT ${P('created_at')} AS p, COUNT(*)::int AS n FROM nl_ai_questions WHERE ${IN('created_at')} GROUP BY 1`),
+        q(`SELECT ${P('created_at')} AS p, COUNT(*)::int AS n FROM support_tickets WHERE created_by = 'ai-agent' AND ${IN('created_at')} GROUP BY 1`),
+        q(`SELECT ${P('created_at')} AS p, COUNT(*)::int AS n FROM email_messages
+            WHERE direction = 'out' AND sender_user = 'ai-agent' AND status <> 'failed' AND ${IN('created_at')} GROUP BY 1`),
+    ]);
+    const keys = [...new Set([spend, replies, asked, tickets, emails].flat().map(r => r.p))].sort();
+    const pick = (list, p) => list.find(r => r.p === p) || {};
+    const rows = keys.map(p => {
+        const s = pick(spend, p);
+        const row = {
+            period: p, usd: s.usd || 0, agent_usd: s.agent || 0, bot_usd: s.bot || 0, email_usd: s.email || 0, other_usd: s.other || 0,
+            calls: s.calls || 0, chats: s.chats || 0, replies: pick(replies, p).n || 0, asked_team: pick(asked, p).n || 0,
+            tickets: pick(tickets, p).n || 0, emails: pick(emails, p).n || 0,
+        };
+        row.per_chat_usd = row.chats ? row.agent_usd / row.chats : null;
+        row.per_reply_usd = row.replies ? row.agent_usd / row.replies : null;
+        return row;
+    });
+    const sum = (k) => rows.reduce((n, r) => n + (r[k] || 0), 0);
+    const total = { period: 'Total', ...Object.fromEntries(['usd', 'agent_usd', 'bot_usd', 'email_usd', 'other_usd', 'calls', 'chats', 'replies', 'asked_team', 'tickets', 'emails'].map(k => [k, sum(k)])) };
+    total.per_chat_usd = total.chats ? total.agent_usd / total.chats : null;
+    total.per_reply_usd = total.replies ? total.agent_usd / total.replies : null;
+    return { from, to, by: unit, rows, total };
+}
+
+module.exports = { record, monthSpend, summary, report, costOf, PRICES, FEATURES };

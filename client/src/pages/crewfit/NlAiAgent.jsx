@@ -451,6 +451,90 @@ export function QuestionCard({ q, onDone, compact = false }) {
   )
 }
 
+/* ── Spend report: what the AI cost and what it did, month by month ──────────────────────── */
+
+const istDay = (d) => new Date(d.getTime() + 5.5 * 3600000).toISOString().slice(0, 10)
+function SpendReport() {
+  const apiFetch = useApi()
+  const toast = useToast()
+  const now = new Date()
+  const [from, setFrom] = useState(() => istDay(new Date(now.getFullYear(), now.getMonth() - 2, 1, 12)))
+  const [to, setTo] = useState(() => istDay(now))
+  const [by, setBy] = useState('month')
+  const [r, setR] = useState(null)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    setR(null)
+    apiFetch(`${API}/spend/report?from=${from}&to=${to}&by=${by}`).then(x => setR(x && !x.error ? x : { error: x?.error || 'Could not load the report' }))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from, to, by])
+  const download = async () => {
+    setBusy(true)
+    const x = await apiFetch(`${API}/spend/report?from=${from}&to=${to}&by=${by}&format=csv`, { responseType: 'blob' })
+    setBusy(false)
+    if (!x || x.error) return toast.error(x?.error || 'Download failed')
+    const href = URL.createObjectURL(x.blob)
+    const a = document.createElement('a')
+    a.href = href; a.download = x.filename || `ai-spend-${from}-to-${to}.csv`
+    document.body.appendChild(a); a.click(); a.remove()
+    URL.revokeObjectURL(href)
+  }
+  const rate = r?.usd_inr
+  const label = (p) => (by === 'day'
+    ? new Date(`${p}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+    : new Date(`${p}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }))
+  const cells = (x) => (
+    <>
+      <td className="num"><b>{inr(x.usd, rate)}</b><div className="voa-muted">{usd(x.usd)}</div></td>
+      <td className="num">{inr(x.agent_usd, rate)}</td>
+      <td className="num">{inr(x.bot_usd, rate)}</td>
+      <td className="num">{inr(x.email_usd, rate)}</td>
+      <td className="num">{x.other_usd > 0 ? inr(x.other_usd, rate) : '—'}</td>
+      <td className="num">{count(x.chats)}</td>
+      <td className="num">{count(x.replies)}</td>
+      <td className="num">{count(x.asked_team)}</td>
+      <td className="num">{count(x.tickets)}</td>
+      <td className="num">{count(x.emails)}</td>
+      <td className="num">{x.per_chat_usd != null ? <>{inr(x.per_chat_usd, rate)}<div className="voa-muted">{usd(x.per_chat_usd, 3)}</div></> : '—'}</td>
+    </>
+  )
+  return (
+    <div className="was-card wac" style={{ marginTop: 18 }}>
+      <div className="wac-chart-head" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <h3>Spend report</h3>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <input type="date" aria-label="From" value={from} max={to} onChange={e => e.target.value && setFrom(e.target.value)} />
+          <span className="voa-muted">to</span>
+          <input type="date" aria-label="To" value={to} min={from} onChange={e => e.target.value && setTo(e.target.value)} />
+          <div className="voa-seg" role="group" aria-label="Group by">
+            <button type="button" className={by === 'month' ? 'active' : ''} onClick={() => setBy('month')}>By month</button>
+            <button type="button" className={by === 'day' ? 'active' : ''} onClick={() => setBy('day')}>By day</button>
+          </div>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={download} disabled={busy || !r?.rows?.length}>
+            <Icon name="download" size={14} /> {busy ? 'Preparing…' : 'Download CSV'}</button>
+        </div>
+      </div>
+      <p className="voa-muted" style={{ margin: '0 0 10px' }}>What the AI cost and what it did for it. Rupees at ₹{rate || 88} to the dollar (set on the Overview).
+        "Questions to the team" are chats it handed to a person; a falling cost per chat means the agent is getting cheaper to run.</p>
+      {!r ? <Loading /> : r.error ? <p className="voa-warn">{r.error}</p> : !r.rows.length ? <p className="voa-muted">Nothing spent in these dates.</p> : (
+        <div className="data-table-wrapper" style={{ overflowX: 'auto' }}>
+          <table className="data-table">
+            <thead><tr>
+              <th>{by === 'day' ? 'Day' : 'Month'}</th><th className="num">Total</th><th className="num">WhatsApp agent</th><th className="num">WhatsApp bot</th>
+              <th className="num">Email agent</th><th className="num">Other</th><th className="num">Chats worked</th><th className="num">Replies sent</th>
+              <th className="num">Questions to team</th><th className="num">Tickets raised</th><th className="num">Emails answered</th><th className="num">Cost per chat</th>
+            </tr></thead>
+            <tbody>
+              {r.rows.map(x => <tr key={x.period}><td className="cell-primary" style={{ whiteSpace: 'nowrap' }}>{label(x.period)}</td>{cells(x)}</tr>)}
+              {r.rows.length > 1 && <tr style={{ fontWeight: 600 }}><td>Total</td>{cells(r.total)}</tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /* ── Spend ────────────────────────────────────────────────────────────────────────────────── */
 
 function SpendTab() {
@@ -537,6 +621,7 @@ function SpendTab() {
           </div>
         </div>
       )}
+      <SpendReport />
     </>
   )
 }

@@ -414,6 +414,30 @@ function PurchaseDrawer({ bill, suppliers, onClose, onSaved, onSupplierAdded, ap
   }
 
   const [addingVendor, setAddingVendor] = useState(false)
+  // Fill the form from a photo or PDF of the invoice: Claude reads it, the team checks and saves.
+  const [reading, setReading] = useState(false)
+  const [readNote, setReadNote] = useState(null)   // { notes, already, file } after a read
+  const readInvoice = async (file) => {
+    if (!file) return
+    setReading(true); setError(''); setReadNote(null)
+    const fd = new FormData()
+    fd.append('file', file)
+    const r = await apiFetch('/api/invoices/purchase/read', { method: 'POST', body: fd })
+    setReading(false)
+    if (!r || r.error) { setError(r?.error || 'Could not read the invoice'); return }
+    const b = r.bill
+    const keep = (v, old) => (v === '' || v == null ? old : v)
+    setForm(f => ({
+      ...f,
+      purchase_date: keep(b.purchase_date, f.purchase_date), company_name: keep(r.supplier?.name || b.company_name, f.company_name),
+      invoice_no: keep(b.invoice_no, f.invoice_no), gstin: keep(b.gstin || r.supplier?.gstin, f.gstin),
+      location: keep(b.location || r.supplier?.location, f.location), particulars: keep(b.particulars, f.particulars),
+      gst_pct: b.gst_pct === '' ? f.gst_pct : b.gst_pct, qty: b.qty, rate: b.rate,
+      taxable: b.taxable, gst_amount: b.gst_amount, gross: b.gross,
+      supplier_id: r.supplier?.id || '', ...(r.supplier ? { intra_state: r.supplier.intra_state } : {}),
+    }))
+    setReadNote({ notes: r.notes, already: r.already_recorded, file: file.name })
+  }
 
   const pickSupplier = (id) => {
     const s = suppliers.find(x => String(x.id) === String(id))
@@ -469,6 +493,26 @@ function PurchaseDrawer({ bill, suppliers, onClose, onSaved, onSupplierAdded, ap
         </div>
 
         <div className="drawer-body">
+          {!form.id && (
+            <div className="card" style={{ padding: 12, marginBottom: 14, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <label className="btn btn-secondary btn-sm" style={{ cursor: reading ? 'wait' : 'pointer', margin: 0 }}>
+                <Icon name="upload" size={14} style={{ marginRight: 6, verticalAlign: '-2px' }} />
+                {reading ? 'Reading the invoice…' : 'Fill from invoice photo or PDF'}
+                <input type="file" accept="application/pdf,image/jpeg,image/png,image/webp" hidden disabled={reading}
+                  onChange={e => { readInvoice(e.target.files?.[0]); e.target.value = '' }} />
+              </label>
+              <span style={{ fontSize: 12.5, color: 'var(--text-muted)', flex: '1 1 240px' }}>
+                The details are read from the bill and filled in below. Check every figure before saving.
+              </span>
+            </div>
+          )}
+          {readNote && (
+            <div className={readNote.already ? 'calc-warning' : 'card'} style={{ padding: 10, marginBottom: 14, fontSize: 13 }}>
+              {readNote.already && <b style={{ display: 'block' }}>This invoice number is already recorded for this supplier.</b>}
+              Filled from {readNote.file}. Please check the date, invoice number, GST rate and amounts against the bill.
+              {readNote.notes && <div style={{ marginTop: 4, color: 'var(--warning)' }}>{readNote.notes}</div>}
+            </div>
+          )}
           {error && <div className="calc-warning">{error}</div>}
 
           <div className="form-section">Supplier</div>

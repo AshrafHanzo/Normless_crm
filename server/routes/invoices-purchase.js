@@ -369,6 +369,30 @@ router.post('/import', sheetUpload.single('file'), async (req, res) => {
     }
 });
 
+// POST /api/invoices/purchase/read (file) — read a supplier invoice (photo or PDF) into the bill form's
+// fields. Nothing is saved: the team checks the form and saves it themselves.
+const invoiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+router.post('/read', invoiceUpload.single('file'), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'Choose a photo or PDF of the invoice' });
+        const out = await require('../services/invoice-reader').readInvoice(req.file);
+        // The supplier as already on file, matched by GSTIN or name, so its defaults come along.
+        const sup = (await db.query(
+            `SELECT id, name, gstin, location, intra_state FROM gst_suppliers
+              WHERE ($1 <> '' AND UPPER(gstin) = $1) OR LOWER(TRIM(name)) = LOWER(TRIM($2)) ORDER BY ($1 <> '' AND UPPER(gstin) = $1) DESC LIMIT 1`,
+            [out.bill.gstin || '', out.bill.company_name || ''])).rows[0] || null;
+        const dup = out.bill.invoice_no ? (await db.query(
+            `SELECT id FROM gst_purchases WHERE LOWER(invoice_no) = LOWER($1)
+               AND LOWER(COALESCE(NULLIF(gstin, ''), company_name)) = LOWER(COALESCE(NULLIF($2, ''), $3)) LIMIT 1`,
+            [out.bill.invoice_no, out.bill.gstin || '', out.bill.company_name || ''])).rows[0] : null;
+        res.json({ ...out, supplier: sup, already_recorded: !!dup });
+    } catch (err) {
+        if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'The file is over 10 MB' });
+        console.error('invoice read error:', err.message);
+        res.status(err.status || 502).json({ error: err.status ? err.message : `Couldn't read the invoice (${String(err.message).slice(0, 120)})` });
+    }
+});
+
 // GET /api/invoices/purchase/suppliers — the autofill list, busiest first
 router.get('/suppliers', async (req, res) => {
     try {

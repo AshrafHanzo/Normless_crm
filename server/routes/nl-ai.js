@@ -94,6 +94,33 @@ router.get('/spend', manage, async (req, res) => {
     } catch (err) { fail(res, err, 'load the spend'); }
 });
 
+// GET /spend/report?from=&to=&by=month|day&format=csv — what the AI cost and what it did, by period
+router.get('/spend/report', manage, async (req, res) => {
+    try {
+        const s = await readSettings(req.waLine.id);
+        const rate = Number(s.agent.usd_inr) || 0;
+        const r = await usage.report(req.query);
+        if (req.query.format !== 'csv') return res.json({ ...r, usd_inr: rate });
+        const inr = (v) => (v == null ? '' : rate ? Math.round(v * rate * 100) / 100 : '');
+        const usd = (v) => (v == null ? '' : Math.round(v * 10000) / 10000);
+        const line = (x) => ({
+            period: x.period, usd: usd(x.usd), inr: inr(x.usd), agent: usd(x.agent_usd), bot: usd(x.bot_usd), email: usd(x.email_usd), other: usd(x.other_usd),
+            chats: x.chats, replies: x.replies, asked: x.asked_team, tickets: x.tickets, emails: x.emails,
+            per_chat: usd(x.per_chat_usd), per_chat_inr: inr(x.per_chat_usd), per_reply: usd(x.per_reply_usd), calls: x.calls,
+        });
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="ai-spend-${r.from}-to-${r.to}.csv"`);
+        res.send(require('../utils/csv').toCsv([...r.rows, r.total].map(line), [
+            { key: 'period', label: r.by === 'day' ? 'Day' : 'Month' }, { key: 'usd', label: 'Total cost (USD)' }, { key: 'inr', label: `Total cost (INR @ ${rate || '?'})` },
+            { key: 'agent', label: 'WhatsApp AI agent (USD)' }, { key: 'bot', label: 'WhatsApp bot (USD)' }, { key: 'email', label: 'Email agent (USD)' }, { key: 'other', label: 'Other AI (USD)' },
+            { key: 'chats', label: 'Chats the agent worked' }, { key: 'replies', label: 'AI replies sent' }, { key: 'asked', label: 'Questions to the team' },
+            { key: 'tickets', label: 'Tickets the AI raised' }, { key: 'emails', label: 'Emails the AI answered' },
+            { key: 'per_chat', label: 'Agent cost per chat (USD)' }, { key: 'per_chat_inr', label: 'Agent cost per chat (INR)' },
+            { key: 'per_reply', label: 'Agent cost per reply (USD)' }, { key: 'calls', label: 'AI calls' },
+        ]));
+    } catch (err) { fail(res, err, 'make the spend report'); }
+});
+
 router.post('/try', manage, async (req, res) => {
     try {
         const turns = (Array.isArray(req.body?.turns) ? req.body.turns : [])
