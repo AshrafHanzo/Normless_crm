@@ -610,6 +610,111 @@ function PurchaseDrawer({ bill, suppliers, onClose, onSaved, onSupplierAdded, ap
   )
 }
 
+/* ────────────────────────────── purchase import ────────────────────────────── */
+
+/**
+ * Bills from an Excel or CSV sheet: download the template, choose the file, check it (nothing is
+ * saved), then import the new bills. Bills already recorded (same supplier and invoice number) are
+ * skipped, so importing the same sheet twice is safe.
+ */
+function PurchaseImport({ onClose, onDone, apiFetch, toast, download }) {
+  const [file, setFile] = useState(null)
+  const [check, setCheck] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const send = async (dry) => {
+    setBusy(true); setError('')
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('dry', dry ? '1' : '0')
+    const r = await apiFetch('/api/invoices/purchase/import', { method: 'POST', body: fd })
+    setBusy(false)
+    if (!r || r.error) { setError(r?.error || 'Could not read that sheet'); return null }
+    return r
+  }
+  const runCheck = async () => { const r = await send(true); if (r) setCheck(r) }
+  const runImport = async () => {
+    const r = await send(false)
+    if (!r) return
+    toast.success(`${num(r.added)} bill${r.added === 1 ? '' : 's'} imported${r.duplicates ? ` · ${num(r.duplicates)} already recorded, skipped` : ''}${r.errors ? ` · ${num(r.errors)} with problems, skipped` : ''}`)
+    if (r.failed?.length) toast.error(`${r.failed.length} could not be saved: ${r.failed.slice(0, 3).map(f => `line ${f.line} ${f.error}`).join('; ')}`)
+    onDone()
+  }
+  const label = { new: 'New', duplicate: 'Already recorded', error: 'Problem' }
+  const badge = { new: 'fulfilled', duplicate: 'pending', error: 'cancelled' }
+
+  return (
+    <div className="drawer-overlay" onClick={onClose}>
+      <div className="drawer drawer-wide" onClick={e => e.stopPropagation()}>
+        <div className="drawer-header">
+          <h2 style={{ fontSize: 17 }}>Import purchase bills</h2>
+          <button className="btn-icon" onClick={onClose}><Icon name="close" size={16} /></button>
+        </div>
+        <div className="drawer-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div className="card" style={{ padding: 14 }}>
+            <p style={{ margin: '0 0 10px', color: 'var(--text-secondary)', fontSize: 13.5 }}>
+              Fill the template (one row per bill) and upload it as Excel (.xlsx) or CSV. Date, supplier name, invoice number and GST % are
+              required, plus either Qty and Rate, the taxable value or the gross total. The template's second sheet explains every column.
+            </p>
+            <button className="btn btn-secondary btn-sm" onClick={() => download('/api/invoices/purchase/template.xlsx', 'purchase-bills-template.xlsx')}>
+              <Icon name="download" size={14} style={{ marginRight: 6, verticalAlign: '-2px' }} />Download the template
+            </button>
+          </div>
+
+          <div className="input-group">
+            <label htmlFor="pi-file">Excel or CSV file</label>
+            <input id="pi-file" type="file" accept=".xlsx,.csv" disabled={busy}
+              onChange={e => { setFile(e.target.files?.[0] || null); setCheck(null); setError('') }} />
+          </div>
+          {error && <div className="calc-warning">{error}</div>}
+
+          {check && (
+            <>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 13.5 }}>
+                <span className="status-badge fulfilled">{num(check.new)} new</span>
+                <span className="status-badge pending">{num(check.duplicates)} already recorded</span>
+                <span className="status-badge cancelled">{num(check.errors)} with problems</span>
+              </div>
+              <div className="data-table-wrapper" style={{ maxHeight: 380, overflow: 'auto' }}>
+                <table className="data-table">
+                  <thead><tr><th>Line</th><th>Date</th><th>Supplier</th><th>Invoice</th><th>GST</th><th>Gross</th><th>Check</th></tr></thead>
+                  <tbody>
+                    {check.lines.map(l => (
+                      <tr key={l.line}>
+                        <td data-label="Line">{l.line}</td>
+                        <td data-label="Date" style={{ whiteSpace: 'nowrap' }}>{l.bill.purchase_date ? day(l.bill.purchase_date) : '—'}</td>
+                        <td data-label="Supplier">{l.bill.company_name || '—'}</td>
+                        <td data-label="Invoice">{l.bill.invoice_no || '—'}</td>
+                        <td data-label="GST">{l.bill.gst_pct != null ? `${Math.round(Number(l.bill.gst_pct) * 10000) / 100}%` : '—'}</td>
+                        <td data-label="Gross">{l.bill.gross != null && l.status !== 'error' ? money(l.bill.gross) : '—'}</td>
+                        <td data-label="Check"><span className={`status-badge ${badge[l.status]}`}>{label[l.status]}</span>
+                          {l.error && <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 2 }}>{l.error}</div>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            {!check ? (
+              <button className="btn btn-primary" disabled={!file || busy} onClick={runCheck}>{busy ? 'Checking…' : 'Check the file'}</button>
+            ) : (
+              <button className="btn btn-primary" disabled={busy || !check.new} onClick={runImport}>
+                {busy ? 'Importing…' : check.new ? `Import ${num(check.new)} new bill${check.new === 1 ? '' : 's'}` : 'Nothing new to import'}
+              </button>
+            )}
+            <button className="btn btn-secondary" onClick={onClose} disabled={busy}>Cancel</button>
+          </div>
+          {check && check.errors > 0 && <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-muted)' }}>Rows with problems are skipped. Fix them in the sheet and import it again: bills already imported are skipped then.</p>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /* ────────────────────────────── purchase ────────────────────────────── */
 
 function PurchaseTab({ apiFetch, toast, isAdmin, download }) {
@@ -623,6 +728,7 @@ function PurchaseTab({ apiFetch, toast, isAdmin, download }) {
   const [reports, setReports] = useState([])
   const [loadingReports, setLoadingReports] = useState(true)
   const [downloading, setDownloading] = useState(null)
+  const [importing, setImporting] = useState(false)
   const billsTable = useServerTable({ sort: 'purchase_date', dir: 'desc' })
   const purchaseReports = useServerTable({ sort: 'created_at', dir: 'desc', limit: 10 })
 
@@ -708,6 +814,13 @@ function PurchaseTab({ apiFetch, toast, isAdmin, download }) {
             onApply={(a, b) => { if (a && b) applyRange(a, b) }}
             onClear={() => applyRange(...lastMonth())} />
           <button className="btn" onClick={() => setEditing(blankBill())}>+ Record bill</button>
+          <button className="btn btn-secondary" onClick={() => setImporting(true)}>
+            <Icon name="upload" size={15} style={{ marginRight: 6, verticalAlign: '-2px' }} />Import
+          </button>
+          <button className="btn btn-secondary" disabled={!bills.length} title="The bills in this period, in the import template's columns"
+            onClick={() => download(`/api/invoices/purchase/export?from=${from}&to=${to}`, `purchase-bills-${from}-to-${to}.xlsx`)}>
+            <Icon name="download" size={15} style={{ marginRight: 6, verticalAlign: '-2px' }} />Export data
+          </button>
           <button className="btn btn-primary" onClick={exportPeriod} disabled={exporting || !bills.length}>
             <Icon name="download" size={15} style={{ marginRight: 6, verticalAlign: '-2px' }} />
             {exporting ? 'Exporting…' : 'Export & Download'}
@@ -800,6 +913,11 @@ function PurchaseTab({ apiFetch, toast, isAdmin, download }) {
           onClose={() => setEditing(null)}
           onSupplierAdded={loadSuppliers}
           onSaved={() => { setEditing(null); loadBills(); loadSuppliers() }} />
+      )}
+      {importing && (
+        <PurchaseImport apiFetch={apiFetch} toast={toast} download={download}
+          onClose={() => setImporting(false)}
+          onDone={() => { setImporting(false); loadBills(); loadSuppliers() }} />
       )}
     </>
   )
