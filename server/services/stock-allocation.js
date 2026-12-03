@@ -227,16 +227,27 @@ async function cancelWhy(t) {
     if (!process.env.ANTHROPIC_API_KEY) return { why: 'unknown', note: 'AI not set up on this server' };
     try {
         const response = await ai().messages.create({
-            model: 'claude-haiku-5-5', max_tokens: 150,
+            model: 'claude-haiku-5-5', max_tokens: 400,
+            tools: [{
+                name: 'verdict', description: 'Why the customer wants to cancel.',
+                input_schema: {
+                    type: 'object', required: ['why', 'note'],
+                    properties: {
+                        why: { type: 'string', enum: ['delay', 'other'] },
+                        note: { type: 'string', description: 'The reason in at most 12 words' },
+                    },
+                },
+            }],
+            tool_choice: { type: 'tool', name: 'verdict' },
             system: `You read a Normless (Indian streetwear brand) customer's support history and decide why they want to cancel their order.
 Answer "delay" only if their main reason is that the order is late: not dispatched yet, taking too long, waiting too long, or frustration about the wait.
 Answer "other" for any other main reason (ordered the wrong size or product, changed their mind, no longer needs it, found it cheaper, budget, duplicate order), or if it isn't clear.
-Reply with JSON only: {"why":"delay"|"other","note":"the reason in at most 12 words"}`,
+Give your answer with the verdict tool.`,
             messages: [{ role: 'user', content: text }],
         });
         await require('./ai-usage').record('stock_allocation', response, { ref: t.order_number });
-        const raw = response.content.filter(b => b.type === 'text').map(b => b.text).join('');
-        const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
+        const j = response.content.find(b => b.type === 'tool_use')?.input;
+        if (!j || !j.why) throw new Error(`no verdict (stop: ${response.stop_reason})`);
         const why = j.why === 'delay' ? 'delay' : 'other';
         const note = clean(j.note).slice(0, 160) || null;
         await db.query(`UPDATE support_tickets SET cancel_why = $2, cancel_why_note = $3, cancel_why_key = $4, cancel_why_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -474,6 +485,12 @@ function allocate(units, stock) {
         const want = new Map();
         for (const n of u.needs) want.set(keyOf(n.product, n.size), (want.get(keyOf(n.product, n.size)) || 0) + n.qty);
         for (const [k, q] of want) demand.set(k, (demand.get(k) || 0) + q);
+        // What the ticket or the chat says comes first: it holds the order whatever the stock.
+        if (u.blocked || u.wait_return) {
+            u.allocated = false;
+            u.short_reason = u.blocked || u.wait_return;
+            return;
+        }
         const missing = [...want].filter(([k, q]) => (left.get(k) || 0) < q);
         if (missing.length) {
             u.allocated = false;
@@ -482,11 +499,6 @@ function allocate(units, stock) {
                 const n = u.needs.find(x => keyOf(x.product, x.size) === k);
                 return start.has(k) ? `${n?.product || p} ${n?.size || s} ran out` : `${n?.product || p} ${n?.size || s} not in this stock`;
             }).join('; ');
-            return;
-        }
-        if (u.blocked || u.wait_return) {
-            u.allocated = false;
-            u.short_reason = u.blocked || u.wait_return;
             return;
         }
         if (u.no_courier) {
