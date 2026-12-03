@@ -567,7 +567,7 @@ async function think({ c, lineId, settings, task = null, turns = null, dry = fal
 
     const context = dry && !c.id ? 'This is a test from the AI agent page. There is no real customer, no orders and nothing is sent.' : await contextFor(c, settings.all);
     const did = [];
-    let seen = `${book.text} ${context} 198 24`;
+    let seen = `${book.text} ${context} 198 24 ${msgs.map(m => typeof m.content === 'string' ? m.content : '').join(' ')}`;
 
     for (let round = 0; round < MAX_ROUNDS; round++) {
         const response = await anthropic().beta.messages.create({

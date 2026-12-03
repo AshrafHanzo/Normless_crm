@@ -272,7 +272,7 @@ async function think({ thread, lineId, settings, task }) {
     }
     if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return { nothing: true };
     const context = await contextFor(thread, settings);
-    let seen = `${book.text} ${context} 198 24`;
+    let seen = `${book.text} ${context} 198 24 ${msgs.map(m => typeof m.content === 'string' ? m.content : '').join(' ')}`;
     const did = [];
 
     for (let round = 0; round < MAX_ROUNDS; round++) {

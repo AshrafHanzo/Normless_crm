@@ -222,10 +222,24 @@ async function runTool(name, input, ctx) {
 
 /** Every ₹ figure in the reply must appear somewhere it was allowed to read it. */
 function inventedFigure(text, allowedText) {
-    const known = new Set((String(allowedText).match(/\d[\d,]*(\.\d+)?/g) || []).map(n => Number(n.replace(/,/g, ''))));
+    const nums = [...new Set((String(allowedText).match(/\d[\d,]*(\.\d+)?/g) || []).map(n => Number(n.replace(/,/g, ''))))]
+        .filter(n => Number.isFinite(n) && n > 0);
+    const known = new Set(nums);
+    // Amounts worked out from known ones are fine too: a 50% or 80% refund, or a COD balance
+    // (total minus the advance). Compared to the paisa, and also rounded to the rupee.
+    const money = nums.filter(n => n >= 10 && n < 1e6).slice(0, 400);
+    const derived = (v) => {
+        const near = (x) => Math.abs(x - v) < 0.011 || Math.round(x) === v;
+        if (v === 0) return true;
+        for (const a of money) {
+            if (near(a * 0.5) || near(a * 0.8)) return true;
+            for (const b of money) if (a > b && near(a - b)) return true;
+        }
+        return false;
+    };
     for (const raw of String(text).match(/₹\s?[\d,]+(\.\d+)?/g) || []) {
         const value = Number(raw.replace(/[₹,\s]/g, ''));
-        if (Number.isFinite(value) && !known.has(value)) return value;
+        if (Number.isFinite(value) && !known.has(value) && !derived(value)) return value;
     }
     return null;
 }
