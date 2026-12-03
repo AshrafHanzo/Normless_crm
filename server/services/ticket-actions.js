@@ -1,0 +1,420 @@
+/**
+ * Support work the AI agents (WhatsApp and email) do themselves instead of only raising a ticket:
+ *
+ *  - change_size: before Delhivery picks the parcel up, the size is changed in the shipment details
+ *    (the CRM's copy before an AWB, Delhivery's with an AWB waiting for pickup). The Shopify order is
+ *    NOT edited (the app has no write access). The Size Change ticket keeps the new items, so the
+ *    stock allocation and the packers send the new size; it stays open until the parcel ships.
+ *  - change_address: the same for the delivery address, after checking Delhivery serves the pincode.
+ *    The Address update ticket is recorded and closed.
+ *  - payment_details: what the customer paid, what is due on delivery and what was refunded, read
+ *    from Shopify, so the agent can answer "why did I get only ₹X back" without the team.
+ *  - propose_refund: works out a cancellation refund (80% before the AWB, 50% after, none once
+ *    picked up; a partial COD advance is never refunded) or the ₹198 exchange fee, and puts it on
+ *    the ticket for a person to approve. No money moves until someone approves it (approveRefund).
+ *
+ * Every action only works on an order that belongs to the chat or email thread it came from.
+ */
+
+const db = require('../db/connection');
+const shop = require('./nl-shop');
+
+const clean = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
+const orderKey = (v) => { const d = String(v || '').match(/\d{3,}/)?.[0]; return d ? `#${d}` : null; };
+const money = (n) => Math.round(Number(n || 0) * 100) / 100;
+const SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '2XL', '3XL', 'XXXL', '4XL', '5XL'];
+const normSize = (s) => { const u = clean(s).toUpperCase(); return u === 'XXL' ? '2XL' : u === 'XXXL' ? '3XL' : u; };
+const sameSize = (a, b) => normSize(a) === normSize(b);
+const sizeOf = (variant) => clean(String(variant || '').split('/').pop());
+const lines = (j) => {
+    try { const a = typeof j === 'string' ? JSON.parse(j || '[]') : (j || []); return Array.isArray(a) ? a.filter(li => (Number(li.quantity) || 0) > 0) : []; } catch { return []; }
+};
+const variantOf = (li) => { const v = clean(li.variant || li.variant_title); return v === 'Default Title' ? '' : v; };
+const descOf = (ls) => ls.map(l => `${l.title}${l.variant ? ` - ${l.variant}` : ''} x${l.quantity}`).join(', ').slice(0, 480);
+
+/* ── Whose order, and where its parcel is ─────────────────────────────────────────────────── */
+
+/** The order, if it belongs to this chat or email thread. */
+async function ownOrder(orderNumber, owner) {
+    const num = orderKey(orderNumber);
+    if (!num) return { error: 'Give the order number' };
+    const check = await shop.orderByNumber({ phone: owner.phone || '' }, num, { email: owner.email || null });
+    if (check.error) return { error: check.error };
+    if (check.needs_verification) return { error: `${num} isn't on this customer's phone number or email. Verify it with find_orders first, or raise a ticket for the team.` };
+    const o = (await db.query(
+        `SELECT order_number, shopify_id, line_items_json, total_price, financial_status, fulfillment_status, cancelled_at, tags, email, created_at
+           FROM orders WHERE order_number = $1`, [num])).rows[0];
+    if (!o) return { error: `${num} isn't in the CRM yet; raise a ticket for the team` };
+    if (o.cancelled_at) return { error: `${num} is cancelled` };
+    return { order: o, num };
+}
+
+/** The live forward parcel for an order: null (no AWB yet), or its row with `picked` set. */
+async function parcelOf(num) {
+    const s = (await db.query(
+        `SELECT id, awb, bucket, status, picked_up_at, consignee_pincode FROM shipments
+          WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
+          ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
+    if (!s) return null;
+    return { ...s, picked: s.bucket !== 'waiting_pickup' || !!s.picked_up_at };
+}
+
+/** The customer's open ticket of this reason on the order, or a new one (raised by the agent). */
+async function ticketFor(num, reason, request, owner, { extra = {} } = {}) {
+    const open = (await db.query(
+        `SELECT * FROM support_tickets WHERE order_number = $1 AND reason = $2 AND status NOT IN ('Closed','Cancelled') ORDER BY id DESC LIMIT 1`,
+        [num, reason])).rows[0];
+    if (open) return { ticket: open, created: false };
+    const agent = require('./nl-agent');
+    const conv = owner.convId ? (await db.query(`SELECT customer_name, profile_name, phone FROM wa_conversations WHERE id = $1`, [owner.convId])).rows[0] : null;
+    const thread = owner.threadId ? (await db.query(`SELECT customer_email, customer_name FROM email_threads WHERE id = $1`, [owner.threadId])).rows[0] : null;
+    const order = (await db.query(`SELECT email FROM orders WHERE order_number = $1`, [num])).rows[0];
+    const id = await agent.createTicket({
+        actor: 'ai-agent', source: owner.convId ? 'WhatsApp' : 'Email', order_number: num, reason, request,
+        customer_name: conv?.customer_name || String(conv?.profile_name || '').replace(/^~/, '') || thread?.customer_name || null,
+        customer_phone: conv?.phone || null, customer_email: thread?.customer_email || order?.email || null,
+        wa_conversation_id: owner.convId || null, email_thread_id: owner.threadId || null, ...extra,
+    });
+    const t = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [id])).rows[0];
+    if (owner.convId) {
+        await db.query(`INSERT INTO wa_activity (conversation_id, kind, body, actor) VALUES ($1,'ticket',$2,'ai-agent')`,
+            [owner.convId, `AI agent raised ${ref(t.ref_no)} (${reason}) for ${num}`]).catch(() => {});
+    }
+    return { ticket: t, created: true };
+}
+
+async function note(t, body) {
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+        [t.id, String(body).slice(0, 2000)]);
+}
+
+/* ── change_size ──────────────────────────────────────────────────────────────────────────── */
+
+async function changeSize(input, owner) {
+    const found = await ownOrder(input.order_number, owner);
+    if (found.error) return found;
+    const { order, num } = found;
+    const to = normSize(input.to_size);
+    if (!SIZES.includes(to) && !SIZES.includes(clean(input.to_size).toUpperCase())) return { error: 'Give the new size, e.g. XL' };
+    const parcel = await parcelOf(num);
+    if (parcel?.picked) {
+        return { error: `${num} has already been picked up by Delhivery (AWB ${parcel.awb}), so the size can't be changed now. After delivery it is a size exchange (see the exchange lessons).` };
+    }
+
+    const ls = lines(order.line_items_json).map(li => ({ title: clean(li.title), variant: variantOf(li), quantity: Number(li.quantity) || 1 }));
+    const words = clean(input.product).toLowerCase();
+    const from = input.from_size ? normSize(input.from_size) : null;
+    const fits = ls.filter(l => (!from || sameSize(sizeOf(l.variant), from)) && (!words || l.title.toLowerCase().includes(words.split(/\s+/)[0] || '')));
+    const line = fits.length === 1 ? fits[0] : fits.find(l => words && l.title.toLowerCase().includes(words));
+    if (!line) return { error: `Couldn't tell which item on ${num} to change. Its items: ${ls.map(l => `${l.title} / ${l.variant}`).join('; ')}. Give the product and its current size.` };
+    const old = sizeOf(line.variant);
+    if (sameSize(old, to)) return { error: `${line.title} on ${num} is already ${old}` };
+
+    // The new size must be in stock on the website.
+    const product = (await shop.searchProducts(line.title, 5)).find(p => clean(p.title).toLowerCase() === line.title.toLowerCase())
+        || (await shop.searchProducts(line.title, 1))[0];
+    if (product && !product.sizes_in_stock.some(s => sameSize(s, to))) {
+        return { not_in_stock: true, sizes_in_stock: product.sizes_in_stock, note: `${line.title} in ${to} is out of stock, so the size can't be changed. Offer the sizes in stock.` };
+    }
+
+    const newVariant = line.variant ? line.variant.replace(new RegExp(`\\b${old.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), to) : to;
+    const newLines = ls.map(l => (l === line ? { ...l, variant: newVariant } : l));
+    const request = `Change size of ${line.title} from ${old} to ${to}`;
+    const { ticket, created } = await ticketFor(num, 'Size Change', request, owner);
+
+    // The shipment details: the CRM's copy before an AWB, Delhivery's while it waits for pickup.
+    const shipping = require('./shipping');
+    let applied;
+    try {
+        applied = await shipping.changeForCustomer(num, { products_desc: descOf(newLines), note: `${ref(ticket.ref_no)}: ${request} (AI agent)` }, 'ai-agent');
+    } catch (err) {
+        await note(ticket, `AI agent couldn't change the size in the shipment details: ${err.message}. Please change it by hand.`);
+        return { raised: ref(ticket.ref_no), error: `The size change couldn't be saved (${err.message}); the team will do it on ${ref(ticket.ref_no)}.` };
+    }
+
+    // The ticket keeps the items to send, which the stock allocation and packers go by. It stays
+    // open until the parcel goes out (the allocation closes it then).
+    const items = newLines.map((l, i) => ({ product: l.title, size: sizeOf(l.variant) || 'One size', qty: l.quantity, from_size: ls[i] === line ? old : null }));
+    await db.query(
+        `UPDATE support_tickets SET items = $2, request = $3, action = 'Size Updated', progress = 'In Progress',
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $4::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [ticket.id, JSON.stringify(items), request,
+            `[AI agent] ${old} → ${to} changed in the shipment details${applied.applied === 'delhivery' ? ` and on AWB ${applied.awb}` : ''}. Shopify order not edited.`]);
+    await note(ticket, `Size changed by the AI agent: ${line.title} ${old} → ${to}. ${applied.message}${parcel ? ` AWB ${parcel.awb} already exists: pack the ${to}, not the ${old}.` : ''} The Shopify order still shows ${old}.`);
+    return {
+        size_changed: `${line.title} ${old} → ${to}`, ticket: ref(ticket.ref_no), new_ticket: created || undefined,
+        note: `Done. Tell the customer the size is changed to ${to} in their shipment details, with ticket ${ref(ticket.ref_no)}. Their Shopify order page and confirmation email will still show ${old}; that is expected, and the parcel goes out in ${to}.`,
+    };
+}
+
+/* ── change_address ───────────────────────────────────────────────────────────────────────── */
+
+async function changeAddress(input, owner) {
+    const found = await ownOrder(input.order_number, owner);
+    if (found.error) return found;
+    const { num } = found;
+    const address = clean(input.address);
+    const pincode = String(input.pincode || '').replace(/\D/g, '');
+    if (address.length < 8) return { error: 'Get the full new address (house, street, area) first' };
+    if (!/^[1-9]\d{5}$/.test(pincode)) return { error: 'Get the 6-digit pincode first' };
+    const parcel = await parcelOf(num);
+    if (parcel?.picked) {
+        return { error: `${num} has already been picked up by Delhivery (AWB ${parcel.awb}), so the address can't be changed now. It goes to the old address; if nobody takes it, it comes back to us as an RTO.` };
+    }
+    const pin = await require('./delhivery').pincode(pincode).catch(() => null);
+    if (pin && !pin.serviceable) return { error: `Delhivery doesn't deliver to ${pincode}. Ask the customer for another address.` };
+
+    const request = `Change delivery address to: ${[input.name, address, input.city, input.state, pincode, input.phone].map(clean).filter(Boolean).join(', ')}`;
+    const { ticket } = await ticketFor(num, 'Address update', request, owner);
+    if (parcel && String(parcel.consignee_pincode || '') !== pincode) {
+        await note(ticket, `Customer wants a new pincode (${pincode}) but AWB ${parcel.awb} is already made for ${parcel.consignee_pincode}. Cancel that AWB and re-create it with: ${request}.`);
+        return { raised: ref(ticket.ref_no), note: `The parcel's label is already made for the old pincode, so the team has to re-make it. Tell the customer the request is with the team on ${ref(ticket.ref_no)} and the new address will be used.` };
+    }
+    let applied;
+    try {
+        applied = await require('./shipping').changeForCustomer(num, {
+            name: input.name, phone: input.phone, address, city: input.city, state: input.state, pincode,
+            note: `${ref(ticket.ref_no)}: address changed by the AI agent`,
+        }, 'ai-agent');
+    } catch (err) {
+        await note(ticket, `AI agent couldn't change the address: ${err.message}. Please change it by hand: ${request}.`);
+        return { raised: ref(ticket.ref_no), error: `The address couldn't be saved (${err.message}); the team will do it on ${ref(ticket.ref_no)}.` };
+    }
+    await db.query(
+        `UPDATE support_tickets SET request = $2, action = 'Address Changed', status = 'Closed', progress = 'Completed',
+                resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [ticket.id, request, `[AI agent] ${applied.message} Shopify order not edited.`]);
+    await note(ticket, `Address changed by the AI agent. ${applied.message} The Shopify order still shows the old address.`);
+    return {
+        address_changed: true, ticket: ref(ticket.ref_no),
+        note: `Done. Tell the customer the delivery address is updated in their shipment details (ticket ${ref(ticket.ref_no)}). Their Shopify order page may still show the old address; the parcel goes to the new one.`,
+    };
+}
+
+/* ── payment_details ──────────────────────────────────────────────────────────────────────── */
+
+const restId = (gid) => String(gid || '').match(/(\d+)\s*$/)?.[1] || null;
+
+async function shopifyGet(path) {
+    const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2026-04/${path}`, {
+        headers: { 'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN },
+    });
+    if (res.status === 404) throw Object.assign(new Error('Shopify no longer returns this order (older than 60 days)'), { tooOld: true });
+    if (!res.ok) throw new Error(`Shopify request failed (${res.status})`);
+    return res.json();
+}
+
+/** Money on an order, from Shopify: paid online, due on delivery, refunded, and the Razorpay payment. */
+async function moneyOf(order) {
+    const id = restId(order.shopify_id);
+    if (!id) throw new Error('This order has no Shopify id');
+    const o = (await shopifyGet(`orders/${id}.json?fields=id,total_price,current_total_price,total_outstanding,financial_status,payment_gateway_names,tags,refunds`)).order;
+    const tx = (await shopifyGet(`orders/${id}/transactions.json`)).transactions || [];
+    const ok = tx.filter(t => t.status === 'success');
+    const paid = ok.filter(t => ['sale', 'capture'].includes(t.kind)).reduce((n, t) => n + Number(t.amount || 0), 0);
+    const refunded = ok.filter(t => t.kind === 'refund').reduce((n, t) => n + Number(t.amount || 0), 0);
+    const paymentId = JSON.stringify(ok.filter(t => ['sale', 'capture', 'authorization'].includes(t.kind))).match(/pay_[A-Za-z0-9]{10,20}/)?.[0] || null;
+    const partialCod = /partial_cod/i.test(o.tags || '') || Number(o.total_outstanding) > 0;
+    return {
+        order_total: money(o.total_price), current_total: money(o.current_total_price),
+        paid_online: money(paid), refunded: money(refunded), due_on_delivery: money(o.total_outstanding),
+        partial_cod: partialCod, status: o.financial_status, payment_id: paymentId,
+        refunds: ok.filter(t => t.kind === 'refund').map(t => ({ amount: money(t.amount), date: String(t.processed_at || t.created_at || '').slice(0, 10) })),
+    };
+}
+
+async function paymentDetails(input, owner) {
+    const found = await ownOrder(input.order_number, owner);
+    if (found.error) return found;
+    let m;
+    try { m = await moneyOf(found.order); } catch (err) {
+        return { error: `Couldn't read the payments (${err.message}). If the customer disputes an amount, raise an "Amount dispute" ticket.` };
+    }
+    const fees = (await db.query(
+        `SELECT amount, status, razorpay_payment_id, paid_at FROM nl_exchange_fees WHERE order_number = $1 AND status = 'Paid'`, [found.num])).rows;
+    const { payment_id: _p, ...shown } = m;
+    return {
+        order: found.num, ...shown,
+        exchange_fee_paid: fees.length ? fees.map(f => ({ amount: Number(f.amount), paid: String(f.paid_at || '').slice(0, 10) })) : undefined,
+        how_to_read: 'paid_online is what reached us online; due_on_delivery is the partial COD balance paid to Delhivery; refunded is what we sent back. A cancellation refunds 80% (before AWB) or 50% (after AWB) of paid_online; a return refunds 50% of the item price; the partial COD advance is never refunded. If the customer\'s numbers still don\'t match these, raise an "Amount dispute" ticket.',
+    };
+}
+
+/* ── propose_refund ───────────────────────────────────────────────────────────────────────── */
+
+async function proposeRefund(input, owner) {
+    const found = await ownOrder(input.order_number, owner);
+    if (found.error) return found;
+    const { order, num } = found;
+    const kind = input.kind === 'exchange_fee' ? 'exchange_fee' : 'cancel';
+    const why = clean(input.reason) || (kind === 'cancel' ? 'Customer cancelled the order' : 'Customer cancelled the size exchange');
+    let amount, paymentId, basis;
+
+    if (kind === 'exchange_fee') {
+        const fee = (await db.query(
+            `SELECT * FROM nl_exchange_fees WHERE order_number = $1 AND status = 'Paid' ORDER BY id DESC LIMIT 1`, [num])).rows[0];
+        const back = (await db.query(
+            `SELECT awb FROM shipments WHERE order_number = $1 AND direction = 'return' AND (picked_up_at IS NOT NULL OR bucket NOT IN ('return_pickup','scheduled','pending','cancelled')) LIMIT 1`, [num])).rows[0];
+        if (back) return { error: `The return for ${num} has already been picked up (AWB ${back.awb}), so the exchange goes ahead and the ₹198 isn't refunded.` };
+        if (fee) { amount = Number(fee.amount); paymentId = fee.razorpay_payment_id; basis = `₹198 manual exchange fee (Razorpay link)`; }
+        else if (Number(order.total_price) > 0 && Number(order.total_price) <= 200) {
+            // A returns-centre exchange order: the fee was paid on its own Shopify order.
+            const m = await moneyOf(order).catch(() => null);
+            amount = m?.paid_online || Number(order.total_price); paymentId = m?.payment_id || null; basis = `exchange order ${num} paid on the website`;
+        } else return { error: `No paid ₹198 exchange fee found on ${num}. Give the exchange order number (the ₹198 order), or raise a ticket.` };
+    } else {
+        const parcel = await parcelOf(num);
+        if (parcel?.picked) return { error: `${num} has been picked up by Delhivery (AWB ${parcel.awb}), so it can't be cancelled.` };
+        let m;
+        try { m = await moneyOf(order); } catch (err) { return { error: `Couldn't read the payment (${err.message}); raise a "Cancel & Refund" ticket instead.` }; }
+        if (m.partial_cod) {
+            return { nothing_to_refund: true, note: 'This is a partial COD order: the advance paid online is never refunded, so cancelling it refunds nothing. Tell the customer kindly; if they still want to cancel, raise a "Cancel & Refund" ticket so the team cancels it.' };
+        }
+        const pct = parcel ? 50 : 80;
+        amount = money((m.paid_online - m.refunded) * pct / 100);
+        paymentId = m.payment_id;
+        basis = `${pct}% of ₹${money(m.paid_online - m.refunded)} paid online (${parcel ? `AWB ${parcel.awb} created, not picked up` : 'no AWB yet'})`;
+        if (amount <= 0) return { nothing_to_refund: true, note: 'Nothing was paid online on this order, so there is nothing to refund.' };
+    }
+
+    const { ticket } = await ticketFor(num, 'Cancel & Refund', `${why}. Refund ₹${amount}: ${basis}.`, owner);
+    if (['proposed', 'done'].includes(ticket.refund_status)) {
+        return { already: ticket.refund_status, ticket: ref(ticket.ref_no), amount: Number(ticket.refund_amount), note: ticket.refund_status === 'done' ? 'This refund has already been sent.' : 'This refund is already waiting for the team to approve.' };
+    }
+    if (kind === 'cancel') {
+        // The order must not ship while the team decides.
+        await require('./nl-agent').afterTicket(ticket.id, ref(ticket.ref_no), 'Cancel & Refund', num, { request: why }).catch(() => {});
+    }
+    await db.query(
+        `UPDATE support_tickets SET refund_kind = $2, refund_amount = $3, refund_payment_id = $4, refund_basis = $5, refund_status = 'proposed',
+                refund_proposed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [ticket.id, kind, amount, paymentId, basis]);
+    await note(ticket, `AI agent proposed a refund of ₹${amount} (${basis}) for approval.${paymentId ? '' : ' No Razorpay payment ID was found, so it has to be refunded by hand.'}`);
+    const team = (await db.query(`SELECT username FROM admin_users WHERE COALESCE(is_active, true) AND role IN ('owner','admin')`)).rows.map(r => r.username);
+    await require('./notify').notify({
+        usernames: team, kind: 'mention', actor: 'ai-agent', link: `/support?focus=${ticket.id}`,
+        title: `Refund to approve: ₹${amount} on ${num}`, body: `${ref(ticket.ref_no)}: ${why}. ${basis}.`,
+    }).catch(() => {});
+    return {
+        proposed: `₹${amount}`, ticket: ref(ticket.ref_no), basis,
+        note: `Tell the customer the ${kind === 'cancel' ? 'cancellation' : 'exchange cancellation'} and a refund of ₹${amount} are with our team on ${ref(ticket.ref_no)}; once processed it reaches their bank account in 5 to 7 business days.`,
+    };
+}
+
+/** A person approves (or turns down) the refund the agent proposed on a ticket. */
+async function decideRefund(ticketId, { approve, amount = null, note: why = '' }, actor) {
+    const t = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [ticketId])).rows[0];
+    if (!t) throw Object.assign(new Error('That ticket is gone'), { status: 404 });
+    if (t.refund_status !== 'proposed') throw Object.assign(new Error('There is no refund waiting for approval on this ticket'), { status: 409 });
+    if (!approve) {
+        await db.query(`UPDATE support_tickets SET refund_status = 'rejected', refund_by = $2, refund_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, actor]);
+        await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
+            [t.id, `Refund of ₹${t.refund_amount} not approved${why ? `: ${clean(why)}` : ''}.`, actor]);
+        return { rejected: true };
+    }
+    const value = money(amount ?? t.refund_amount);
+    if (!(value > 0) || value > Number(t.refund_amount) * 1.25 + 1) throw Object.assign(new Error('That amount looks wrong'), { status: 400 });
+    if (!t.refund_payment_id) throw Object.assign(new Error('No Razorpay payment ID on this ticket: refund it in Razorpay by hand, then mark the ticket Refunded'), { status: 409 });
+    const razorpay = require('../config/razorpay');
+    let refund;
+    try {
+        refund = await razorpay.client().payments.refund(t.refund_payment_id, {
+            amount: Math.round(value * 100), speed: 'normal',
+            notes: { ticket: ref(t.ref_no), order: t.order_number || '', approved_by: actor || '' },
+        });
+    } catch (err) {
+        const msg = err?.error?.description || err.message;
+        await db.query(`UPDATE support_tickets SET refund_error = $2 WHERE id = $1`, [t.id, String(msg).slice(0, 300)]);
+        throw Object.assign(new Error(`Razorpay refused the refund: ${msg}. Refund it in the Razorpay dashboard by hand if needed.`), { status: 502 });
+    }
+    const before = { ...t };
+    await db.query(
+        `UPDATE support_tickets SET refund_status = 'done', refund_amount = $2, refund_id = $3, refund_by = $4, refund_at = CURRENT_TIMESTAMP, refund_error = NULL,
+                action = 'Refunded', status = 'Closed', progress = 'Completed', resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $5::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [t.id, value, refund.id, actor, `Refunded ₹${value} in Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Cancel the order in Shopify WITHOUT refunding again.' : ''}`]);
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
+        [t.id, `Refund of ₹${value} sent through Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Remember to cancel the order in Shopify without a second refund.' : ''}`, actor]);
+    const row = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
+    require('./nl-agent').ticketUpdated(before, row).catch(() => {});
+    return { refunded: value, refund_id: refund.id };
+}
+
+/* ── Tool definitions ─────────────────────────────────────────────────────────────────────── */
+
+const TOOLS = [
+    {
+        name: 'change_size',
+        description: 'Change the size of an item on the customer\'s order before Delhivery picks it up. Checks the new size is in stock, changes it in the shipment details, and records it on a Size Change ticket. The Shopify order is not edited, so tell the customer the size is changed in their shipment details. Use this instead of raising a Size Change ticket.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                order_number: { type: 'string' },
+                product: { type: 'string', description: 'The product name as on the order, e.g. Dr Doom Hoodie' },
+                from_size: { type: 'string', description: 'The size on the order now' },
+                to_size: { type: 'string', description: 'The size they want' },
+            },
+            required: ['order_number', 'product', 'to_size'],
+        },
+    },
+    {
+        name: 'change_address',
+        description: 'Change the delivery address of the customer\'s order before Delhivery picks it up. Get the full new address with pincode first. Checks Delhivery delivers there, changes it in the shipment details and records it on an Address update ticket. Use this instead of raising an Address update ticket.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                order_number: { type: 'string' },
+                address: { type: 'string', description: 'House, street and area' },
+                city: { type: 'string' }, state: { type: 'string' }, pincode: { type: 'string' },
+                name: { type: 'string', description: 'Only if the receiver changes' },
+                phone: { type: 'string', description: 'Only if the phone changes' },
+            },
+            required: ['order_number', 'address', 'pincode'],
+        },
+    },
+    {
+        name: 'payment_details',
+        description: 'What the customer paid on an order, what is due on delivery (partial COD balance), and what has been refunded, from Shopify. Use it before answering questions about amounts, balances, advances or refunds.',
+        input_schema: { type: 'object', properties: { order_number: { type: 'string' } }, required: ['order_number'] },
+    },
+    {
+        name: 'propose_refund',
+        description: 'When a customer confirms they want to cancel (kind "cancel"), or cancel a size exchange and get the ₹198 back (kind "exchange_fee", only before the return is picked up): works out the refund by our policy and puts it on a Cancel & Refund ticket for the team to approve. Holds the order. Tell the customer the refund amount is with the team; never say it is done.',
+        input_schema: {
+            type: 'object',
+            properties: {
+                order_number: { type: 'string', description: 'The order to cancel, or for the exchange fee the original order (or the ₹198 exchange order)' },
+                kind: { type: 'string', enum: ['cancel', 'exchange_fee'] },
+                reason: { type: 'string', description: 'Why, in the customer\'s terms' },
+            },
+            required: ['order_number', 'kind'],
+        },
+    },
+];
+const NAMES = TOOLS.map(t => t.name);
+
+// What the agents' instructions say about these tools (both the WhatsApp and the email agent).
+const GUIDE = `- You can do these yourself, before Delhivery picks the parcel up. They replace raising a ticket:
+  a size change: call change_size (it checks stock). Tell the customer the size is changed in their
+  shipment details with the ticket number; their Shopify order page will still show the old size.
+  An address change: get the full new address with pincode, then call change_address.
+  If either tool returns an error, follow what it says (raise a ticket only when it tells you to).
+- Amounts, balances, advances, refunds received: call payment_details first and answer from it. Raise
+  an "Amount dispute" ticket only when the customer's numbers still don't match.
+- When a customer confirms they want to cancel, or to cancel a size exchange and get the ₹198 back:
+  call propose_refund (kind "cancel" or "exchange_fee") instead of raising "Cancel & Refund". It works
+  out the refund by our policy and puts it on a ticket for the team to approve. Tell them the amount is
+  with the team and reaches their bank in 5 to 7 business days once processed; never say it is done.
+`;
+
+async function run(name, input, owner) {
+    if (name === 'change_size') return changeSize(input || {}, owner);
+    if (name === 'change_address') return changeAddress(input || {}, owner);
+    if (name === 'payment_details') return paymentDetails(input || {}, owner);
+    if (name === 'propose_refund') return proposeRefund(input || {}, owner);
+    return null;
+}
+
+module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf };

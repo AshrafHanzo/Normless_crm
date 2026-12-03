@@ -130,6 +130,7 @@ const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, custo
                 customer_email, source, nature, reason, payment_status, request, status, progress, priority,
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
                 customer_message, customer_message_at, customer_message_by,
+                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error,
                 TO_CHAR(raised_on,'YYYY-MM-DD') AS raised_on,
                 TO_CHAR(resolved_on,'YYYY-MM-DD') AS resolved_on,
                 created_by, created_at, updated_at, ${AGING} AS aging`;
@@ -157,6 +158,7 @@ router.get('/tickets', async (req, res) => {
         if (view === 'open') where.push(`NOT ${FINISHED}`);
         else if (view === 'closed') where.push(FINISHED);
         else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top'`);
+        else if (view === 'refunds') where.push(`refund_status = 'proposed'`);
 
         for (const [col, q] of [['nature', req.query.nature], ['source', req.query.source], ['action', req.query.action]]) {
             const v = trim(q);
@@ -190,6 +192,7 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top')::int AS top,
+                    COUNT(*) FILTER (WHERE refund_status = 'proposed')::int AS refunds,
                     COUNT(*)::int AS total
                FROM support_tickets`)).rows[0];
 
@@ -420,6 +423,25 @@ router.patch('/tickets/:id', canEdit, async (req, res) => {
     } catch (err) {
         console.error('support update error:', err);
         res.status(500).json({ error: 'Could not save that change' });
+    }
+});
+
+/**
+ * POST /api/support/tickets/:id/refund { approve, amount?, note? } — approve (send through Razorpay)
+ * or turn down a refund the AI agent proposed. Money moves, so owners and admins only.
+ */
+router.post('/tickets/:id/refund', canEdit, async (req, res) => {
+    try {
+        if (!['owner', 'admin'].includes(req.user?.role)) return res.status(403).json({ error: 'Only owners and admins can approve refunds' });
+        const out = await require('../services/ticket-actions').decideRefund(parseInt(req.params.id, 10) || 0, {
+            approve: req.body?.approve === true, amount: req.body?.amount ?? null, note: req.body?.note || '',
+        }, req.user?.username || null);
+        const row = (await db.query(`SELECT ${FIELDS} FROM support_tickets WHERE id = $1`, [req.params.id])).rows[0];
+        res.json({ ...out, ticket: hydrate(row) });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        console.error('support refund error:', err);
+        res.status(500).json({ error: 'Could not do that refund' });
     }
 });
 

@@ -9,6 +9,7 @@
  */
 
 const db = require('../db/connection');
+const actions = require('./ticket-actions');
 
 const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
 const refNo = (v) => Number(String(v || '').match(/(\d{1,6})\s*$/)?.[1]) || null;
@@ -172,6 +173,7 @@ const TOOLS = [
             required: ['name', 'profile_url'],
         },
     },
+    ...actions.TOOLS,
 ];
 
 /** Run one of these tools for an agent. Null if the name isn't one of them. */
@@ -179,6 +181,7 @@ async function run(name, input, owner, source) {
     if (name === 'comment_on_ticket') return comment(input || {}, owner);
     if (name === 'cancel_ticket') return cancel(input || {}, owner);
     if (name === 'add_influencer') return addInfluencer(input || {}, source);
+    if (actions.NAMES.includes(name)) return actions.run(name, input || {}, owner);
     return null;
 }
 

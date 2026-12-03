@@ -14,6 +14,7 @@ const day = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit'
 const TABS = [
   { key: 'open', label: 'Open' },
   { key: 'top', label: 'Top priority' },
+  { key: 'refunds', label: 'Refunds to approve' },
   { key: 'closed', label: 'Closed & cancelled' },
   { key: 'all', label: 'All' },
 ]
@@ -143,6 +144,7 @@ export default function Support() {
             {tab.label}
             {tab.key === 'open' && summary?.open > 0 && <span className="tab-badge">{summary.open}</span>}
             {tab.key === 'top' && summary?.top > 0 && <span className="tab-badge">{summary.top}</span>}
+            {tab.key === 'refunds' && summary?.refunds > 0 && <span className="tab-badge">{summary.refunds}</span>}
           </button>
         ))}
       </div>

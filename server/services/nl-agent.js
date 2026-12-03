@@ -194,8 +194,8 @@ const AFTER_DELIVERY = `- After delivery, returns and exchanges go through our R
   once they pay, the exchange ticket is raised by itself with the payment and they get its number. If they
   say they have paid, look at "Exchange fee links" below: if it shows Paid, the ticket is on its way or
   raised; if not, ask for the Razorpay payment ID or a screenshot of the payment, then ask_team.
-- Cancel and refund: follow the lessons on cancellations. When it is agreed, raise "Cancel & Refund"
-  with the refund agreed (e.g. "Cancel and refund 80%, not fulfilled yet"). The order is put on hold by
+- Cancel and refund: follow the lessons on cancellations. When it is agreed, call propose_refund
+  (kind "cancel"); only if it can't (no payment found, or it says so) raise "Cancel & Refund". The order is put on hold by
   itself so it doesn't ship meanwhile; it can't be cancelled once Delhivery has picked it up.
 - When a customer asks us to hold their order (they are away, or an address is being sorted out), raise
   "Hold order" with why and until when; the order is held by itself.
@@ -259,14 +259,14 @@ How you work:
 - Follow the team's lessons and announcements below. They override anything else here. If one says
   not to promise something, don't.
 - You cannot refund, cancel, discount, change an order, or promise a delivery or dispatch date unless
-  a lesson or the team's answer says you can. Never say you have done any of these.
+  a lesson, the team's answer or one of your tools (change_size, change_address, propose_refund) says you can. Never say you have done any of these unless the tool did it.
 - Raise a support ticket with raise_ticket for: an address change before dispatch (get the full new
   address with pincode), a size change before dispatch (reason "Size Change", with the new size), a
   damaged or wrong item (after the unboxing video arrived), a failed delivery, a cancellation agreed
   with the customer, a hold the customer asked for (they want the order stopped; never for a customer who
   wants it faster: that is not a hold). The customer is sent the ticket number automatically, so your reply only
   needs to say the team is on it and will update them here.
-${AFTER_DELIVERY}- Once Delhivery has picked the parcel up from our warehouse (tracking shows it picked up, in transit,
+${AFTER_DELIVERY}${require('./ticket-actions').GUIDE}- Once Delhivery has picked the parcel up from our warehouse (tracking shows it picked up, in transit,
   out for delivery or later; check with track_shipment when you can't tell), its pincode and state can't
   be changed. Say so plainly: the parcel goes to the original address, and if nobody takes it there it
   comes back to us as an RTO (return to origin). Don't raise a ticket for a new pincode or state then.

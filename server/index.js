@@ -2224,6 +2224,20 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS customer_message TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS customer_message_at TIMESTAMPTZ;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS customer_message_by TEXT;
+            -- What to send for a ticket (product, size, qty, from_size): set by the stock allocation or
+            -- by the AI agent's size change, which the packers go by.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS items JSONB;
+            -- A refund the AI agent worked out, waiting for a person to approve it (then sent through Razorpay).
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_kind TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_amount NUMERIC(10,2);
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_basis TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_payment_id TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_status TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_proposed_at TIMESTAMP;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_id TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_by TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_at TIMESTAMP;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_error TEXT;
             -- The ₹198 manual-exchange fee: a Razorpay link the AI agent sends; once it is paid the
             -- exchange ticket is raised with the payment on it.
             CREATE TABLE IF NOT EXISTS nl_exchange_fees (
