@@ -391,6 +391,7 @@ app.use('/api/banking', authMiddleware, require('./routes/banking'));
 // Customer support: returns, replacements and refunds arranged by hand.
 app.use('/api/support-email', authMiddleware, require('./routes/support-email'));
 app.use('/api/support', authMiddleware, require('./routes/support'));
+app.use('/api/jobs', authMiddleware, require('./routes/jobs'));
 // Shipping with Delhivery: shipments, pickups, failed deliveries and auto-cancel alerts
 app.use('/api/shipping', authMiddleware, require('./routes/shipping'));
 app.use('/api/stock-allocation', authMiddleware, require('./routes/stock-allocation'));
@@ -616,6 +617,8 @@ async function ensureCrewfitSchema() {
                 -- Myxture print-on-demand: exporting jersey orders to their portal and checking
                 -- what they deliver back into the warehouse.
                 ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS can_view_myxture BOOLEAN DEFAULT false;
+                -- The Jobs page: background work (AI ticket review, shipping runs) as it happens.
+                ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS can_view_jobs BOOLEAN DEFAULT false;
             `);
             await db.query(`UPDATE admin_users SET can_access_normless=true, can_access_crewfit=true,
                 can_view_crewfit_followups=true, can_view_crewfit_orders=true, can_view_crewfit_catalog=true,
@@ -624,7 +627,7 @@ async function ensureCrewfitSchema() {
                 can_view_crewfit_vendors=true, can_view_crewfit_invoices=true, can_edit_crewfit_orders=true,
                 can_view_marketing=true, can_dispatch_marketing=true, can_view_marketing_reports=true,
                 can_view_inventory=true, can_edit_inventory=true, can_approve_marketing=true,
-                can_import_rto=true, can_view_myxture=true
+                can_import_rto=true, can_view_myxture=true, can_view_jobs=true
                 WHERE role IN ('owner','admin')`);
         } catch (e) { console.error('admin perms ensure:', e.message); }
 

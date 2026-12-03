@@ -26,6 +26,7 @@ const NAV = {
     { to: '/bank', icon: 'card', label: 'Bank', perm: 'can_view_banking' },
     // One database holds both brands, so Backup is listed under either — it is the same page and
     // the same archives whichever side you are looking at.
+    { to: '/jobs', icon: 'activity', label: 'Jobs', perm: 'can_view_jobs', badge: 'jobs', section: 'System' },
     { to: '/backup', icon: 'cloud', label: 'Backup', perm: 'can_view_backups', section: 'System' },
   ],
   crewfit: [
@@ -40,6 +41,7 @@ const NAV = {
     { to: '/crewfit/payments', icon: 'card', label: 'Payments', perm: 'can_view_crewfit_payments' },
     { to: '/crewfit/invoices', icon: 'invoice', label: 'Invoices', perm: 'can_view_crewfit_invoices' },
     { to: '/crewfit/activity', icon: 'bell', label: 'Activity', adminOnly: true },
+    { to: '/jobs', icon: 'activity', label: 'Jobs', perm: 'can_view_jobs', badge: 'jobs', section: 'System' },
     { to: '/backup', icon: 'cloud', label: 'Backup', perm: 'can_view_backups', section: 'System' },
   ],
 }
@@ -147,6 +149,22 @@ export default function Sidebar({ collapsed = false, onToggleCollapse, open: ope
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canSeeSupport])
 
+  // Background jobs running right now (AI ticket review, shipping runs): a live count on Jobs.
+  const canSeeJobs = user?.role === 'owner' || user?.role === 'admin' || !!user?.can_view_jobs
+  const [jobsRunning, setJobsRunning] = useState(0)
+  useEffect(() => {
+    if (!canSeeJobs) return
+    let live = true
+    const check = async () => {
+      const r = await apiFetch('/api/jobs/count')
+      if (live && r && !r.error) setJobsRunning(r.running || 0)
+    }
+    check()
+    const t = setInterval(check, 20000)
+    return () => { live = false; clearInterval(t) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canSeeJobs])
+
   // Shipments Delhivery auto-cancelled that nobody has re-created yet. On the menu because a
   // cancelled shipment is a parcel that will sit on the shelf until someone notices.
   const canSeeShipping = brand === 'normless'
@@ -252,7 +270,8 @@ export default function Sidebar({ collapsed = false, onToggleCollapse, open: ope
                 : item.badge === 'marketing' ? marketingPending
                   : item.badge === 'support' ? supportOpen
                   : item.badge === 'shipping' ? shippingAlerts
-                    : item.badge === 'whatsapp' ? waCount : 0
+                    : item.badge === 'whatsapp' ? waCount
+                      : item.badge === 'jobs' ? jobsRunning : 0
               return (
                 <NavLink key={item.to} to={item.to} end={item.end} onClick={close}
                   title={!count ? item.label : item.badge === 'rto'
@@ -263,6 +282,7 @@ export default function Sidebar({ collapsed = false, onToggleCollapse, open: ope
                       ? `${item.label} — ${count} shipment${count > 1 ? 's' : ''} auto-cancelled by Delhivery`
                       : item.badge === 'whatsapp'
                         ? (brand === 'crewfit' ? `${item.label} — ${count} unread message${count > 1 ? 's' : ''}` : `${item.label} — ${count} chat${count > 1 ? 's' : ''} waiting for a person`)
+                      : item.badge === 'jobs' ? `${item.label} — ${count} running now`
                       : `${item.label} — ${count} thing${count > 1 ? 's' : ''} still waiting`}
                   className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
                   <span className="link-icon">
@@ -316,11 +336,15 @@ export default function Sidebar({ collapsed = false, onToggleCollapse, open: ope
           {(systemItems.length > 0 || isAdmin) && (
             <div className="sidebar-section">
               <div className="sidebar-section-label">System</div>
-              {systemItems.map(item => (
-                <NavLink key={item.to} to={item.to} end={item.end} onClick={close} title={item.label} className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
-                  <span className="link-icon"><Icon name={item.icon} size={19} /></span><span>{item.label}</span>
-                </NavLink>
-              ))}
+              {systemItems.map(item => {
+                const count = item.badge === 'jobs' ? jobsRunning : 0
+                return (
+                  <NavLink key={item.to} to={item.to} end={item.end} onClick={close} title={count ? `${item.label} — ${count} running now` : item.label} className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
+                    <span className="link-icon"><Icon name={item.icon} size={19} />{count > 0 && <span className="link-dot" />}</span><span>{item.label}</span>
+                    {count > 0 && <span className="nav-badge nav-badge-live">{count}</span>}
+                  </NavLink>
+                )
+              })}
               {isAdmin && (
                 <NavLink to="/admin" onClick={close} title="Admin" className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}>
                   <span className="link-icon"><Icon name="shield" size={19} /></span><span>Admin</span>

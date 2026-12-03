@@ -4848,3 +4848,80 @@ p.wdb-sub { margin: 0; }
 .wmk-batch label { font-size: 13px; color: var(--text-secondary); white-space: nowrap; }
 .wmk-batch input { width: 88px; }
 .drawer-footer .wmk-batch .btn { flex: 1; }
+
+/* ── Jobs: background work, live ───────────────────────────────────────────────────────────── */
+.jobs-page { --j-violet: #8b7bff; --j-green: #34d399; --j-blue: #60a5fa; --j-red: #f87171; --j-grey: #9aa1ad; --j-amber: #fbbf24; }
+.jobs-page .tone-violet { --tone: var(--j-violet); } .jobs-page .tone-green { --tone: var(--j-green); }
+.jobs-page .tone-blue { --tone: var(--j-blue); } .jobs-page .tone-red { --tone: var(--j-red); } .jobs-page .tone-grey { --tone: var(--j-grey); }
+.job-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 26px; }
+.job-kpi { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px 18px; display: flex; flex-direction: column; gap: 4px; }
+.job-kpi b { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+.job-kpi span { color: var(--text-muted); font-size: 13px; }
+.job-kpi.hot { border-color: color-mix(in srgb, var(--primary) 45%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 20%, transparent), 0 10px 30px -12px var(--primary-glow); }
+.job-kpi.hot b { color: var(--primary-light); }
+.job-kpi.warn b { color: var(--warning); }
+.job-section { font-size: 15px; font-weight: 600; margin: 4px 0 12px; color: var(--text-secondary); letter-spacing: 0.01em; }
+.job-section-row { display: flex; justify-content: space-between; align-items: center; margin-top: 30px; }
+.job-idle { display: flex; align-items: center; gap: 10px; padding: 16px 18px; border: 1px dashed var(--border-hover); border-radius: var(--radius-lg); color: var(--text-muted); font-size: 14px; }
+.job-idle svg { color: var(--success); }
+
+.job-live-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; }
+.job-live { position: relative; overflow: hidden; background: var(--surface); border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--border)); border-radius: var(--radius-xl); padding: 20px; display: flex; flex-direction: column; gap: 14px;
+  background-image: radial-gradient(120% 80% at 0% 0%, color-mix(in srgb, var(--tone) 14%, transparent), transparent 60%); }
+.job-live-head { display: flex; gap: 16px; align-items: center; }
+.job-ring { width: 76px; height: 76px; flex: none; }
+.job-ring .track { fill: none; stroke: var(--border-hover); stroke-width: 7; }
+.job-ring .fill { fill: none; stroke: var(--tone); stroke-width: 7; stroke-linecap: round; transform: rotate(-90deg); transform-origin: 50% 50%; transition: stroke-dashoffset 0.8s cubic-bezier(.2,.8,.2,1); filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tone) 55%, transparent)); }
+.job-ring text { fill: var(--text-primary, #fff); font-size: 17px; font-weight: 700; }
+.job-live-title { min-width: 0; }
+.job-live-title h3 { font-size: 17px; margin: 2px 0 4px; }
+.job-live-title p { margin: 0; color: var(--text-muted); font-size: 12.5px; }
+.job-kind { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--tone); }
+.job-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); box-shadow: 0 0 0 0 var(--tone); animation: job-pulse 1.6s infinite; margin-left: 4px; }
+@keyframes job-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone) 60%, transparent); } 70% { box-shadow: 0 0 0 9px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.job-bar { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.job-bar > div { height: 100%; border-radius: 999px; transition: width 0.8s cubic-bezier(.2,.8,.2,1);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--tone) 70%, #fff 0%), var(--tone), color-mix(in srgb, var(--tone) 60%, #fff 40%), var(--tone));
+  background-size: 200% 100%; animation: job-shimmer 1.8s linear infinite; }
+.job-bar > div.indeterminate { width: 35% !important; animation: job-slide 1.4s ease-in-out infinite; }
+@keyframes job-shimmer { from { background-position: 200% 0; } to { background-position: 0 0; } }
+@keyframes job-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+.job-now { display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: var(--text-secondary); }
+.spinner-dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--tone) 25%, transparent); border-top-color: var(--tone); animation: spin 0.8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.job-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+.job-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 3px 10px; border-radius: 999px; color: var(--tone); background: color-mix(in srgb, var(--tone) 13%, transparent); }
+.job-chip b { font-weight: 700; }
+.job-log { list-style: none; margin: 0; padding: 10px 12px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--surface) 60%, #000 12%); max-height: 260px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.job-log li { display: grid; grid-template-columns: 8px 88px 1fr; gap: 8px; align-items: baseline; font-size: 12.5px; color: var(--text-secondary); }
+.job-log.live li:first-child { animation: job-in 0.5s ease-out; }
+@keyframes job-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.job-log .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--tone); transform: translateY(-1px); }
+.job-log .t { color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.job-log .x { min-width: 0; overflow-wrap: anywhere; }
+
+.job-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.job-row { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.job-row-main { width: 100%; display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 150px 16px; align-items: center; gap: 14px; padding: 12px 16px; background: none; border: 0; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.job-row-main:disabled { cursor: default; }
+.job-row-main:disabled > svg:last-child { visibility: hidden; }
+.job-row.open .job-row-main > svg:last-child { transform: rotate(180deg); }
+.job-icon { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: var(--tone); background: color-mix(in srgb, var(--tone) 14%, transparent); }
+.job-row-title { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.job-row-title .job-stats { margin-top: 4px; }
+.job-row-title b { font-size: 14px; font-weight: 600; }
+.job-row-title em, .job-row-when em { font-style: normal; color: var(--text-muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-row-when { display: flex; flex-direction: column; font-size: 12.5px; text-align: right; }
+.job-status { font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 999px; white-space: nowrap; }
+.job-status.ok { color: var(--success); background: var(--success-bg); } .job-status.warn { color: var(--warning); background: var(--warning-bg); }
+.job-status.bad { color: var(--danger); background: var(--danger-bg); } .job-status.muted { color: var(--text-muted); background: var(--border); }
+.job-status.run { color: var(--primary-light); background: color-mix(in srgb, var(--primary) 16%, transparent); }
+.job-row .job-log { margin: 0 16px 14px; }
+.nav-badge-live { animation: job-glow 1.8s ease-in-out infinite; }
+@keyframes job-glow { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 25%, transparent); } }
+@media (max-width: 900px) {
+  .job-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .job-live-grid { grid-template-columns: 1fr; }
+  .job-row-main { grid-template-columns: 34px minmax(0, 1fr) auto 16px; }
+  .job-row-main .job-row-when { display: none; }
+}

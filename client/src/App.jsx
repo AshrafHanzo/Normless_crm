@@ -34,6 +34,7 @@ import CrewfitActivity from './pages/crewfit/CrewfitActivity'
 import Inventory from './pages/Inventory'
 import OfflineSales from './pages/OfflineSales'
 import Backup from './pages/Backup'
+import Jobs from './pages/Jobs'
 import DesignStudio from './pages/crewfit/DesignStudio'
 import WhatsAppInbox from './pages/crewfit/WhatsAppInbox'
 import Tasks from './pages/team/Tasks'
@@ -264,6 +265,7 @@ function App() {
             <Route path="/admin" element={<AdminRoute><AppLayout><Admin /></AppLayout></AdminRoute>} />
             {/* Not brand-specific: one database holds both CRMs, so one backup covers both. */}
             <Route path="/backup" element={<ProtectedRoute permission="can_view_backups"><AppLayout><Backup /></AppLayout></ProtectedRoute>} />
+            <Route path="/jobs" element={<ProtectedRoute permission="can_view_jobs"><AppLayout><Jobs /></AppLayout></ProtectedRoute>} />
             <Route path="/profile" element={<ProtectedRoute><AppLayout><Profile /></AppLayout></ProtectedRoute>} />
 
             {/* Crewfit CRM */}

@@ -151,7 +151,7 @@ async function decide(model, facts, lineId) {
 let running = false;
 
 /** One pass. `dry` decides but changes nothing; `only` limits it to these ticket numbers. */
-async function review({ dry = false, only = null, limit = 80 } = {}) {
+async function review({ dry = false, only = null, limit = 80, by = null } = {}) {
     if (running) return { busy: true };
     running = true;
     const results = [];
@@ -165,13 +165,22 @@ async function review({ dry = false, only = null, limit = 80 } = {}) {
         const tickets = (await db.query(
             `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled')
                ${only ? 'AND ref_no = ANY($1)' : ''} ORDER BY priority = 'Top' DESC, id LIMIT ${Number(limit) || 80}`, only ? [only] : [])).rows;
+        // Only tickets whose shipments, notes or comments changed since the last look.
+        const todo = [];
         for (const t of tickets) {
             const f = await factsOf(t);
-            if (!dry && !only && t.ai_review_hash === f.hash) continue;   // nothing changed since the last look
+            if (dry || only || t.ai_review_hash !== f.hash) todo.push({ t, f });
+        }
+        // A job on the Jobs page, live: a quiet automatic pass with nothing to read shows nothing.
+        const job = (!dry && (todo.length || by)) ? await require('./jobs').start('ticket_review', 'AI ticket review', { actor: by || 'Automatic', total: todo.length }) : null;
+        if (job && !todo.length) job.log(`All ${tickets.length} open tickets are unchanged since the last review`);
+        for (const { t, f } of todo) {
+            job?.now(`Reading ${ref(t.ref_no)} · ${t.reason}${t.order_number ? ` · ${t.order_number}` : ''}`);
             let v;
             try { v = await decide(model, f.text, line?.id); } catch (err) {
-                if (require('./ai-outage').isOutage(err)) { results.push({ ref: ref(t.ref_no), error: err.message }); break; }
                 results.push({ ref: ref(t.ref_no), error: err.message });
+                job?.step(`${ref(t.ref_no)}: couldn't review (${String(err.message).slice(0, 120)})`, 'errors');
+                if (require('./ai-outage').isOutage(err)) { job?.log('The AI service is unavailable; the rest waits for the next run', 'failed'); break; }
                 continue;
             }
             // The team's own decisions stay theirs.
@@ -182,6 +191,8 @@ async function review({ dry = false, only = null, limit = 80 } = {}) {
             const msg = String(v.customer_message || '').trim();
             results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null });
             if (dry) continue;
+            const WORD = { close: 'closed', update: 'updated', keep: 'kept' };
+            job?.step(`${ref(t.ref_no)} ${WORD[decision]}: ${String(v.team_note || '').slice(0, 220)}`, WORD[decision]);
 
             await db.query(`UPDATE support_tickets SET ai_review_hash = $2, ai_reviewed_at = CURRENT_TIMESTAMP, ai_review = $3 WHERE id = $1`,
                 [t.id, f.hash, `${decision}: ${String(v.team_note || '').slice(0, 400)}`]);
@@ -204,7 +215,9 @@ async function review({ dry = false, only = null, limit = 80 } = {}) {
             }
         }
         const n = (d) => results.filter(r => r.decision === d).length;
-        if (!dry && results.length) console.log(`🤖 Ticket review: ${n('close')} closed, ${n('update')} customers updated, ${n('keep')} kept`);
+        const summary = `${n('close')} closed, ${n('update')} customers updated, ${n('keep')} kept for the team`;
+        if (!dry && results.length) console.log(`🤖 Ticket review: ${summary}`);
+        await job?.finish(todo.length ? summary : 'Nothing changed since the last review');
         return { results };
     } finally {
         running = false;

@@ -68,7 +68,7 @@ function verdict(t, p) {
 let running = false;
 
 /** One pass over the open tickets. Returns what it closed. */
-async function sweep({ dry = false } = {}) {
+async function sweep({ dry = false, by = null } = {}) {
     if (running) return { busy: true };
     running = true;
     const closed = [];
@@ -79,12 +79,17 @@ async function sweep({ dry = false } = {}) {
                 AND COALESCE(refund_status, '') <> 'proposed'
                 AND reason = ANY($1)
               ORDER BY id`, [[...new Set([...ON_DELIVERY, ...ON_PICKUP])]])).rows;
+        // On the Jobs page only when it closes something, or someone started it by hand.
+        let job = (!dry && by) ? await require('./jobs').start('ticket_resolver', 'Close delivered / shipped tickets', { actor: by, total: tickets.length }) : null;
         for (const t of tickets) {
+            job?.now(`Checking ${ref(t.ref_no)} · ${t.order_number}`);
             const p = await parcelOf(t.order_number);
             const v = verdict(t, p);
-            if (!v) continue;
+            if (!v) { job?.step(null, 'open'); continue; }
             closed.push({ ref: ref(t.ref_no), order: t.order_number, reason: t.reason, why: v.why });
             if (dry) continue;
+            if (!job) job = await require('./jobs').start('ticket_resolver', 'Close delivered / shipped tickets', { actor: 'Automatic', total: tickets.length });
+            job.step(`${ref(t.ref_no)} closed: ${v.why}`, 'closed');
             await db.query(
                 `UPDATE support_tickets SET status = 'Closed', progress = 'Completed',
                         action = CASE WHEN $2 AND COALESCE(action, '') = '' THEN 'Shipped' ELSE action END,
@@ -102,6 +107,7 @@ async function sweep({ dry = false } = {}) {
             }
         }
         if (closed.length && !dry) console.log(`🤖 AI agent closed ${closed.length} support ticket(s) the parcel answered`);
+        await job?.finish(closed.length ? `${closed.length} ticket${closed.length > 1 ? 's' : ''} closed, ${tickets.length - closed.length} still open` : `Nothing to close among ${tickets.length} tickets`);
         return { closed };
     } finally {
         running = false;
