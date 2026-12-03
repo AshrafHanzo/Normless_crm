@@ -68,6 +68,13 @@ export default function StockAllocation({ canManage, changed, open }) {
     if (!r || r.error) return toast.error(r?.error || 'Could not work it out')
     setPreview(r)
   }
+  // The team overrules the AI on a cancellation, then the list is worked out again.
+  const setWhy = async (ticketId, why) => {
+    const r = await apiFetch(`/api/stock-allocation/tickets/${ticketId}/cancel-why`, { method: 'PUT', body: JSON.stringify({ why }) })
+    if (!r || r.error) return toast.error(r?.error || 'Could not save')
+    toast.success(why === 'delay' ? 'Saved: ship it' : why === 'other' ? 'Saved: refund, no stock' : 'The AI decides again')
+    runPreview()
+  }
   const saveBatch = async () => {
     setBusy('save')
     const r = await apiFetch('/api/stock-allocation/batches', { method: 'POST', body: JSON.stringify({ stock }) })
@@ -130,7 +137,7 @@ export default function StockAllocation({ canManage, changed, open }) {
               <button className="btn btn-primary ship-alert-action" onClick={saveBatch} disabled={busy === 'save'}>{busy === 'save' ? 'Saving…' : 'Save batch'}</button>
             </div>
           )}
-          <Rows rows={preview.rows} tiers={preview.tiers} open={open} />
+          <Rows rows={preview.rows} tiers={preview.tiers} open={open} onWhy={canManage ? setWhy : null} />
         </>
       )}
 
@@ -190,7 +197,7 @@ function Summary({ summary, rows }) {
 }
 
 /** The ranked list, a table per group. `act` adds a last column (the batch's per-row actions). */
-function Rows({ rows, tiers, open, act, actLabel }) {
+function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
   const [showShort, setShowShort] = useState(false)
   return (
     <>
@@ -226,6 +233,13 @@ function Rows({ rows, tiers, open, act, actLabel }) {
                             {r.combo && <span className="status-badge partial" style={{ marginTop: 4 }}>Combo</span>}
                             {r.note && <div className="packed-sub" style={{ color: 'var(--warning)' }}>{r.note}</div>}
                             {!r.allocated && r.short_reason && <div className="packed-sub" style={{ color: 'var(--danger)' }}>{r.short_reason}</div>}
+                            {onWhy && r.cancel_check && r.ticket_id && (
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                                {r.cancel_check.why !== 'delay' && <button className="btn btn-secondary btn-sm" onClick={() => onWhy(r.ticket_id, 'delay')}>Ship instead</button>}
+                                {r.cancel_check.why !== 'other' && <button className="btn btn-secondary btn-sm" onClick={() => onWhy(r.ticket_id, 'other')}>Refund instead</button>}
+                                {r.cancel_check.team && <button className="btn btn-secondary btn-sm" onClick={() => onWhy(r.ticket_id, null)}>Let AI decide</button>}
+                              </div>
+                            )}
                           </td>
                           <td data-label="Other items">{(r.others || []).length ? (r.others || []).map((o, i) => <div key={i} className="packed-sub" style={{ margin: 0 }}>{o}</div>) : '—'}</td>
                           <td data-label="Action">

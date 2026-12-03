@@ -55,6 +55,15 @@ router.put('/batches/:id/rows/:row/needs', manage, async (req, res) => {
     try { res.json({ needs: await alloc.setRowNeeds(id(req.params.id), id(req.params.row), req.body?.items) }); } catch (err) { fail(res, err, 'save the items'); }
 });
 
+/** PUT /tickets/:id/cancel-why { why: 'delay' | 'other' | null } — the team overrules the AI. */
+router.put('/tickets/:id/cancel-why', manage, async (req, res) => {
+    try {
+        const why = req.body?.why ?? null;
+        await alloc.setCancelWhy(id(req.params.id), why, me(req));
+        res.json({ ok: true });
+    } catch (err) { fail(res, err, 'save the decision'); }
+});
+
 /** POST /batches/:id/prepare — make the AWBs (runs in the background). */
 router.post('/batches/:id/prepare', manage, async (req, res) => {
     try { res.json(await alloc.prepare(id(req.params.id), me(req))); } catch (err) { fail(res, err, 'prepare the batch'); }

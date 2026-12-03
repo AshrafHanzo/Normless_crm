@@ -205,6 +205,8 @@ const ai = () => {
  * holds the order for the team to look at.
  */
 async function cancelWhy(t) {
+    // The team's own call on this ticket is final; the AI is never asked again.
+    if (t.cancel_why_key === 'team' && t.cancel_why) return { why: t.cancel_why, note: t.cancel_why_note, team: true };
     const tickets = (await db.query(
         `SELECT id, ref_no, nature, reason, status, request, ops_note, raised_on FROM support_tickets WHERE order_number = $1 ORDER BY raised_on, id`, [t.order_number])).rows;
     const comments = (await db.query(
@@ -242,6 +244,7 @@ async function cancelWhy(t) {
             system: `You read a Normless (Indian streetwear brand) customer's support history and decide why they want to cancel their order.
 Answer "delay" only if their main reason is that the order is late: not dispatched yet, taking too long, waiting too long, or frustration about the wait.
 Answer "other" for any other main reason (ordered the wrong size or product, changed their mind, no longer needs it, found it cheaper, budget, duplicate order), or if it isn't clear.
+If the trouble started with the customer's own mistake (a wrong size or product they ordered) and they then cancelled, answer "other" even if they also mention the wait.
 Give your answer with the verdict tool.`,
             messages: [{ role: 'user', content: text }],
         });
@@ -338,7 +341,7 @@ async function candidates(stocked) {
         const blockedUnit = (why) => {
             units.push({ ...base(t), tier: CANCEL_WORDS.test(`${t.nature} ${t.reason}`) || t.priority === 'Top' ? 1 : 2, how: 'support',
                 ticket_id: t.id, ticket_ref: t.ref_no, customer: clean(t.customer) || clean(t.customer_name) || null,
-                needs, others: [], note: null, blocked: why });
+                needs, others: [], note: null, blocked: why, cancel_check: whys.get(t.id) || null });
             taken.add(t.order_number);
         };
         // A parcel that never reached the customer is Delhivery's to find, not a new piece: only
@@ -353,7 +356,8 @@ async function candidates(stocked) {
         if (why && why.why !== 'delay') {
             blockedUnit(why.why === 'unknown'
                 ? `Wants to cancel; couldn't tell why (${why.note}): held for the team, check the chat`
-                : `Wants to cancel for another reason (${why.note || 'not the delay'}): no stock, refund`);
+                : why.team ? `Team decided: refund, no stock${why.note ? ` (${why.note})` : ''}`
+                    : `Wants to cancel for another reason (${why.note || 'not the delay'}): no stock, refund`);
             continue;
         }
         let how, from = null;
@@ -383,6 +387,7 @@ async function candidates(stocked) {
         const notes = [];
         if (t.priority === 'Top') notes.push('Top priority');
         if (t.status === 'Cancelled') notes.push('Customer dropped the cancellation, no refund given');
+        else if (why?.team) notes.push(`Team decided: ship it${why.note ? ` (${why.note})` : ''}`);
         else if (why) notes.push(`Wants to cancel over the delay${why.note ? ` (${why.note})` : ''}: ship fast`);
         else if (wantsOut) notes.push('Customer wanted to cancel');
         if (want.swap && !want.swapped) notes.push(`Size change ${want.swap.from}→${want.swap.to} not matched to an item: check the items`);
@@ -393,7 +398,7 @@ async function candidates(stocked) {
             shipment_id: from?.id || null, awb_before: how === 'label' ? from.awb : (from?.awb || null),
             // A re-send carries only what the ticket is about; the order's other pieces already went.
             needs, others: how === 'support' ? [] : others, note: notes.join(' · ') || null,
-            on_hold: t.on_hold, shopify_hold: t.shopify_hold, held_by: t.held_by, wait_return: waitReturn,
+            on_hold: t.on_hold, shopify_hold: t.shopify_hold, held_by: t.held_by, wait_return: waitReturn, cancel_check: why || null,
         });
         taken.add(t.order_number);
     }
@@ -551,7 +556,7 @@ const publicRow = (u) => ({
     rank: u.rank, tier: u.tier, how: u.how, ticket_id: u.ticket_id || null, ticket_ref: u.ticket_ref || null,
     order_number: u.order_number, shipment_id: u.shipment_id || null, awb_before: u.awb_before || null,
     needs: u.needs, others: u.others || [], combo: !!u.combo, allocated: !!u.allocated, short_reason: u.short_reason || null,
-    note: u.note || null, ordered_at: u.ordered_at, customer: u.customer, city: u.city, pincode: u.pincode, payment: u.payment,
+    note: u.note || null, cancel_check: u.cancel_check ? { why: u.cancel_check.why, team: !!u.cancel_check.team } : null, ordered_at: u.ordered_at, customer: u.customer, city: u.city, pincode: u.pincode, payment: u.payment,
 });
 
 /** Work the allocation out again and save it as a batch. */
@@ -916,6 +921,26 @@ async function duplicateCheck(batchId) {
     return qc;
 }
 
+/**
+ * The team overrules the AI on a cancellation: 'delay' (ship it) or 'other' (refund), or null to
+ * let the AI read it again.
+ */
+async function setCancelWhy(ticketId, why, actor) {
+    await ensureSchema();
+    if (why !== null && !['delay', 'other'].includes(why)) throw Object.assign(new Error('Ship or refund?'), { status: 400 });
+    const by = String(actor || 'team').split('@')[0];
+    const r = await db.query(
+        why === null
+            ? `UPDATE support_tickets SET cancel_why = NULL, cancel_why_note = NULL, cancel_why_key = NULL, cancel_why_at = NULL WHERE id = $1 RETURNING id`
+            : `UPDATE support_tickets SET cancel_why = $2, cancel_why_note = $3, cancel_why_key = 'team', cancel_why_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING id`,
+        why === null ? [ticketId] : [ticketId, why, `set by ${by}`]);
+    if (!r.rows[0]) throw Object.assign(new Error('That ticket is gone'), { status: 404 });
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
+        [ticketId, why === null ? 'Stock allocation: the AI decides again whether this cancellation is over the delay.'
+            : why === 'delay' ? 'Stock allocation: team decided to ship this order from new stock instead of refunding.'
+                : 'Stock allocation: team decided to refund, not ship from new stock.', actor || 'team']);
+}
+
 /** Products and sizes people are waiting for, for the stock form. */
 async function productChoices() {
     const r = await db.query(
@@ -945,7 +970,7 @@ async function pickList(batchId) {
 }
 
 module.exports = {
-    ensureSchema, preview, save, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
+    ensureSchema, preview, save, setCancelWhy, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
     // for tests
     _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },
 };
