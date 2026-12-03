@@ -96,7 +96,7 @@ router.get('/batches/:id/picklist.csv', async (req, res) => {
             Pieces: (r.needs || []).map(n => `${n.product} ${n.size}${n.qty > 1 ? ` x${n.qty}` : ''}${n.from_size ? ` (was ${n.from_size})` : ''}`).join('; '),
             'Other items': (r.others || []).join('; '),
             AWB: r.awb || r.awb_before || '', Action: r.how, State: r.state,
-            ...(failed ? { 'Why it failed': alloc.failReason(r.error), 'What to do': alloc.failFix(r.error), 'Delhivery said': r.error || '' } : {}),
+            ...(failed ? { 'Why it failed': r.fail_reason || alloc.failReason(r.error), 'What to do': r.fail_fix || alloc.failFix(r.error), 'Delhivery said': r.error || '' } : {}),
         }));
         const columns = Object.keys(out[0] || { Rank: 1 }).map(k => ({ key: k, label: k }));
         res.type('text/csv').attachment(`stock-batch-${id(req.params.id)}${failed ? '-failed' : ''}.csv`).send(toCsv(out, columns));

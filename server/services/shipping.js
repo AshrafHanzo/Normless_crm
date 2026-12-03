@@ -451,6 +451,16 @@ async function sync({ actor } = {}) {
                    FROM orders o
                   WHERE o.order_number = s.order_number AND o.cancelled_at IS NOT NULL
                     AND s.bucket = 'cancelled' AND s.cancel_kind = 'auto' AND s.cancel_handled IS NULL`);
+            //     And one whose order has another parcel that went out after all (an earlier AWB
+            //     Delhivery picked up late, or one re-made elsewhere): nothing left to send.
+            await db.query(
+                `UPDATE shipments s SET cancel_handled = 'not_shipping', cancel_handled_by = 'Tracking: another parcel shipped',
+                        cancel_handled_at = CURRENT_TIMESTAMP
+                  WHERE s.bucket = 'cancelled' AND s.cancel_kind = 'auto' AND s.cancel_handled IS NULL
+                    AND COALESCE(s.direction, 'forward') = 'forward' AND s.order_number IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM shipments t WHERE t.order_number = s.order_number AND t.id <> s.id
+                                  AND COALESCE(t.direction, 'forward') = 'forward'
+                                  AND t.bucket IN ('waiting_pickup', 'in_transit', 'out_for_delivery', 'ndr', 'delivered'))`);
 
             // 3. Alerts. An auto-cancel is news once it has stood for three hours (some are picked
             //    up later the same day) and if it is from the last three days; older ones are

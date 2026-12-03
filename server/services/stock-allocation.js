@@ -603,7 +603,7 @@ async function get(id) {
            FROM stock_batch_rows r
            LEFT JOIN shipments s ON s.awb = COALESCE(r.awb, CASE WHEN r.how = 'label' THEN r.awb_before END)
           WHERE r.batch_id = $1 ORDER BY r.rank`, [id])).rows;
-    for (const r of rows) if (r.state === 'failed') { r.fail_reason = failReason(r.error); r.fail_fix = failFix(r.error); }
+    await explainFailures(rows);
     return { batch, rows, tiers: TIER_LABEL };
 }
 
@@ -966,8 +966,9 @@ async function productChoices() {
 }
 
 /** A Prepare failure in plain words, and what the team does about it. */
-function failReason(error) {
+function failReason(error, other = null) {
     const e = String(error || '');
+    if (other && other.bucket !== 'waiting_pickup') return `Already shipped on AWB ${other.awb} (${other.status || other.bucket.replace(/_/g, ' ')})`;
     const pin = e.match(/(\d{6}) is non serviceable/i);
     if (pin) return `Delhivery doesn't deliver to ${pin[1]}`;
     const awb = e.match(/already has AWB (\d+)/i);
@@ -979,8 +980,9 @@ function failReason(error) {
     if (/cancelled/i.test(e)) return 'Order is cancelled in Shopify';
     return e.slice(0, 160) || 'Unknown';
 }
-function failFix(error) {
+function failFix(error, other = null) {
     const e = String(error || '');
+    if (other && other.bucket !== 'waiting_pickup') return 'Nothing to send: this order already went out. Its piece is free for someone else';
     if (/non serviceable/i.test(e)) return 'Send with another courier (also on Shipping > Non-serviceable pincodes)';
     if (/already has AWB/i.test(e)) return 'Pack it with that existing label; no new AWB needed';
     if (/address|phone|pincode/i.test(e)) return 'Fix the details with "Add details" in Shipping, then press Prepare again';
@@ -989,9 +991,25 @@ function failFix(error) {
     return 'Check the order, then press Prepare again';
 }
 
+/**
+ * Plain words for each failed row. "Already has AWB" is looked up: an AWB still waiting is the
+ * parcel to pack; one that already went out means there is nothing to send.
+ */
+async function explainFailures(rows) {
+    const failed = rows.filter(r => r.state === 'failed');
+    const awbs = failed.map(r => (String(r.error || '').match(/already has AWB (\d+)/i) || [])[1]).filter(Boolean);
+    const ships = new Map((awbs.length ? (await db.query('SELECT awb, bucket, status FROM shipments WHERE awb = ANY($1)', [awbs])).rows : []).map(x => [x.awb, x]));
+    for (const r of failed) {
+        const other = ships.get((String(r.error || '').match(/already has AWB (\d+)/i) || [])[1]) || null;
+        r.fail_reason = failReason(r.error, other);
+        r.fail_fix = failFix(r.error, other);
+    }
+    return rows;
+}
+
 /** Rows for the pick list download, in packing order. */
 async function pickList(batchId) {
-    const { rows } = await get(batchId);
+    const { rows } = await get(batchId);   // failures already explained
     return rows.filter(r => r.allocated);
 }
 
