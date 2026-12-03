@@ -72,6 +72,7 @@ const TICKET_REASONS = {
     'Legal complaint': 'Refund',                         // a legal threat: the team calls or refunds in full
     'Store pickup': 'Store Pickup',                      // the customer wants to collect: team checks stock, calls
     'Return QC': 'Return & Replacement',                 // return reached us: team confirms QC, releases replacement/refund
+    'Amount dispute': 'Refund',                          // the customer disputes a refund or payment amount: team checks and replies
     'Other': 'Other',
 };
 // Reasons whose ticket also puts the order on hold, so it doesn't ship while the team decides.
