@@ -98,6 +98,13 @@ function ensureSchema() {
             CREATE INDEX IF NOT EXISTS stock_batch_rows_order_idx ON stock_batch_rows (order_number);
             -- What a ticket needs sent, when it differs from the order: [{ product, size, qty, from_size }].
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS items JSONB;
+            -- Why a customer on a Cancel & Refund ticket wants out, as the AI read the ticket, its
+            -- comments and the chat: 'delay' (ship them the stock) or 'other' (refund). Kept with a
+            -- fingerprint of what was read, so it is only asked again when something new was said.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS cancel_why TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS cancel_why_note TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS cancel_why_key TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS cancel_why_at TIMESTAMP;
             -- What a parcel really holds when it differs from its order (see shipping-label.js).
             ALTER TABLE shipments ADD COLUMN IF NOT EXISTS label_items JSONB;
         `).catch(err => { ready = null; throw err; });
@@ -182,6 +189,72 @@ async function alreadyGiven(exceptBatch = null) {
     return { orders: new Set(r.rows.map(x => x.order_number).filter(Boolean)), tickets: new Set(r.rows.map(x => x.ticket_id).filter(Boolean)) };
 }
 
+/* ───────────────────────────── why a customer wants to cancel ───────────────────────────── */
+
+let aiClient = null;
+const ai = () => {
+    if (!aiClient) { const A = require('@anthropic-ai/sdk'); aiClient = new (A.default || A)({ timeout: 60_000, maxRetries: 2 }); }
+    return aiClient;
+};
+
+/**
+ * Whether a customer on an open Cancel & Refund ticket wants out because of the delay (then they
+ * get the stock, shipped fast) or for any other reason (wrong size, changed their mind: the team
+ * refunds). Read by the AI from the order's tickets, their comments and the customer's chat and
+ * email; cached on the ticket until something new is said. 'unknown' when it can't be read, which
+ * holds the order for the team to look at.
+ */
+async function cancelWhy(t) {
+    const tickets = (await db.query(
+        `SELECT id, ref_no, nature, reason, status, request, ops_note, raised_on FROM support_tickets WHERE order_number = $1 ORDER BY raised_on, id`, [t.order_number])).rows;
+    const comments = (await db.query(
+        `SELECT entity_id, created_by, body FROM comments WHERE entity = 'support_ticket' AND entity_id = ANY($1) ORDER BY id`, [tickets.map(x => x.id)])).rows;
+    const chat = t.wa_conversation_id ? (await db.query(
+        `SELECT direction, sender_type, body FROM (SELECT id, direction, sender_type, body FROM wa_messages
+           WHERE conversation_id = $1 AND COALESCE(body, '') <> '' ORDER BY id DESC LIMIT 40) m ORDER BY id`, [t.wa_conversation_id]).catch(() => ({ rows: [] }))).rows : [];
+    const mail = t.email_thread_id ? (await db.query(
+        `SELECT direction, body FROM (SELECT id, direction, body FROM email_messages WHERE thread_id = $1 ORDER BY id DESC LIMIT 10) m ORDER BY id`,
+        [t.email_thread_id]).catch(() => ({ rows: [] }))).rows : [];
+    const text = [
+        `Order ${t.order_number}, ordered ${new Date(t.ordered_at).toISOString().slice(0, 10)}.`,
+        'Tickets:', ...tickets.map(x => `- CS-${String(x.ref_no).padStart(4, '0')} (${x.status}, ${x.nature} / ${x.reason}): ${clean(x.request).slice(0, 500)}${x.ops_note ? ` Team note: ${clean(x.ops_note).slice(0, 200)}` : ''}`),
+        comments.length ? 'Comments:' : '', ...comments.map(c => `- ${c.created_by}: ${clean(c.body).slice(0, 400)}`),
+        chat.length ? 'WhatsApp chat (oldest first):' : '', ...chat.map(m => `- ${m.direction === 'in' ? 'Customer' : 'Normless'}: ${clean(m.body).slice(0, 300)}`),
+        mail.length ? 'Email (oldest first):' : '', ...mail.map(m => `- ${m.direction === 'in' ? 'Customer' : 'Normless'}: ${clean(m.body).slice(0, 600)}`),
+    ].filter(Boolean).join('\n').slice(0, 14000);
+    const key = require('crypto').createHash('sha1').update(text).digest('hex');
+    if (t.cancel_why_key === key && t.cancel_why) return { why: t.cancel_why, note: t.cancel_why_note };
+    if (!process.env.ANTHROPIC_API_KEY) return { why: 'unknown', note: 'AI not set up on this server' };
+    try {
+        const response = await ai().messages.create({
+            model: 'claude-haiku-5-5', max_tokens: 150,
+            system: `You read a Normless (Indian streetwear brand) customer's support history and decide why they want to cancel their order.
+Answer "delay" only if their main reason is that the order is late: not dispatched yet, taking too long, waiting too long, or frustration about the wait.
+Answer "other" for any other main reason (ordered the wrong size or product, changed their mind, no longer needs it, found it cheaper, budget, duplicate order), or if it isn't clear.
+Reply with JSON only: {"why":"delay"|"other","note":"the reason in at most 12 words"}`,
+            messages: [{ role: 'user', content: text }],
+        });
+        await require('./ai-usage').record('stock_allocation', response, { ref: t.order_number });
+        const raw = response.content.filter(b => b.type === 'text').map(b => b.text).join('');
+        const j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
+        const why = j.why === 'delay' ? 'delay' : 'other';
+        const note = clean(j.note).slice(0, 160) || null;
+        await db.query(`UPDATE support_tickets SET cancel_why = $2, cancel_why_note = $3, cancel_why_key = $4, cancel_why_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [t.id, why, note, key]);
+        return { why, note };
+    } catch (err) {
+        console.error('stock allocation cancel reason:', err.message);
+        return { why: 'unknown', note: 'the AI could not read it' };
+    }
+}
+
+/** Run `fn` over `items`, a few at a time. */
+async function inBatches(items, n, fn) {
+    const out = [];
+    for (let i = 0; i < items.length; i += n) out.push(...await Promise.all(items.slice(i, i + n).map(fn)));
+    return out;
+}
+
 /**
  * Everyone waiting for any of the stocked products, as units to ship, unranked.
  * `stocked` = Set of lower-cased product titles.
@@ -209,7 +282,8 @@ async function candidates(stocked) {
     /* 1–2. Support tickets */
     const tickets = (await db.query(
         `SELECT t.id, t.ref_no, t.order_number, t.nature, t.reason, t.request, t.status, t.priority, t.action, t.items,
-                t.forward_awb, t.return_awb, t.customer_name, t.customer_phone, t.raised_on, ${ORDER_COLS}
+                t.forward_awb, t.return_awb, t.customer_name, t.customer_phone, t.raised_on, t.wa_conversation_id, t.email_thread_id,
+                t.cancel_why, t.cancel_why_note, t.cancel_why_key, ${ORDER_COLS}
            FROM support_tickets t
            JOIN orders o ON o.order_number = t.order_number
            ${ORDER_JOINS}
@@ -217,7 +291,15 @@ async function candidates(stocked) {
                  OR (t.status = 'Cancelled' AND COALESCE(t.resolved_on, t.raised_on) > CURRENT_DATE - 45
                      AND (t.nature ~* 'cancel|refund' OR t.reason ~* 'cancel|refund')))
             AND COALESCE(t.action, '') <> 'Refunded'
-          ORDER BY o.created_at, t.id`)).rows;
+          ORDER BY o.created_at, t.raised_on DESC, t.id DESC`)).rows
+        // An order's newest ticket says what the customer wants now: a customer who dropped a
+        // cancellation and later asked for it again is cancelling.
+        .filter((t, i, all) => all.findIndex(x => x.order_number === t.order_number) === i);
+    // Open cancellations: why they want out decides whether they get stock or a refund.
+    const whys = new Map();
+    const asking = tickets.filter(t => t.status !== 'Cancelled' && CANCEL_WORDS.test(`${t.nature} ${t.reason}`)
+        && !given.tickets.has(t.id) && !t.cancelled_at && !REFUNDED.includes(String(t.financial_status || '').toLowerCase()));
+    await inBatches(asking, 4, async (t) => whys.set(t.id, await cancelWhy(t)));
     const tShips = await shipmentsByOrder([...new Set(tickets.map(t => t.order_number))]);
     const retAwbs = [...new Set(tickets.map(t => String(t.return_awb || '').trim()).filter(Boolean))];
     const byAwb = new Map((retAwbs.length ? (await db.query(
@@ -242,6 +324,27 @@ async function candidates(stocked) {
         const openCancel = ships.find(OPEN_CANCEL);
         // A parcel already on its way: nothing can be added to it or sent beside it from here.
         const onTheWay = ships.some(s => ['in_transit', 'out_for_delivery', 'ndr'].includes(s.bucket));
+        const blockedUnit = (why) => {
+            units.push({ ...base(t), tier: CANCEL_WORDS.test(`${t.nature} ${t.reason}`) || t.priority === 'Top' ? 1 : 2, how: 'support',
+                ticket_id: t.id, ticket_ref: t.ref_no, customer: clean(t.customer) || clean(t.customer_name) || null,
+                needs, others: [], note: null, blocked: why });
+            taken.add(t.order_number);
+        };
+        // A parcel that never reached the customer is Delhivery's to find, not a new piece: only
+        // one that came back to the warehouse (RTO) is sent again.
+        if (!own && /failed shipment|reship/i.test(`${t.nature} ${t.reason}`) && fulfilled && !ships.some(s => s.bucket === 'rto_returned')) {
+            const last = ships.find(s => s.bucket !== 'cancelled') || ships[0];
+            blockedUnit(`Delhivery shows ${last ? (last.status || last.bucket.replace(/_/g, ' ')) : 'no parcel'}: raise it with Delhivery, a new one goes only after the parcel is back with us`);
+            continue;
+        }
+        // An open cancellation: shipped only when it's the delay they're cancelling over.
+        const why = whys.get(t.id);
+        if (why && why.why !== 'delay') {
+            blockedUnit(why.why === 'unknown'
+                ? `Wants to cancel; couldn't tell why (${why.note}): held for the team, check the chat`
+                : `Wants to cancel for another reason (${why.note || 'not the delay'}): no stock, refund`);
+            continue;
+        }
         let how, from = null;
         if (own) { how = 'label'; from = own; }
         else if (onTheWay) continue;
@@ -268,7 +371,8 @@ async function candidates(stocked) {
         const tier = t.priority === 'Top' || wantsOut ? 1 : 2;
         const notes = [];
         if (t.priority === 'Top') notes.push('Top priority');
-        if (t.status === 'Cancelled') notes.push('Ticket was cancelled, no refund given');
+        if (t.status === 'Cancelled') notes.push('Customer dropped the cancellation, no refund given');
+        else if (why) notes.push(`Wants to cancel over the delay${why.note ? ` (${why.note})` : ''}: ship fast`);
         else if (wantsOut) notes.push('Customer wanted to cancel');
         if (want.swap && !want.swapped) notes.push(`Size change ${want.swap.from}→${want.swap.to} not matched to an item: check the items`);
         if (!want.set && how === 'support') notes.push('Items taken from the order: check what to re-send');
@@ -380,9 +484,9 @@ function allocate(units, stock) {
             }).join('; ');
             return;
         }
-        if (u.wait_return) {
+        if (u.blocked || u.wait_return) {
             u.allocated = false;
-            u.short_reason = u.wait_return;
+            u.short_reason = u.blocked || u.wait_return;
             return;
         }
         if (u.no_courier) {
