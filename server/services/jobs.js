@@ -109,7 +109,9 @@ async function list({ hours = 48 } = {}) {
           ORDER BY started_at DESC LIMIT 80`, [String(hours)])).rows.map(j => ({ ...j, source: 'jobs' }));
     const ship = (await db.query(
         `SELECT id, kind, title, actor, status, total, ok, failed, summary, errors, started_at, finished_at
-           FROM shipping_jobs WHERE status = 'running' OR started_at > now() - ($1 || ' hours')::interval
+           FROM shipping_jobs WHERE (status = 'running' OR started_at > now() - ($1 || ' hours')::interval)
+            -- The tracking sync runs every half hour: listed only when something went wrong.
+            AND NOT (kind = 'sync' AND status = 'done')
           ORDER BY started_at DESC LIMIT 60`, [String(hours)]).catch(() => ({ rows: [] }))).rows
         // Shipping jobs only record their totals at the end; a "running" one hours old died in a restart.
         .map(j => {

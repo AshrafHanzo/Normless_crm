@@ -225,7 +225,8 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
 }
 
 function start() {
-    setTimeout(() => review().catch(e => console.error('ticket review:', e.message)), 10 * 60_000);
+    // Soon after start-up: a deploy or a memory restart must not keep pushing the first pass back.
+    setTimeout(() => review().catch(e => console.error('ticket review:', e.message)), 3 * 60_000);
     setInterval(() => review().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
 }
 
