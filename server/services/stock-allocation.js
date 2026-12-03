@@ -1,0 +1,796 @@
+/**
+ * Stock allocation: a delivery of finished pieces has arrived (126 Doom hoodies, 55 masks) and
+ * there are more people waiting than pieces. This decides who gets them, in the order the team
+ * agreed, and then does the shipping work for exactly those people.
+ *
+ * Who comes first (each group oldest order first):
+ *   1. Support tickets marked Top, or where the customer wanted to cancel or be refunded
+ *      (Cancelled tickets too, as long as no refund went out). Singles count here.
+ *   2. Other open support tickets: orders with two or more of the stocked products first.
+ *   3. Waiting labels: AWBs not yet picked up, and auto-cancelled ones waiting to be re-made.
+ *   4. Orders still waiting for an AWB.
+ * An order gets all of its stocked pieces or none of them: a parcel is never split. Other items
+ * on the order are listed for the packer and don't hold the order back.
+ *
+ * The ranking is plain rules, so the same stock gives the same list and anyone can check it. The
+ * only thing read from words is a size change ("from L to XL"), and the team can correct that on
+ * the row.
+ *
+ * A saved allocation is a batch. Orders given stock in a batch that wasn't discarded are left out
+ * of later ones, so the same piece is never promised twice.
+ */
+
+const db = require('../db/connection');
+const shipping = require('./shipping');
+
+const clean = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
+const digits = (v) => String(v ?? '').replace(/\D/g, '');
+const SIZES = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', '2XL', '3XL', 'XXXL', '4XL', '5XL'];
+const ONE = 'One size';
+const sizeRank = (s) => { const i = SIZES.indexOf(String(s).toUpperCase()); return i < 0 ? 99 : i; };
+
+/** "Black / XL" → "XL"; "XL" → "XL"; nothing or "Default Title" → "One size". */
+function sizeOf(variant) {
+    const v = clean(variant);
+    if (!v || v === 'Default Title') return ONE;
+    const last = clean(v.split('/').pop());
+    return last || ONE;
+}
+const variantOf = (li) => { const v = clean(li.variant || li.variant_title); return v === 'Default Title' ? '' : v; };
+const keyOf = (product, size) => `${clean(product).toLowerCase()}|${clean(size).toUpperCase()}`;
+const parseLines = (j) => {
+    try { const a = typeof j === 'string' ? JSON.parse(j || '[]') : (j || []); return Array.isArray(a) ? a.filter(li => (Number(li.quantity) || 0) > 0) : []; } catch { return []; }
+};
+const lineText = (li) => `${li.title || 'Item'}${variantOf(li) ? ` / ${variantOf(li)}` : ''}${(Number(li.quantity) || 1) > 1 ? ` ×${li.quantity}` : ''}`;
+
+// Ticket words that mean "the customer wanted out": they go to the very front.
+const CANCEL_WORDS = /cancel|refund/i;
+// Tickets that, once the order has already gone out, mean sending something again.
+const RESEND = /replacement|reship|damaged|wrong product|size change|failed shipment|exchange/i;
+const REFUNDED = ['refunded', 'voided'];
+const TIER_LABEL = { 1: 'Top priority tickets', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' };
+
+let ready = null;
+function ensureSchema() {
+    if (!ready) {
+        ready = db.exec(`
+            CREATE TABLE IF NOT EXISTS stock_batches (
+                id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
+                stock JSONB NOT NULL,               -- [{ product, size, qty }]
+                summary JSONB,                      -- per product + size: stock, given, left, short
+                status TEXT NOT NULL DEFAULT 'open',  -- open | ready | discarded
+                prepare_state TEXT DEFAULT 'idle',  -- idle | running | done | failed
+                prepare_note TEXT,
+                pickup JSONB,                       -- the pickup booked when it moved to Ready for pickup
+                qc JSONB,                           -- the duplicate check
+                qc_at TIMESTAMP,
+                created_by TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS stock_batch_rows (
+                id INTEGER PRIMARY KEY GENERATED ALWAYS AS IDENTITY,
+                batch_id INTEGER NOT NULL REFERENCES stock_batches(id) ON DELETE CASCADE,
+                rank INTEGER NOT NULL,
+                tier INTEGER NOT NULL,
+                how TEXT NOT NULL,                  -- label | recreate | create | support
+                ticket_id INTEGER,
+                ticket_ref INTEGER,
+                order_number TEXT,
+                shipment_id INTEGER,                -- the waiting or auto-cancelled shipment it starts from
+                awb_before TEXT,
+                needs JSONB NOT NULL,               -- [{ product, size, qty, from_size, price, variant }]
+                others JSONB,                       -- other items on the order, as text
+                combo BOOLEAN DEFAULT false,
+                allocated BOOLEAN NOT NULL,
+                short_reason TEXT,
+                note TEXT,                          -- why it is where it is (Top, cancel wish, size guessed…)
+                ordered_at TIMESTAMP,
+                customer TEXT, phone TEXT, city TEXT, pincode TEXT, payment TEXT,
+                state TEXT NOT NULL DEFAULT 'waiting',  -- waiting | prepared | failed | closed
+                awb TEXT,
+                error TEXT,
+                prepared_at TIMESTAMP,
+                ticket_closed_at TIMESTAMP,
+                notified JSONB
+            );
+            CREATE INDEX IF NOT EXISTS stock_batch_rows_batch_idx ON stock_batch_rows (batch_id, rank);
+            CREATE INDEX IF NOT EXISTS stock_batch_rows_order_idx ON stock_batch_rows (order_number);
+            -- What a ticket needs sent, when it differs from the order: [{ product, size, qty, from_size }].
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS items JSONB;
+            -- What a parcel really holds when it differs from its order (see shipping-label.js).
+            ALTER TABLE shipments ADD COLUMN IF NOT EXISTS label_items JSONB;
+        `).catch(err => { ready = null; throw err; });
+    }
+    return ready;
+}
+
+/* ───────────────────────────── reading a size change ───────────────────────────── */
+
+const SIZE_RE = '(XXS|XS|S|M|L|XL|XXL|2XL|3XL|XXXL|4XL|5XL)';
+/**
+ * "Change size of Doom Hoodie from L to XL", "L → XL", "size L to XL": the old and new size. Only
+ * when the words clearly say both; anything vaguer is left for the team to fill in on the row.
+ */
+function sizeSwap(text) {
+    const t = String(text || '').toUpperCase().replace(/[–—→]|->|TO\b/g, ' TO ');
+    const m = t.match(new RegExp(`(?:FROM|SIZE)?\\s*\\b${SIZE_RE}\\b\\s+TO\\s+\\b${SIZE_RE}\\b`));
+    if (!m || m[1] === m[2]) return null;
+    return { from: m[1], to: m[2] };
+}
+
+/**
+ * What a ticket asks to be sent: the ticket's own items when the team set them, otherwise the
+ * order's lines with any size change from the request applied to the line it names.
+ */
+function ticketNeeds(t, lines) {
+    if (Array.isArray(t.items) && t.items.length) {
+        return {
+            set: true,
+            lines: t.items.map(i => {
+                const li = lines.find(l => clean(l.title).toLowerCase() === clean(i.product).toLowerCase()) || {};
+                return { title: clean(i.product), size: clean(i.size) || ONE, quantity: Math.max(1, parseInt(i.qty, 10) || 1), from_size: clean(i.from_size) || null, price: li.price, variant: li.variant };
+            }),
+        };
+    }
+    const out = lines.map(li => ({ title: li.title, size: sizeOf(li.variant || li.variant_title), quantity: Number(li.quantity) || 1, price: li.price, variant: variantOf(li), from_size: null }));
+    const swap = /size/i.test(`${t.reason} ${t.nature} ${t.request}`) ? sizeSwap(t.request) : null;
+    if (swap) {
+        const words = String(t.request || '').toLowerCase();
+        const fits = out.filter(l => l.size.toUpperCase() === swap.from);
+        const hit = fits.find(l => words.includes(String(l.title || '').toLowerCase().split(/\s+-\s+|\s+\|\s+/)[0])) || (fits.length === 1 ? fits[0] : null);
+        if (hit) {
+            hit.from_size = hit.size;
+            hit.size = swap.to;
+            hit.variant = hit.variant ? hit.variant.replace(new RegExp(`\\b${swap.from}\\b`, 'i'), swap.to) : swap.to;
+        }
+        return { set: false, lines: out, swap, swapped: !!hit };
+    }
+    return { set: false, lines: out };
+}
+
+/* ───────────────────────────── who is waiting ───────────────────────────── */
+
+const ORDER_COLS = `o.order_number, o.created_at AS ordered_at, o.line_items_json, o.financial_status, o.fulfillment_status,
+    o.cancelled_at, COALESCE(o.on_hold, false) AS on_hold, o.held_by, o.hold_reason, COALESCE(o.shopify_hold, false) AS shopify_hold,
+    o.total_price, o.phones,
+    COALESCE(NULLIF(ov.name, ''), NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer,
+    COALESCE(ov.city, p.ship_city) AS city, COALESCE(ov.pincode, p.ship_pincode) AS pincode`;
+const ORDER_JOINS = `LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
+    LEFT JOIN packed_orders p ON p.order_number = o.order_number
+    LEFT JOIN shipping_overrides ov ON ov.order_number = o.order_number`;
+
+// An order's shipments to the customer, newest first.
+async function shipmentsByOrder(orderNumbers) {
+    const rows = orderNumbers.length ? (await db.query(
+        `SELECT id, awb, order_number, delhivery_order, bucket, status_code, cancel_kind, cancel_handled, source, source_ref,
+                consignee_name, consignee_phone, consignee_city, consignee_pincode, payment_mode
+           FROM shipments WHERE order_number = ANY($1) AND COALESCE(direction, 'forward') = 'forward'
+          ORDER BY id DESC`, [orderNumbers])).rows : [];
+    const map = new Map();
+    for (const r of rows) { if (!map.has(r.order_number)) map.set(r.order_number, []); map.get(r.order_number).push(r); }
+    return map;
+}
+const LIVE = (s) => s.bucket !== 'cancelled' && !['rto_transit', 'rto_returned', 'lost'].includes(s.bucket);
+const OPEN_CANCEL = (s) => s.bucket === 'cancelled' && s.cancel_kind === 'auto' && !s.cancel_handled;
+
+/** Orders and tickets already given stock in a batch that is still standing. */
+async function alreadyGiven(exceptBatch = null) {
+    const r = await db.query(
+        `SELECT r.order_number, r.ticket_id FROM stock_batch_rows r JOIN stock_batches b ON b.id = r.batch_id
+          WHERE r.allocated AND b.status <> 'discarded' AND ($1::int IS NULL OR b.id <> $1)`, [exceptBatch]);
+    return { orders: new Set(r.rows.map(x => x.order_number).filter(Boolean)), tickets: new Set(r.rows.map(x => x.ticket_id).filter(Boolean)) };
+}
+
+/**
+ * Everyone waiting for any of the stocked products, as units to ship, unranked.
+ * `stocked` = Set of lower-cased product titles.
+ */
+async function candidates(stocked) {
+    const given = await alreadyGiven();
+    const units = [];
+    const taken = new Set();       // order numbers already a unit
+    const isStocked = (title) => stocked.has(clean(title).toLowerCase());
+    const split = (lines) => {
+        const needs = [], others = [];
+        for (const l of lines) {
+            if (isStocked(l.title)) needs.push({ product: clean(l.title), size: l.size, qty: Number(l.quantity) || 1, from_size: l.from_size || null, price: Number(l.price) || null, variant: l.variant || '' });
+            else others.push(lineText(l));
+        }
+        return { needs, others };
+    };
+    const asLines = (json) => parseLines(json).map(li => ({ title: li.title, size: sizeOf(li.variant || li.variant_title), quantity: li.quantity, price: li.price, variant: variantOf(li) }));
+    const base = (o) => ({
+        order_number: o.order_number, ordered_at: o.ordered_at, customer: clean(o.customer) || null,
+        city: o.city || null, pincode: o.pincode || null,
+        payment: String(o.financial_status || '').toLowerCase() === 'pending' ? 'COD' : 'Prepaid',
+    });
+
+    /* 1–2. Support tickets */
+    const tickets = (await db.query(
+        `SELECT t.id, t.ref_no, t.order_number, t.nature, t.reason, t.request, t.status, t.priority, t.action, t.items,
+                t.forward_awb, t.customer_name, t.customer_phone, t.raised_on, ${ORDER_COLS}
+           FROM support_tickets t
+           JOIN orders o ON o.order_number = t.order_number
+           ${ORDER_JOINS}
+          WHERE (t.status NOT IN ('Closed', 'Cancelled')
+                 OR (t.status = 'Cancelled' AND COALESCE(t.resolved_on, t.raised_on) > CURRENT_DATE - 45
+                     AND (t.nature ~* 'cancel|refund' OR t.reason ~* 'cancel|refund')))
+            AND COALESCE(t.action, '') <> 'Refunded'
+          ORDER BY o.created_at, t.id`)).rows;
+    const tShips = await shipmentsByOrder([...new Set(tickets.map(t => t.order_number))]);
+    for (const t of tickets) {
+        if (given.tickets.has(t.id) || given.orders.has(t.order_number) || taken.has(t.order_number)) continue;
+        if (t.cancelled_at) continue;
+        const fin = String(t.financial_status || '').toLowerCase();
+        if (REFUNDED.includes(fin) || (t.status === 'Cancelled' && fin === 'partially_refunded')) continue;
+        const want = ticketNeeds(t, asLines(t.line_items_json));
+        const { needs, others } = split(want.lines);
+        if (!needs.length) continue;
+
+        const ships = tShips.get(t.order_number) || [];
+        const fulfilled = ['FULFILLED', 'RESTOCKED'].includes(String(t.fulfillment_status || '').toUpperCase());
+        const own = t.forward_awb ? ships.find(s => s.awb === t.forward_awb && s.bucket === 'waiting_pickup' && s.source_ref === `support:${t.id}`) : null;
+        const live = ships.find(LIVE);
+        const openCancel = ships.find(OPEN_CANCEL);
+        // A parcel already on its way: nothing can be added to it or sent beside it from here.
+        const onTheWay = ships.some(s => ['in_transit', 'out_for_delivery', 'ndr'].includes(s.bucket));
+        let how, from = null;
+        if (own) { how = 'label'; from = own; }
+        else if (onTheWay) continue;
+        else if (live && live.bucket === 'waiting_pickup' && live.source !== 'manual') { how = 'label'; from = live; }
+        else if (!live && !fulfilled && openCancel) { how = 'recreate'; from = openCancel; }
+        else if (!live && !fulfilled) how = 'create';
+        // Delivered (or come back): a replacement, a damaged or wrong item, an exchange is sent again.
+        else if (RESEND.test(`${t.nature} ${t.reason} ${t.request}`) && !ships.some(s => s.bucket === 'waiting_pickup')) how = 'support';
+        else continue;      // nothing to send (a cancel wish after delivery, or a parcel already waiting)
+
+        const wantsOut = CANCEL_WORDS.test(`${t.nature} ${t.reason}`) || t.status === 'Cancelled';
+        const tier = t.priority === 'Top' || wantsOut ? 1 : 2;
+        const notes = [];
+        if (t.priority === 'Top') notes.push('Top priority');
+        if (t.status === 'Cancelled') notes.push('Ticket was cancelled, no refund given');
+        else if (wantsOut) notes.push('Customer wanted to cancel');
+        if (want.swap && !want.swapped) notes.push(`Size change ${want.swap.from}→${want.swap.to} not matched to an item: check the items`);
+        if (!want.set && how === 'support') notes.push('Items taken from the order: check what to re-send');
+        units.push({
+            ...base(t), tier, how, ticket_id: t.id, ticket_ref: t.ref_no,
+            customer: clean(t.customer) || clean(t.customer_name) || null,
+            shipment_id: from?.id || null, awb_before: how === 'label' ? from.awb : (from?.awb || null),
+            // A re-send carries only what the ticket is about; the order's other pieces already went.
+            needs, others: how === 'support' ? [] : others, note: notes.join(' · ') || null,
+            on_hold: t.on_hold, shopify_hold: t.shopify_hold, held_by: t.held_by,
+        });
+        taken.add(t.order_number);
+    }
+
+    /* 3. Waiting labels and auto-cancelled ones */
+    const waiting = (await db.query(
+        `SELECT s.id AS shipment_id, s.awb, s.bucket, s.cancel_kind, s.cancel_handled, s.consignee_name, s.consignee_city, s.consignee_pincode, s.payment_mode,
+                ${ORDER_COLS}
+           FROM shipments s
+           JOIN orders o ON o.order_number = s.order_number
+           ${ORDER_JOINS}
+          WHERE COALESCE(s.direction, 'forward') = 'forward' AND COALESCE(s.source, 'shopify') <> 'manual'
+            AND (s.bucket = 'waiting_pickup' OR (s.bucket = 'cancelled' AND s.cancel_kind = 'auto' AND s.cancel_handled IS NULL))
+          ORDER BY o.created_at, s.id`)).rows;
+    const wShips = await shipmentsByOrder([...new Set(waiting.map(w => w.order_number))]);
+    for (const w of waiting) {
+        if (taken.has(w.order_number) || given.orders.has(w.order_number)) continue;
+        if (w.cancelled_at || REFUNDED.includes(String(w.financial_status || '').toLowerCase())) continue;
+        const isCancel = w.bucket === 'cancelled';
+        // An auto-cancel whose order already has a live parcel (re-made in the portal) is done.
+        if (isCancel && (wShips.get(w.order_number) || []).some(LIVE)) continue;
+        const { needs, others } = split(asLines(w.line_items_json));
+        if (!needs.length) continue;
+        units.push({
+            ...base(w), customer: clean(w.customer) || clean(w.consignee_name) || null,
+            city: w.city || w.consignee_city, pincode: w.pincode || w.consignee_pincode,
+            payment: w.payment_mode || base(w).payment,
+            tier: 3, how: isCancel ? 'recreate' : 'label', shipment_id: w.shipment_id, awb_before: w.awb,
+            needs, others, note: isCancel ? 'Auto-cancelled by Delhivery: gets a new AWB' : null,
+            on_hold: w.on_hold, shopify_hold: w.shopify_hold, held_by: w.held_by,
+        });
+        taken.add(w.order_number);
+    }
+
+    /* 4. Orders still waiting for an AWB (not on hold) */
+    const pending = (await db.query(
+        `SELECT ${ORDER_COLS} FROM orders o ${ORDER_JOINS}
+          WHERE o.cancelled_at IS NULL
+            AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
+            AND LOWER(COALESCE(o.financial_status, '')) NOT IN ('refunded', 'voided')
+            AND COALESCE(o.on_hold, false) = false
+            AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = o.order_number
+                              AND COALESCE(s.direction, 'forward') = 'forward'
+                              AND (s.bucket <> 'cancelled' OR s.cancel_handled = 'not_shipping' OR s.cancel_handled IS NULL))
+          ORDER BY o.created_at, o.id`)).rows;
+    for (const o of pending) {
+        if (taken.has(o.order_number) || given.orders.has(o.order_number)) continue;
+        const { needs, others } = split(asLines(o.line_items_json));
+        if (!needs.length) continue;
+        units.push({ ...base(o), tier: 4, how: 'create', needs, others, note: null });
+        taken.add(o.order_number);
+    }
+    return units;
+}
+
+/* ───────────────────────────── ranking and giving out ───────────────────────────── */
+
+/**
+ * Rank the units and give out the stock. `stock` = [{ product, size, qty }].
+ * Returns { rows, summary } where every row says whether it got its pieces and, if not, why.
+ */
+function allocate(units, stock) {
+    const left = new Map();
+    for (const s of stock) left.set(keyOf(s.product, s.size), (left.get(keyOf(s.product, s.size)) || 0) + (Number(s.qty) || 0));
+    const start = new Map(left);
+    const demand = new Map();
+    for (const u of units) {
+        u.combo = new Set(u.needs.map(n => n.product.toLowerCase())).size >= 2;
+    }
+    const sorted = [...units].sort((a, b) =>
+        a.tier - b.tier
+        // Top-priority tickets go strictly by age; below that, hoodie + mask orders come first.
+        || (a.tier === 1 ? 0 : Number(b.combo) - Number(a.combo))
+        || new Date(a.ordered_at || 0) - new Date(b.ordered_at || 0)
+        || String(a.order_number).localeCompare(String(b.order_number)));
+
+    sorted.forEach((u, i) => {
+        u.rank = i + 1;
+        const want = new Map();
+        for (const n of u.needs) want.set(keyOf(n.product, n.size), (want.get(keyOf(n.product, n.size)) || 0) + n.qty);
+        for (const [k, q] of want) demand.set(k, (demand.get(k) || 0) + q);
+        const missing = [...want].filter(([k, q]) => (left.get(k) || 0) < q);
+        if (missing.length) {
+            u.allocated = false;
+            u.short_reason = missing.map(([k]) => {
+                const [p, s] = k.split('|');
+                const n = u.needs.find(x => keyOf(x.product, x.size) === k);
+                return start.has(k) ? `${n?.product || p} ${n?.size || s} ran out` : `${n?.product || p} ${n?.size || s} not in this stock`;
+            }).join('; ');
+            return;
+        }
+        // A ticket's order still on hold in Shopify can't be shipped from here.
+        if (u.how !== 'label' && u.how !== 'support' && u.shopify_hold) {
+            u.allocated = false;
+            u.short_reason = 'On hold in Shopify: release it there first';
+            return;
+        }
+        if (u.how !== 'label' && u.how !== 'support' && u.on_hold && !u.ticket_id) {
+            u.allocated = false;
+            u.short_reason = 'On hold in the CRM';
+            return;
+        }
+        for (const [k, q] of want) left.set(k, left.get(k) - q);
+        u.allocated = true;
+        u.short_reason = null;
+    });
+
+    const summary = stock.map(s => {
+        const k = keyOf(s.product, s.size);
+        const qty = start.get(k) || 0;
+        return { product: clean(s.product), size: clean(s.size), stock: qty, given: qty - (left.get(k) || 0), left: left.get(k) || 0, waiting: demand.get(k) || 0 };
+    }).filter((x, i, a) => a.findIndex(y => keyOf(y.product, y.size) === keyOf(x.product, x.size)) === i)
+        .sort((a, b) => a.product.localeCompare(b.product) || sizeRank(a.size) - sizeRank(b.size));
+    return { rows: sorted, summary };
+}
+
+function cleanStock(stock) {
+    const list = (Array.isArray(stock) ? stock : [])
+        .map(s => ({ product: clean(s.product).slice(0, 200), size: clean(s.size).slice(0, 20) || ONE, qty: Math.max(0, parseInt(s.qty, 10) || 0) }))
+        .filter(s => s.product && s.qty > 0);
+    if (!list.length) throw Object.assign(new Error('Enter at least one product and how many pieces came in'), { status: 400 });
+    return list;
+}
+
+async function preview(stock) {
+    await ensureSchema();
+    const list = cleanStock(stock);
+    const units = await candidates(new Set(list.map(s => s.product.toLowerCase())));
+    const out = allocate(units, list);
+    return { stock: list, summary: out.summary, rows: out.rows.map(publicRow), tiers: TIER_LABEL };
+}
+
+const publicRow = (u) => ({
+    rank: u.rank, tier: u.tier, how: u.how, ticket_id: u.ticket_id || null, ticket_ref: u.ticket_ref || null,
+    order_number: u.order_number, shipment_id: u.shipment_id || null, awb_before: u.awb_before || null,
+    needs: u.needs, others: u.others || [], combo: !!u.combo, allocated: !!u.allocated, short_reason: u.short_reason || null,
+    note: u.note || null, ordered_at: u.ordered_at, customer: u.customer, city: u.city, pincode: u.pincode, payment: u.payment,
+});
+
+/** Work the allocation out again and save it as a batch. */
+async function save(stock, actor) {
+    await ensureSchema();
+    const p = await preview(stock);
+    return db.transaction(async (tx) => {
+        const b = (await tx.query(
+            `INSERT INTO stock_batches (stock, summary, created_by) VALUES ($1, $2, $3) RETURNING id`,
+            [JSON.stringify(p.stock), JSON.stringify(p.summary), actor || null])).rows[0];
+        for (const r of p.rows) {
+            await tx.query(
+                `INSERT INTO stock_batch_rows (batch_id, rank, tier, how, ticket_id, ticket_ref, order_number, shipment_id, awb_before, needs, others,
+                        combo, allocated, short_reason, note, ordered_at, customer, city, pincode, payment, awb)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+                [b.id, r.rank, r.tier, r.how, r.ticket_id, r.ticket_ref, r.order_number, r.shipment_id, r.awb_before,
+                    JSON.stringify(r.needs), JSON.stringify(r.others), r.combo, r.allocated, r.short_reason, r.note,
+                    r.ordered_at, r.customer, r.city, r.pincode, r.payment,
+                    // A waiting label is already the parcel; anything with a size swap still needs work.
+                    null]);
+        }
+        return b.id;
+    });
+}
+
+async function list() {
+    await ensureSchema();
+    return (await db.query(
+        `SELECT b.id, b.status, b.prepare_state, b.created_by, b.created_at, b.stock, b.summary, b.pickup, b.qc_at,
+                COUNT(r.*) FILTER (WHERE r.allocated)::int AS given,
+                COUNT(r.*) FILTER (WHERE r.allocated AND r.state IN ('prepared', 'closed'))::int AS prepared,
+                COUNT(r.*) FILTER (WHERE r.allocated AND r.state = 'failed')::int AS failed
+           FROM stock_batches b LEFT JOIN stock_batch_rows r ON r.batch_id = b.id
+          GROUP BY b.id ORDER BY b.id DESC LIMIT 50`)).rows;
+}
+
+async function get(id) {
+    await ensureSchema();
+    const batch = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [id])).rows[0];
+    if (!batch) throw Object.assign(new Error('That batch is gone'), { status: 404 });
+    const rows = (await db.query(
+        `SELECT r.*, s.bucket AS ship_bucket, s.status_code AS ship_code, s.status AS ship_status, s.id AS awb_shipment_id
+           FROM stock_batch_rows r
+           LEFT JOIN shipments s ON s.awb = COALESCE(r.awb, CASE WHEN r.how = 'label' THEN r.awb_before END)
+          WHERE r.batch_id = $1 ORDER BY r.rank`, [id])).rows;
+    return { batch, rows, tiers: TIER_LABEL };
+}
+
+async function discard(id) {
+    await ensureSchema();
+    const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [id])).rows[0];
+    if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
+    const done = (await db.query(`SELECT COUNT(*)::int AS n FROM stock_batch_rows WHERE batch_id = $1 AND state IN ('prepared','closed') AND how <> 'label'`, [id])).rows[0].n;
+    if (done) throw Object.assign(new Error(`${done} AWBs were already made from this batch, so it can't be discarded`), { status: 409 });
+    await db.query(`UPDATE stock_batches SET status = 'discarded', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
+}
+
+/** The team corrects what a ticket's row needs (a size the words didn't make clear). */
+async function setRowNeeds(batchId, rowId, items) {
+    await ensureSchema();
+    const r = (await db.query('SELECT * FROM stock_batch_rows WHERE id = $1 AND batch_id = $2', [rowId, batchId])).rows[0];
+    if (!r) throw Object.assign(new Error('That row is gone'), { status: 404 });
+    if (r.state !== 'waiting' && r.state !== 'failed') throw Object.assign(new Error('This row has already been prepared'), { status: 409 });
+    const needs = (Array.isArray(items) ? items : []).map(i => ({
+        product: clean(i.product), size: clean(i.size) || ONE, qty: Math.max(1, parseInt(i.qty, 10) || 1),
+        from_size: clean(i.from_size) || null, price: Number(i.price) || null,
+        variant: clean(i.variant) || '',
+    })).filter(i => i.product);
+    if (!needs.length) throw Object.assign(new Error('Keep at least one item'), { status: 400 });
+    // The size moves into the variant text too, so the label reads the new size.
+    for (const n of needs) {
+        if (n.from_size && n.variant) n.variant = n.variant.replace(new RegExp(`\\b${n.from_size}\\b`, 'i'), n.size);
+        else if (n.size !== ONE && !n.variant) n.variant = n.size;
+    }
+    // A new size takes a different piece: refuse it if the batch has none of that size left.
+    if (r.allocated) {
+        const b = (await db.query('SELECT stock FROM stock_batches WHERE id = $1', [batchId])).rows[0];
+        const others = (await db.query('SELECT needs FROM stock_batch_rows WHERE batch_id = $1 AND allocated AND id <> $2', [batchId, rowId])).rows;
+        const used = new Map();
+        for (const o of others) for (const n of o.needs || []) used.set(keyOf(n.product, n.size), (used.get(keyOf(n.product, n.size)) || 0) + (Number(n.qty) || 0));
+        const stocked = new Set((b.stock || []).map(s => s.product.toLowerCase()));
+        for (const n of needs) {
+            if (!stocked.has(n.product.toLowerCase())) continue;
+            const k = keyOf(n.product, n.size);
+            const have = (b.stock || []).filter(s => keyOf(s.product, s.size) === k).reduce((x, s) => x + s.qty, 0);
+            const take = needs.filter(x => keyOf(x.product, x.size) === k).reduce((x, y) => x + y.qty, 0);
+            if ((used.get(k) || 0) + take > have) {
+                throw Object.assign(new Error(`Not enough ${n.product} ${n.size} left in this batch (${Math.max(0, have - (used.get(k) || 0))} free)`), { status: 409 });
+            }
+        }
+    }
+    await db.query(`UPDATE stock_batch_rows SET needs = $2 WHERE id = $1`, [rowId, JSON.stringify(needs)]);
+    if (r.ticket_id) {
+        await db.query(`UPDATE support_tickets SET items = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [r.ticket_id, JSON.stringify(needs.map(n => ({ product: n.product, size: n.size, qty: n.qty, from_size: n.from_size })))]);
+    }
+    return needs;
+}
+
+/* ───────────────────────────── doing the shipping work ───────────────────────────── */
+
+const swapped = (needs) => (needs || []).some(n => n.from_size);
+const descOf = (needs, others = []) => [...needs.map(n => `${n.product}${n.size && n.size !== ONE ? ` - ${n.size}` : ''} x${n.qty}`), ...others].join(', ').slice(0, 480);
+/** The label's product lines for a parcel whose contents differ from its order. */
+function labelItems(row, orderLines) {
+    const out = [];
+    for (const n of row.needs) out.push({ title: n.product, variant: n.variant || (n.size !== ONE ? n.size : ''), quantity: n.qty, price: n.price || 0 });
+    if (row.how !== 'support') {
+        for (const li of orderLines) if (!row.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())) out.push(li);
+    }
+    return out;
+}
+
+async function markRow(id, fields) {
+    const cols = Object.keys(fields);
+    await db.query(`UPDATE stock_batch_rows SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')} WHERE id = $1`, [id, ...cols.map(c => fields[c])]);
+}
+
+/** Details for a re-send: the last parcel's, else Shopify's. */
+async function resendFacts(row) {
+    const last = (await db.query(
+        `SELECT * FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
+          ORDER BY (consignee_address IS NOT NULL AND consignee_address <> '') DESC, id DESC LIMIT 1`, [row.order_number])).rows[0];
+    const o = (await db.query('SELECT shopify_id FROM orders WHERE order_number = $1', [row.order_number])).rows[0];
+    let f = null;
+    if (o?.shopify_id) {
+        try { f = shipping.orderFacts(await shipping.shopifyOrder(o.shopify_id)); } catch { f = null; }
+    }
+    const ov = await shipping.overrideFor(row.order_number);
+    const pick = (a, b) => clean(a) || clean(b) || '';
+    return {
+        name: pick(ov?.name, f?.name || last?.consignee_name), phone: digits(pick(ov?.phone, f?.phone || last?.consignee_phone)).slice(-10),
+        address: pick(ov?.address, f?.add || last?.consignee_address), city: pick(ov?.city, f?.city || last?.consignee_city),
+        state: pick(ov?.state, f?.state || last?.consignee_state), pincode: pick(ov?.pincode, f?.pin || last?.consignee_pincode),
+    };
+}
+
+const running = new Set();
+
+/**
+ * Make every given row shippable: keep a waiting label (changing its contents with Delhivery when
+ * a size was swapped), re-make an auto-cancelled one, get an AWB for an order, or send a ticket's
+ * re-send. Runs in the background; the batch shows how far it got.
+ */
+async function prepare(batchId, actor) {
+    await ensureSchema();
+    const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [batchId])).rows[0];
+    if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
+    if (b.status !== 'open') throw Object.assign(new Error(`This batch is ${b.status}`), { status: 409 });
+    if (running.has(batchId) || b.prepare_state === 'running') throw Object.assign(new Error('Already preparing this batch'), { status: 409 });
+    const rows = (await db.query(
+        `SELECT * FROM stock_batch_rows WHERE batch_id = $1 AND allocated AND state IN ('waiting', 'failed') ORDER BY rank`, [batchId])).rows;
+    if (!rows.length) throw Object.assign(new Error('Nothing left to prepare in this batch'), { status: 400 });
+    running.add(batchId);
+    await db.query(`UPDATE stock_batches SET prepare_state = 'running', prepare_note = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [batchId]);
+    runPrepare(batchId, rows, actor)
+        .then(note => db.query(`UPDATE stock_batches SET prepare_state = 'done', prepare_note = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [batchId, note]))
+        .catch(err => db.query(`UPDATE stock_batches SET prepare_state = 'failed', prepare_note = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [batchId, String(err.message).slice(0, 500)]))
+        .finally(() => running.delete(batchId));
+    return { started: rows.length };
+}
+
+async function orderLinesOf(orderNumber) {
+    const o = (await db.query('SELECT line_items_json FROM orders WHERE order_number = $1', [orderNumber])).rows[0];
+    return parseLines(o?.line_items_json).map(li => ({ title: li.title, variant: variantOf(li), quantity: Number(li.quantity) || 1, price: Number(li.price) || 0, sku: li.sku }));
+}
+
+async function setLabelItems(awb, row) {
+    if (!awb || !(swapped(row.needs) || row.how === 'support')) return;
+    const items = labelItems(row, await orderLinesOf(row.order_number));
+    await db.query('UPDATE shipments SET label_items = $2 WHERE awb = $1', [awb, JSON.stringify(items)]);
+}
+
+async function runPrepare(batchId, rows, actor) {
+    const done = { ok: 0, failed: 0 };
+    const ok = async (row, awb) => {
+        await markRow(row.id, { state: 'prepared', awb, error: null, prepared_at: new Date() });
+        try { await setLabelItems(awb, row); } catch (err) { console.error('stock allocation label items:', err.message); }
+        done.ok++;
+    };
+    const bad = async (row, error) => { await markRow(row.id, { state: 'failed', error: String(error).slice(0, 500) }); done.failed++; };
+
+    // A ticket's hold (Cancel & Refund, Hold order) is lifted: the customer is getting the order.
+    const holds = rows.filter(r => r.ticket_id && ['create', 'recreate'].includes(r.how)).map(r => r.order_number);
+    if (holds.length) await shipping.releaseOrders(holds).catch(err => console.error('stock allocation release:', err.message));
+
+    /* Waiting labels: nothing to make; a swapped size is changed with Delhivery. */
+    for (const r of rows.filter(x => x.how === 'label')) {
+        try {
+            const s = (await db.query(`SELECT id, awb, bucket FROM shipments WHERE awb = $1`, [r.awb_before])).rows[0];
+            if (!s) throw new Error(`AWB ${r.awb_before} is no longer in the CRM`);
+            if (s.bucket !== 'waiting_pickup') throw new Error(`AWB ${s.awb} is ${s.bucket.replace(/_/g, ' ')} now`);
+            if (swapped(r.needs)) {
+                const others = await orderLinesOf(r.order_number);
+                const rest = others.filter(li => !r.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())).map(lineText);
+                await shipping.editOne(s.id, { products_desc: descOf(r.needs, rest) }, actor);
+            }
+            await ok(r, s.awb);
+        } catch (err) { await bad(r, err.message); }
+    }
+
+    /* Auto-cancelled: re-made, all in one go. */
+    const remakes = rows.filter(x => x.how === 'recreate' && x.shipment_id);
+    if (remakes.length) {
+        for (const r of remakes.filter(x => swapped(x.needs))) {
+            const rest = (await orderLinesOf(r.order_number)).filter(li => !r.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())).map(lineText);
+            await shipping.saveOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
+        }
+        try {
+            const res = await shipping.recreate(remakes.map(r => r.shipment_id), {}, { actor });
+            await settle(remakes, res, ok, bad);
+        } catch (err) { for (const r of remakes) await bad(r, err.message); }
+    }
+
+    /* Orders with no AWB: one createMany for all of them. */
+    const creates = rows.filter(x => x.how === 'create');
+    if (creates.length) {
+        for (const r of creates.filter(x => swapped(x.needs))) {
+            const rest = (await orderLinesOf(r.order_number)).filter(li => !r.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())).map(lineText);
+            await shipping.saveOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
+        }
+        try {
+            const res = await shipping.createMany(creates.map(r => ({ order_number: r.order_number })), { actor });
+            await settle(creates, res, ok, bad);
+        } catch (err) { for (const r of creates) await bad(r, err.message); }
+    }
+
+    /* Support re-sends: "<order>S" parcels, one at a time. */
+    for (const r of rows.filter(x => x.how === 'support')) {
+        try {
+            const f = await resendFacts(r);
+            const value = r.needs.reduce((n, x) => n + (Number(x.price) || 0) * x.qty, 0) || 999;
+            const res = await shipping.createManual({
+                ...f, products: descOf(r.needs), quantity: r.needs.reduce((n, x) => n + x.qty, 0),
+                value, payment_mode: 'Prepaid', order_number: r.order_number, source_ref: `support:${r.ticket_id}`,
+            }, { actor });
+            await ok(r, res.awb);
+        } catch (err) { await bad(r, err.message); }
+    }
+
+    return `${done.ok} ready${done.failed ? `, ${done.failed} failed` : ''}`;
+}
+
+/** Match createMany's answer back to the rows by order number. */
+async function settle(rows, res, ok, bad) {
+    for (const r of rows) {
+        const c = (res.created || []).find(x => x.order_number === r.order_number);
+        if (c) { await ok(r, c.awb); continue; }
+        const f = (res.failed || []).find(x => x.order_number === r.order_number);
+        await bad(r, f?.error || 'Delhivery returned no AWB for this order');
+    }
+}
+
+/* ───────────────────────────── ready for pickup, tickets, QC ───────────────────────────── */
+
+/**
+ * Book the pickup for the batch's parcels that have none yet, then close their support tickets
+ * and tell those customers, then check for duplicates.
+ */
+async function moveToPickup(batchId, { date, time, book = true } = {}, actor) {
+    await ensureSchema();
+    const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [batchId])).rows[0];
+    if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
+    if (b.status === 'discarded') throw Object.assign(new Error('This batch was discarded'), { status: 409 });
+    if (b.prepare_state === 'running') throw Object.assign(new Error('Wait for Prepare to finish first'), { status: 409 });
+    const rows = (await db.query(
+        `SELECT r.*, s.bucket, s.status_code FROM stock_batch_rows r LEFT JOIN shipments s ON s.awb = r.awb
+          WHERE r.batch_id = $1 AND r.allocated AND r.state IN ('prepared', 'closed') AND r.awb IS NOT NULL ORDER BY r.rank`, [batchId])).rows;
+    if (!rows.length) throw Object.assign(new Error('No parcels in this batch have an AWB yet: run Prepare first'), { status: 400 });
+
+    // Parcels with an AWB and no pickup yet ("Ready to ship"); the rest already have one booked.
+    const toBook = rows.filter(r => r.bucket === 'waiting_pickup' && (r.status_code || 'X-UCI') === 'X-UCI').map(r => r.awb);
+    let pickup = null;
+    if (toBook.length && book !== false) {
+        pickup = await shipping.bookPickup({ date, time, count: toBook.length, awbs: toBook }, actor);
+    }
+    await db.query(`UPDATE stock_batches SET status = 'ready', pickup = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [batchId, JSON.stringify({ booked: book === false ? 0 : toBook.length, skipped_booking: book === false, already: rows.length - toBook.length, at: new Date(), by: actor || null, response: pickup || null })]);
+
+    const closed = await closeTickets(rows.filter(r => r.ticket_id && r.state === 'prepared'), actor);
+    const qc = await duplicateCheck(batchId);
+    return { booked: book === false ? 0 : toBook.length, already: rows.length - toBook.length, pickup, closed, qc };
+}
+
+async function closeTickets(rows, actor) {
+    const out = { closed: 0, told: 0, failed: [] };
+    const agent = require('./nl-agent');
+    for (const r of rows) {
+        try {
+            const before = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [r.ticket_id])).rows[0];
+            if (!before) continue;
+            const action = swapped(r.needs) ? 'Size Updated' : r.how === 'support' ? 'Reshipped' : 'Shipped';
+            const after = (await db.query(
+                `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = $2, forward_awb = $3,
+                        resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date, updated_at = CURRENT_TIMESTAMP
+                  WHERE id = $1 RETURNING *`, [r.ticket_id, action, r.awb])).rows[0];
+            await db.query(
+                `INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
+                [r.ticket_id, `Shipped from stock allocation batch ${r.batch_id}: AWB ${r.awb}, handed over for Delhivery pickup. Ticket closed.`, actor || 'stock-allocation']);
+            const sizeWords = swapped(r.needs) ? ` in the new size (${r.needs.filter(n => n.from_size).map(n => `${n.product} ${n.size}`).join(', ')})` : '';
+            const message = `Your order ${r.order_number} is packed${sizeWords} and handed to Delhivery today. Tracking ID ${r.awb}: ${shipping.trackingUrl(r.awb)}`;
+            const sent = await agent.ticketUpdated(before, after, { message }).catch(err => ({ status: 'failed', error: err.message }));
+            await markRow(r.id, { state: 'closed', ticket_closed_at: new Date(), notified: JSON.stringify(sent || null) });
+            out.closed++;
+            if (sent && !sent.error && (sent.whatsapp || sent.email)) out.told++;
+        } catch (err) {
+            out.failed.push({ ticket_ref: r.ticket_ref, error: err.message });
+        }
+    }
+    return out;
+}
+
+/**
+ * Duplicate check across every parcel still going out, for this batch's AWBs:
+ *   - the same order with two parcels not yet delivered (a re-send next to a still-waiting original
+ *     counts; a re-send after the original was delivered or returned is the point of it),
+ *   - the same customer phone with another parcel waiting or on the way,
+ *   - the same name and pincode with another parcel.
+ */
+async function duplicateCheck(batchId) {
+    await ensureSchema();
+    const mine = (await db.query(
+        `SELECT r.id AS row_id, r.order_number, r.how, r.ticket_ref, s.id, s.awb, s.delhivery_order, s.bucket, s.source, s.consignee_name, s.consignee_pincode,
+                RIGHT(regexp_replace(COALESCE(s.consignee_phone, ''), '\\D', '', 'g'), 10) AS phone
+           FROM stock_batch_rows r JOIN shipments s ON s.awb = r.awb
+          WHERE r.batch_id = $1 AND r.allocated AND r.awb IS NOT NULL`, [batchId])).rows;
+    const active = (await db.query(
+        `SELECT s.id, s.awb, s.order_number, s.delhivery_order, s.bucket, s.status, s.source, s.consignee_name, s.consignee_pincode,
+                RIGHT(regexp_replace(COALESCE(s.consignee_phone, ''), '\\D', '', 'g'), 10) AS phone
+           FROM shipments s
+          WHERE COALESCE(s.direction, 'forward') = 'forward' AND s.bucket IN ('waiting_pickup', 'in_transit', 'out_for_delivery', 'ndr')`)).rows;
+    const issues = [];
+    const seen = new Set();
+    const norm = (v) => clean(v).toLowerCase();
+    for (const m of mine) {
+        for (const o of active) {
+            if (o.awb === m.awb) continue;
+            const pair = [m.awb, o.awb].sort().join('|');
+            let level = null, reason = null;
+            if (o.order_number && o.order_number === m.order_number) {
+                const resend = m.source === 'manual' || o.source === 'manual';
+                if (!resend) { level = 'duplicate'; reason = 'Same order has two live AWBs'; }
+                else if (o.bucket === 'waiting_pickup' && m.bucket === 'waiting_pickup') { level = 'duplicate'; reason = 'Support re-send and the original are both waiting for pickup'; }
+                else { level = 'check'; reason = 'Support re-send while the original is still on the way'; }
+            } else if (m.phone && m.phone.length === 10 && m.phone === o.phone) {
+                level = 'check'; reason = 'Same customer phone has another parcel going out';
+            } else if (norm(m.consignee_name) && norm(m.consignee_name) === norm(o.consignee_name) && m.consignee_pincode && m.consignee_pincode === o.consignee_pincode) {
+                level = 'check'; reason = 'Same name and pincode has another parcel going out';
+            }
+            if (!level || seen.has(pair)) continue;
+            seen.add(pair);
+            issues.push({
+                level, reason, awb: m.awb, shipment_id: m.id, order_number: m.order_number, ticket_ref: m.ticket_ref,
+                other_awb: o.awb, other_id: o.id, other_order: o.order_number, other_status: o.status || o.bucket, other_bucket: o.bucket,
+                customer: m.consignee_name,
+            });
+        }
+    }
+    issues.sort((a, b) => (a.level === 'duplicate' ? 0 : 1) - (b.level === 'duplicate' ? 0 : 1));
+    const qc = { checked: mine.length, against: active.length, duplicates: issues.filter(i => i.level === 'duplicate').length, checks: issues.filter(i => i.level === 'check').length, issues };
+    await db.query(`UPDATE stock_batches SET qc = $2, qc_at = CURRENT_TIMESTAMP WHERE id = $1`, [batchId, JSON.stringify(qc)]);
+    return qc;
+}
+
+/** Products and sizes people are waiting for, for the stock form. */
+async function productChoices() {
+    const r = await db.query(
+        `SELECT li->>'title' AS product, NULLIF(COALESCE(li->>'variant', li->>'variant_title', ''), 'Default Title') AS variant, SUM((li->>'quantity')::int)::int AS qty
+           FROM orders o, jsonb_array_elements(CASE WHEN o.line_items_json LIKE '[%' THEN o.line_items_json::jsonb ELSE '[]'::jsonb END) li
+          WHERE o.created_at > NOW() - INTERVAL '180 days' AND o.cancelled_at IS NULL
+            AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
+          GROUP BY 1, 2`);
+    const map = new Map();
+    for (const x of r.rows) {
+        if (!x.product) continue;
+        const p = map.get(x.product) || { product: x.product, sizes: new Map(), waiting: 0 };
+        const s = sizeOf(x.variant);
+        p.sizes.set(s, (p.sizes.get(s) || 0) + (x.qty || 0));
+        p.waiting += x.qty || 0;
+        map.set(x.product, p);
+    }
+    return [...map.values()]
+        .map(p => ({ product: p.product, waiting: p.waiting, sizes: [...p.sizes].map(([size, waiting]) => ({ size, waiting })).sort((a, b) => sizeRank(a.size) - sizeRank(b.size)) }))
+        .sort((a, b) => b.waiting - a.waiting);
+}
+
+/** Rows for the pick list download, in packing order. */
+async function pickList(batchId) {
+    const { rows } = await get(batchId);
+    return rows.filter(r => r.allocated);
+}
+
+module.exports = {
+    ensureSchema, preview, save, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
+    // for tests
+    _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },
+};

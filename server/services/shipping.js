@@ -1639,4 +1639,5 @@ module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
     getSettings, saveSettings, sync, quote, createMany, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
+    shopifyOrder, orderFacts, orderOf,
 };

@@ -393,6 +393,7 @@ app.use('/api/support-email', authMiddleware, require('./routes/support-email'))
 app.use('/api/support', authMiddleware, require('./routes/support'));
 // Shipping with Delhivery: shipments, pickups, failed deliveries and auto-cancel alerts
 app.use('/api/shipping', authMiddleware, require('./routes/shipping'));
+app.use('/api/stock-allocation', authMiddleware, require('./routes/stock-allocation'));
 app.use('/api/myxture', authMiddleware, require('./routes/myxture'));
 // Purchasing — vendors shared by Normless and Crewfit.
 app.use('/api/vendors', authMiddleware, require('./routes/vendors'));
@@ -2680,6 +2681,7 @@ app.listen(PORT, async () => {
     await ensureSupportSchema();
     // Delhivery shipping: shipments, pickups, jobs and settings
     await require('./services/shipping-schema').ensureShippingSchema();
+    await require('./services/stock-allocation').ensureSchema().catch(err => console.error('stock allocation schema:', err.message));
     // Myxture print-on-demand: the batches exported to their portal
     await ensureMyxtureSchema();
     // Bank statements and the transactions parsed out of them

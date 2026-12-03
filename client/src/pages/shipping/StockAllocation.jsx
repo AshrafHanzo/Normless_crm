@@ -1,0 +1,496 @@
+import { useState, useEffect, useCallback } from 'react'
+import { useApi } from '../../App'
+import { useToast } from '../../components/Toast'
+import Icon from '../../components/Icon'
+import { day, plural, openLabels, statusText } from './common'
+
+const istToday = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10)
+const HOW = {
+  label: { text: 'Has label', title: 'Already has an AWB waiting for pickup: print and pack' },
+  recreate: { text: 'Re-create', title: 'Delhivery auto-cancelled it: a new AWB is made' },
+  create: { text: 'New AWB', title: 'No AWB yet: one is made' },
+  support: { text: 'Re-send', title: 'A support parcel (<order>S) is made for the ticket' },
+}
+const STATE = {
+  waiting: ['pending', 'Not prepared'], prepared: ['partial', 'AWB ready'], failed: ['cancelled', 'Failed'], closed: ['fulfilled', 'Ticket closed'],
+}
+const ticketRef = (n) => (n ? `CS-${String(n).padStart(4, '0')}` : '')
+
+/**
+ * Shipping → Stock allocation. New stock came in and more people are waiting than there are
+ * pieces: enter what came, see who gets it (top-priority tickets, tickets, waiting labels, then
+ * orders with no AWB), save it as a batch, make the AWBs, print, hand it to Delhivery. Moving it to
+ * Ready for pickup closes the support tickets in it and tells those customers, then the batch is
+ * checked for duplicate parcels.
+ */
+export default function StockAllocation({ canManage, changed, open }) {
+  const apiFetch = useApi()
+  const toast = useToast()
+  const [products, setProducts] = useState([])
+  const [lines, setLines] = useState([{ product: '', size: '', qty: '' }])
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [batches, setBatches] = useState(null)
+  const [batchId, setBatchId] = useState(null)
+
+  const loadBatches = useCallback(() => {
+    apiFetch('/api/stock-allocation/batches').then(r => { if (r && !r.error) setBatches(r.batches) })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => {
+    apiFetch('/api/stock-allocation/products').then(r => { if (r && !r.error) setProducts(r.products) })
+    loadBatches()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  if (batchId) return <Batch id={batchId} canManage={canManage} changed={changed} open={open} onBack={() => { setBatchId(null); loadBatches() }} />
+
+  const sizesOf = (product) => products.find(p => p.product === product)?.sizes || []
+  const setLine = (i, patch) => { setLines(ls => ls.map((l, j) => (j === i ? { ...l, ...patch } : l))); setPreview(null) }
+  // One line per size people are waiting for, keeping any quantity already typed.
+  const addSizes = (product) => {
+    const sizes = sizesOf(product).map(s => s.size)
+    setLines(ls => {
+      const mine = ls.filter(x => x.product === product)
+      const rest = ls.filter(x => x.product !== product && x.product)
+      return [...rest, ...sizes.map(size => ({ product, size, qty: mine.find(x => x.size === size)?.qty || '' }))]
+    })
+    setPreview(null)
+  }
+  const multiSize = [...new Set(lines.map(l => l.product))].filter(p => sizesOf(p).length > 1)
+  const stock = lines.filter(l => l.product && Number(l.qty) > 0).map(l => ({ product: l.product, size: l.size || 'One size', qty: Number(l.qty) }))
+
+  const runPreview = async () => {
+    if (!stock.length) return toast.warning('Enter a product and how many pieces came in')
+    setBusy('preview')
+    const r = await apiFetch('/api/stock-allocation/preview', { method: 'POST', body: JSON.stringify({ stock }) })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Could not work it out')
+    setPreview(r)
+  }
+  const saveBatch = async () => {
+    setBusy('save')
+    const r = await apiFetch('/api/stock-allocation/batches', { method: 'POST', body: JSON.stringify({ stock }) })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Could not save the batch')
+    toast.success(`Batch ${r.id} saved`)
+    setPreview(null); setLines([{ product: '', size: '', qty: '' }])
+    setBatchId(r.id)
+  }
+
+  return (
+    <>
+      <section className="ship-card">
+        <div>
+          <h3 style={{ margin: 0, fontSize: 16 }}>New stock in hand</h3>
+          <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>
+            Enter what came in. The CRM gives it out in this order, oldest order first in each group:
+            top-priority tickets (and customers who wanted to cancel), other tickets, waiting labels, then orders with no AWB.
+            Hoodie + mask orders go before single items. An order gets all its pieces or waits.
+          </p>
+        </div>
+        <datalist id="sa-products">{products.map(p => <option key={p.product} value={p.product}>{`${p.waiting} waiting`}</option>)}</datalist>
+        {lines.map((l, i) => (
+          <div className="form-item-row item-cols-3" key={i}>
+            <div className="form-row">
+              <div className="input-group">
+                <label htmlFor={`sa-p-${i}`}>Product</label>
+                <input id={`sa-p-${i}`} list="sa-products" value={l.product} placeholder="e.g. Doom Hoodie" onChange={e => setLine(i, { product: e.target.value })} />
+              </div>
+              <div className="input-group">
+                <label htmlFor={`sa-s-${i}`}>Size</label>
+                <input id={`sa-s-${i}`} list={`sa-sizes-${i}`} value={l.size} placeholder="M, L, XL or One size" onChange={e => setLine(i, { size: e.target.value })} />
+                <datalist id={`sa-sizes-${i}`}>{sizesOf(l.product).map(s => <option key={s.size} value={s.size}>{`${s.waiting} waiting`}</option>)}</datalist>
+              </div>
+              <div className="input-group">
+                <label htmlFor={`sa-q-${i}`}>Pieces</label>
+                <input id={`sa-q-${i}`} type="number" min="0" value={l.qty} onChange={e => setLine(i, { qty: e.target.value })} />
+              </div>
+            </div>
+            {lines.length > 1
+              ? <button className="btn-icon" aria-label="Remove line" onClick={() => { setLines(ls => ls.filter((_, j) => j !== i)); setPreview(null) }}><Icon name="close" size={16} /></button>
+              : <span style={{ width: 32 }} />}
+          </div>
+        ))}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn btn-secondary" onClick={() => setLines(ls => [...ls, { product: ls[ls.length - 1]?.product || '', size: '', qty: '' }])}><Icon name="plus" size={15} /> Add a line</button>
+          {multiSize.map(p => (
+            <button key={p} className="btn btn-secondary" onClick={() => addSizes(p)}>A line per size: {p}</button>
+          ))}
+          <button className="btn btn-primary" style={{ marginLeft: 'auto' }} onClick={runPreview} disabled={busy === 'preview'}>{busy === 'preview' ? 'Working it out…' : 'Allocate'}</button>
+        </div>
+      </section>
+
+      {preview && (
+        <>
+          <Summary summary={preview.summary} rows={preview.rows} />
+          {canManage && (
+            <div className="ship-alert info" style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <span>Nothing has changed yet. Saving makes this a batch, so these orders aren't promised again in the next one.</span>
+              <button className="btn btn-primary ship-alert-action" onClick={saveBatch} disabled={busy === 'save'}>{busy === 'save' ? 'Saving…' : 'Save batch'}</button>
+            </div>
+          )}
+          <Rows rows={preview.rows} tiers={preview.tiers} open={open} />
+        </>
+      )}
+
+      <h3 style={{ margin: '18px 0 10px', fontSize: 15 }}>Batches</h3>
+      <div className="data-table-wrapper">
+        {!batches ? <div className="loader"><div className="spinner" /></div> : !batches.length ? <div className="empty-state"><p>No batches yet.</p></div> : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead><tr><th>Batch</th><th>Stock</th><th>Given</th><th>Prepared</th><th>Status</th><th>Made by</th></tr></thead>
+              <tbody>
+                {batches.map(b => (
+                  <tr key={b.id} onClick={() => setBatchId(b.id)} style={{ cursor: 'pointer' }}>
+                    <td data-label="Batch" className="cell-primary">#{b.id}<div className="packed-sub">{day(b.created_at)}</div></td>
+                    <td data-label="Stock">{(b.stock || []).map(s => `${s.product} ${s.size} ${s.qty}`).join(', ')}</td>
+                    <td data-label="Given">{b.given}</td>
+                    <td data-label="Prepared">{b.prepared}{b.failed ? <span className="packed-sub" style={{ color: 'var(--danger)' }}> · {b.failed} failed</span> : null}</td>
+                    <td data-label="Status"><span className={`status-badge ${b.status === 'ready' ? 'fulfilled' : b.status === 'discarded' ? 'cancelled' : 'pending'}`}>{b.status === 'ready' ? 'Ready for pickup' : b.status === 'discarded' ? 'Discarded' : b.prepare_state === 'running' ? 'Preparing…' : 'Open'}</span></td>
+                    <td data-label="Made by">{(b.created_by || '—').split('@')[0]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
+
+/** Stock, given and left per size, and how many in each group got their pieces. */
+function Summary({ summary, rows }) {
+  const groups = [1, 2, 3, 4].map(t => ({ t, all: rows.filter(r => r.tier === t), given: rows.filter(r => r.tier === t && r.allocated) }))
+  return (
+    <section className="ship-card">
+      <div style={{ overflowX: 'auto' }}>
+        <table className="data-table">
+          <thead><tr><th>Product</th><th>Size</th><th>In hand</th><th>Given</th><th>Left</th><th>Pieces wanted</th></tr></thead>
+          <tbody>
+            {summary.map(s => (
+              <tr key={`${s.product}|${s.size}`}>
+                <td data-label="Product" className="cell-primary">{s.product}</td>
+                <td data-label="Size">{s.size}</td>
+                <td data-label="In hand">{s.stock}</td>
+                <td data-label="Given">{s.given}</td>
+                <td data-label="Left" style={s.left ? { color: 'var(--success)', fontWeight: 600 } : undefined}>{s.left}</td>
+                <td data-label="Pieces wanted" style={s.waiting > s.stock ? { color: 'var(--warning)' } : undefined}>{s.waiting}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="packed-sub" style={{ margin: 0, maxWidth: 'none' }}>
+        {groups.filter(g => g.all.length).map(g => `${['', 'Top priority', 'Tickets', 'Waiting labels', 'Pending AWB'][g.t]}: ${g.given.length} of ${g.all.length}`).join(' · ')}
+      </p>
+    </section>
+  )
+}
+
+/** The ranked list, a table per group. `act` adds a last column (the batch's per-row actions). */
+function Rows({ rows, tiers, open, act, actLabel }) {
+  const [showShort, setShowShort] = useState(false)
+  return (
+    <>
+      <label style={{ display: 'flex', gap: 6, alignItems: 'center', margin: '6px 0 12px', fontSize: 13 }}>
+        <input type="checkbox" checked={showShort} onChange={e => setShowShort(e.target.checked)} /> Also show who doesn't get stock this time
+      </label>
+      {[1, 2, 3, 4].map(t => {
+        const list = rows.filter(r => r.tier === t && (showShort || r.allocated))
+        const all = rows.filter(r => r.tier === t)
+        if (!all.length) return null
+        return (
+          <div key={t} style={{ marginBottom: 18 }}>
+            <h3 style={{ margin: '8px 0 10px', fontSize: 15 }}>{tiers?.[t] || `Group ${t}`} · {all.filter(r => r.allocated).length} of {all.length}</h3>
+            <div className="data-table-wrapper">
+              {!list.length ? <div className="empty-state"><p>No one here gets stock this time.</p></div> : (
+                <div style={{ overflowX: 'auto' }}>
+                  <table className="data-table">
+                    <thead><tr><th>#</th><th>Order</th><th>Customer</th><th>Pieces</th><th>Other items</th><th>Action</th>{act && <th>{actLabel || 'Status'}</th>}</tr></thead>
+                    <tbody>
+                      {list.map(r => (
+                        <tr key={`${r.rank}-${r.order_number}`} style={r.allocated ? undefined : { opacity: 0.55 }}>
+                          <td data-label="#">{r.rank}</td>
+                          <td data-label="Order" className="cell-primary">
+                            {r.order_number}
+                            {r.ticket_ref && <div className="packed-sub"><a href={`/support?focus=${r.ticket_id}`} onClick={e => e.stopPropagation()}>{ticketRef(r.ticket_ref)}</a></div>}
+                            <div className="packed-sub">ordered {day(r.ordered_at)}</div>
+                          </td>
+                          <td data-label="Customer">{r.customer || '—'}<div className="packed-sub">{[r.city, r.payment].filter(Boolean).join(' · ')}</div></td>
+                          <td data-label="Pieces">
+                            {(r.needs || []).map((n, i) => (
+                              <div key={i}>{n.product} <strong>{n.size}</strong>{n.qty > 1 ? ` ×${n.qty}` : ''}{n.from_size && <span className="status-badge on-hold" style={{ marginLeft: 6 }}>was {n.from_size}</span>}</div>
+                            ))}
+                            {r.combo && <span className="status-badge partial" style={{ marginTop: 4 }}>Combo</span>}
+                            {r.note && <div className="packed-sub" style={{ color: 'var(--warning)' }}>{r.note}</div>}
+                            {!r.allocated && r.short_reason && <div className="packed-sub" style={{ color: 'var(--danger)' }}>{r.short_reason}</div>}
+                          </td>
+                          <td data-label="Other items">{(r.others || []).length ? (r.others || []).map((o, i) => <div key={i} className="packed-sub" style={{ margin: 0 }}>{o}</div>) : '—'}</td>
+                          <td data-label="Action">
+                            <span title={HOW[r.how]?.title}>{HOW[r.how]?.text || r.how}</span>
+                            {(r.awb || r.awb_before) && (
+                              <div className="packed-sub ship-mono" style={{ cursor: open && (r.awb_shipment_id || r.shipment_id) ? 'pointer' : undefined }}
+                                onClick={() => open && (r.awb_shipment_id || r.shipment_id) && open(r.awb_shipment_id || r.shipment_id)}>{r.awb || r.awb_before}</div>
+                            )}
+                          </td>
+                          {act && <td data-label={actLabel || 'Status'}>{act(r)}</td>}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
+/** One saved batch: prepare, print, hand to Delhivery, close the tickets, check duplicates. */
+function Batch({ id, canManage, changed, open, onBack }) {
+  const apiFetch = useApi()
+  const toast = useToast()
+  const [data, setData] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [pickup, setPickup] = useState(null)
+  const [edit, setEdit] = useState(null)
+
+  const load = useCallback(async () => {
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}`)
+    if (r && !r.error) setData(r)
+    return r
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
+  useEffect(() => { load() }, [load])
+  // While Prepare runs in the background, keep the rows current.
+  useEffect(() => {
+    if (data?.batch?.prepare_state !== 'running') return undefined
+    const t = setInterval(async () => {
+      const r = await load()
+      if (r?.batch?.prepare_state !== 'running') { changed(); if (r?.batch?.prepare_state === 'done') toast.success(`Prepared: ${r.batch.prepare_note}`) }
+    }, 4000)
+    return () => clearInterval(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data?.batch?.prepare_state])
+
+  if (!data) return <div className="loader"><div className="spinner" /></div>
+  const { batch, rows } = data
+  const given = rows.filter(r => r.allocated)
+  const todo = given.filter(r => ['waiting', 'failed'].includes(r.state))
+  const withAwb = given.filter(r => r.awb)
+  const failed = given.filter(r => r.state === 'failed')
+  const isOpen = batch.status === 'open'
+  const count = (how) => todo.filter(r => r.how === how).length
+
+  const prepare = async () => {
+    const parts = [
+      count('create') && `${plural(count('create'), 'new AWB')} for orders`,
+      count('recreate') && `${plural(count('recreate'), 'auto-cancelled shipment')} re-created`,
+      count('support') && `${plural(count('support'), 'support re-send')} (<order>S)`,
+      count('label') && `${plural(count('label'), 'waiting label')} kept${todo.some(r => r.how === 'label' && r.needs.some(n => n.from_size)) ? ' (sizes changed with Delhivery)' : ''}`,
+    ].filter(Boolean)
+    if (!await toast.confirm({ title: `Prepare ${plural(todo.length, 'parcel')}?`, message: `${parts.join(', ')}. New AWBs are charged to the Delhivery wallet. Each order is checked with Delhivery first so none gets a second AWB.` })) return
+    setBusy('prepare')
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/prepare`, { method: 'POST' })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Could not start')
+    toast.info(`Preparing ${plural(r.started, 'parcel')}…`)
+    load()
+  }
+  const print = () => openLabels(apiFetch, toast, { awbs: withAwb.map(r => r.awb) })
+  const csv = async () => {
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv`, { responseType: 'blob' })
+    if (!r || r.error) return toast.error(r?.error || 'Download failed')
+    const href = URL.createObjectURL(r.blob)
+    const a = document.createElement('a')
+    a.href = href; a.download = r.filename || `stock-batch-${id}.csv`
+    document.body.appendChild(a); a.click(); a.remove()
+    URL.revokeObjectURL(href)
+  }
+  const ready = async (book) => {
+    const tickets = withAwb.filter(r => r.ticket_id && r.state === 'prepared').length
+    if (!await toast.confirm({
+      title: book ? `Book the pickup for batch ${id}?` : 'Close the tickets without booking a pickup?',
+      message: `${book ? `Delhivery is asked to pick up the parcels in this batch that have no pickup yet (${pickup.date} ${pickup.time}). ` : 'Use this when today\'s pickup is already booked. '}Then ${plural(tickets, 'support ticket')} are closed and those customers get their tracking ID, and the batch is checked for duplicate parcels.`,
+    })) return
+    setBusy('ready')
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/ready`, { method: 'POST', body: JSON.stringify({ ...pickup, book }) })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Delhivery refused the pickup')
+    toast.success(`${r.booked ? `Pickup booked for ${plural(r.booked, 'parcel')}. ` : ''}${plural(r.closed.closed, 'ticket')} closed, ${r.closed.told} told. ${r.qc.duplicates ? `${plural(r.qc.duplicates, 'duplicate')} found!` : 'No duplicates.'}`)
+    setPickup(null); load(); changed()
+  }
+  const qc = async () => {
+    setBusy('qc')
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/qc`, { method: 'POST' })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Check failed')
+    load()
+  }
+  const cancelAwb = async (shipmentId, awb) => {
+    if (!await toast.confirm({ title: `Cancel AWB ${awb}?`, danger: true, message: 'Delhivery cancels this shipment. Only do this for the extra parcel; take its label off the packet.' })) return
+    const r = await apiFetch(`/api/shipping/shipments/${shipmentId}/cancel`, { method: 'POST' })
+    if (!r || r.error) return toast.error(r?.error || 'Could not cancel')
+    toast.success(`AWB ${awb} cancelled`)
+    qc(); changed()
+  }
+  const discard = async () => {
+    if (!await toast.confirm({ title: `Discard batch ${id}?`, danger: true, message: 'Its orders become free for the next allocation. Only possible before any AWB was made from it.' })) return
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/discard`, { method: 'POST' })
+    if (!r || r.error) return toast.error(r?.error || 'Could not discard')
+    onBack()
+  }
+
+  const act = (r) => {
+    if (!r.allocated) return <span className="packed-sub">—</span>
+    const [badge, text] = STATE[r.state] || ['pending', r.state]
+    return (
+      <>
+        <span className={`status-badge ${badge}`}>{text}</span>
+        {r.awb && r.ship_bucket && <div className="packed-sub">{statusText({ status_code: r.ship_code, status: r.ship_status })}</div>}
+        {r.error && <div className="packed-sub" style={{ color: 'var(--danger)' }}>{r.error}</div>}
+        {canManage && isOpen && ['waiting', 'failed'].includes(r.state) && r.ticket_id && (
+          <button className="btn btn-secondary btn-sm" style={{ marginTop: 4 }} onClick={() => setEdit(r)}>Edit pieces</button>
+        )}
+      </>
+    )
+  }
+  const qcData = batch.qc
+
+  return (
+    <>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, flexWrap: 'wrap' }}>
+        <button className="btn btn-secondary btn-sm" onClick={onBack}>← All batches</button>
+        <h3 style={{ margin: 0, fontSize: 16 }}>Batch #{batch.id}</h3>
+        <span className="packed-sub" style={{ margin: 0 }}>{day(batch.created_at)} · {(batch.stock || []).map(s => `${s.product} ${s.size} ${s.qty}`).join(', ')}</span>
+      </div>
+
+      <Summary summary={batch.summary || []} rows={rows} />
+
+      <section className="ship-card" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <div style={{ flex: '1 1 260px' }}>
+          <strong>{batch.status === 'discarded' ? 'Discarded' : batch.status === 'ready' ? 'Handed to Delhivery' : batch.prepare_state === 'running' ? 'Preparing…' : todo.length ? `${plural(todo.length, 'parcel')} to prepare` : 'All parcels have AWBs'}</strong>
+          <div className="packed-sub" style={{ margin: 0 }}>
+            {plural(withAwb.length, 'AWB')} ready of {given.length} given{failed.length ? ` · ${failed.length} failed` : ''}
+            {batch.prepare_note ? ` · last run: ${batch.prepare_note}` : ''}
+          </div>
+        </div>
+        {canManage && isOpen && todo.length > 0 && (
+          <button className="btn btn-primary" onClick={prepare} disabled={busy === 'prepare' || batch.prepare_state === 'running'}>
+            {batch.prepare_state === 'running' ? 'Preparing…' : failed.length && failed.length === todo.length ? 'Retry failed' : 'Prepare AWBs'}
+          </button>
+        )}
+        <button className="btn btn-secondary" onClick={print} disabled={!withAwb.length}><Icon name="download" size={15} /> Print labels ({withAwb.length})</button>
+        <button className="btn btn-secondary" onClick={csv}><Icon name="download" size={15} /> Pick list</button>
+        {canManage && batch.status !== 'discarded' && withAwb.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
+          <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup</button>
+        )}
+        {canManage && isOpen && !withAwb.some(r => r.how !== 'label') && <button className="btn btn-secondary" onClick={discard}>Discard</button>}
+        {pickup && (
+          <div style={{ flex: '1 1 100%', display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="form-row">
+              <div className="input-group"><label htmlFor="sa-date">Pickup date</label><input id="sa-date" type="date" value={pickup.date} onChange={e => setPickup({ ...pickup, date: e.target.value })} /></div>
+              <div className="input-group"><label htmlFor="sa-time">Time</label><input id="sa-time" type="time" value={pickup.time} onChange={e => setPickup({ ...pickup, time: e.target.value })} /></div>
+            </div>
+            <p className="packed-sub" style={{ margin: 0, maxWidth: 'none' }}>
+              Do this after every parcel is packed with its label. Support tickets in the batch are closed and the customers get their tracking ID.
+              {todo.length > 0 && <strong style={{ color: 'var(--warning)' }}> {plural(todo.length, 'parcel')} still have no AWB and are left out.</strong>}
+            </p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button className="btn btn-primary" onClick={() => ready(true)} disabled={busy === 'ready'}>{busy === 'ready' ? 'Working…' : 'Book pickup and close tickets'}</button>
+              <button className="btn btn-secondary" onClick={() => ready(false)} disabled={busy === 'ready'}>Pickup already booked: close tickets only</button>
+              <button className="btn btn-secondary" onClick={() => setPickup(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {batch.status === 'ready' && (
+        <section className="ship-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <strong>Duplicate check</strong>
+            {qcData && <span className="packed-sub" style={{ margin: 0 }}>{plural(qcData.checked, 'parcel')} checked against {plural(qcData.against, 'parcel')} going out</span>}
+            <button className="btn btn-secondary btn-sm" style={{ marginLeft: 'auto' }} onClick={qc} disabled={busy === 'qc'}>{busy === 'qc' ? 'Checking…' : 'Check again'}</button>
+          </div>
+          {!qcData ? <p className="packed-sub">Not run yet.</p> : !qcData.issues.length ? (
+            <p style={{ margin: 0, color: 'var(--success)', fontWeight: 600 }}>No duplicates: every customer in this batch has one parcel going out.</p>
+          ) : (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="data-table">
+                <thead><tr><th>What</th><th>This batch</th><th>Other parcel</th><th /></tr></thead>
+                <tbody>
+                  {qcData.issues.map((q, i) => (
+                    <tr key={i}>
+                      <td data-label="What"><span className={`status-badge ${q.level === 'duplicate' ? 'cancelled' : 'on-hold'}`}>{q.level === 'duplicate' ? 'Duplicate' : 'Check'}</span><div className="packed-sub">{q.reason}</div></td>
+                      <td data-label="This batch" className="ship-mono" style={{ cursor: 'pointer' }} onClick={() => open(q.shipment_id)}>{q.order_number}<div className="packed-sub">{q.awb}{q.customer ? ` · ${q.customer}` : ''}</div></td>
+                      <td data-label="Other parcel" className="ship-mono" style={{ cursor: 'pointer' }} onClick={() => open(q.other_id)}>{q.other_order || '—'}<div className="packed-sub">{q.other_awb} · {q.other_status}</div></td>
+                      <td>
+                        {canManage && q.other_bucket === 'waiting_pickup' && <button className="btn btn-secondary btn-sm" onClick={() => cancelAwb(q.other_id, q.other_awb)}>Cancel {q.other_awb}</button>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      <Rows rows={rows} tiers={data.tiers} open={open} act={act} actLabel="Status" />
+      {edit && <EditPieces batchId={id} row={edit} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); load() }} />}
+    </>
+  )
+}
+
+/** Correct what a ticket's row sends: the new size, or only the piece to re-send. */
+function EditPieces({ batchId, row, onClose, onSaved }) {
+  const apiFetch = useApi()
+  const toast = useToast()
+  const [items, setItems] = useState(() => row.needs.map(n => ({ ...n, from_size: n.from_size || '' })))
+  const [busy, setBusy] = useState(false)
+  const set = (i, patch) => setItems(list => list.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+  const save = async () => {
+    setBusy(true)
+    const r = await apiFetch(`/api/stock-allocation/batches/${batchId}/rows/${row.id}/needs`, { method: 'PUT', body: JSON.stringify({ items }) })
+    setBusy(false)
+    if (!r || r.error) return toast.error(r?.error || 'Could not save')
+    toast.success('Saved. The ticket now says the same.')
+    onSaved()
+  }
+  return (
+    <div className="drawer-overlay" onClick={onClose}>
+      <div className="drawer" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Edit pieces">
+        <div className="drawer-header">
+          <div>
+            <h2 style={{ margin: 0, fontSize: 18 }}>Pieces for {row.order_number}</h2>
+            <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>{ticketRef(row.ticket_ref)} · {row.customer || ''}</p>
+          </div>
+          <button className="btn-icon" onClick={onClose} aria-label="Close"><Icon name="close" size={18} /></button>
+        </div>
+        <div className="drawer-body">
+          <p className="packed-sub" style={{ maxWidth: 'none' }}>Set the size the customer asked for. Fill "Was" for a size change, so the label and the customer's message say the new size. Remove a piece that isn't being sent. This doesn't change who else gets stock in this batch.</p>
+          {items.map((n, i) => (
+            <div className="form-item-row item-cols-4" key={i}>
+              <div className="form-row">
+                <div className="input-group"><label htmlFor={`ep-p-${i}`}>Product</label><input id={`ep-p-${i}`} value={n.product} onChange={e => set(i, { product: e.target.value })} /></div>
+                <div className="input-group"><label htmlFor={`ep-s-${i}`}>Size to send</label><input id={`ep-s-${i}`} value={n.size} onChange={e => set(i, { size: e.target.value.toUpperCase() })} /></div>
+                <div className="input-group"><label htmlFor={`ep-q-${i}`}>Qty</label><input id={`ep-q-${i}`} type="number" min="1" value={n.qty} onChange={e => set(i, { qty: e.target.value })} /></div>
+                <div className="input-group"><label htmlFor={`ep-f-${i}`}>Was</label><input id={`ep-f-${i}`} value={n.from_size} placeholder="old size" onChange={e => set(i, { from_size: e.target.value.toUpperCase() })} /></div>
+              </div>
+              {items.length > 1 ? <button className="btn-icon" aria-label="Remove piece" onClick={() => setItems(list => list.filter((_, j) => j !== i))}><Icon name="close" size={16} /></button> : <span style={{ width: 32 }} />}
+            </div>
+          ))}
+          {row.others?.length > 0 && <p className="packed-sub" style={{ maxWidth: 'none' }}>Also in the parcel: {row.others.join(', ')}</p>}
+        </div>
+        <div className="drawer-footer">
+          <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}

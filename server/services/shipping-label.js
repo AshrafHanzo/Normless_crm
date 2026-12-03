@@ -31,8 +31,11 @@ function productsOf(p, ship) {
     let lines = [];
     try { lines = JSON.parse(ship?.line_items_json || '[]'); } catch { lines = []; }
     lines = (Array.isArray(lines) ? lines : []).filter(li => (Number(li.quantity) || 0) > 0);
+    // What this parcel really holds when it differs from the order: a size swapped on a support
+    // ticket, or a ticket's re-send of some of the order's pieces (set by Stock allocation).
+    if (Array.isArray(ship?.label_items) && ship.label_items.length) lines = ship.label_items;
     // A typed-in (manual) shipment, or details changed for this parcel: what Delhivery holds wins.
-    if (!lines.length || ship?.source === 'manual') {
+    if (!lines.length || (ship?.source === 'manual' && !ship?.label_items?.length)) {
         return [{ name: p.prd || ship?.products_desc || 'Apparel', sub: '', qty: p.qty || ship?.pieces || 1, price: null, total: Number(p.rs) || null }];
     }
     return lines.map(li => {

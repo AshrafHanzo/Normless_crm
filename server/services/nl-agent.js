@@ -199,7 +199,11 @@ const AFTER_DELIVERY = `- After delivery, returns and exchanges go through our R
 - When a customer asks us to hold their order (they are away, or an address is being sorted out), raise
   "Hold order" with why and until when; the order is held by itself.
 - Set top_priority on raise_ticket when the customer is very angry, or the delay is on our side and
-  they have already waited long, so the team does it first.`;
+  they have already waited long, so the team does it first. Always set it when a customer wants to
+  cancel or get a refund because their order is late: when stock arrives we ship these first rather
+  than refund them.
+- For a size change, always write the request as "Change size of <product> from <old size> to <new
+  size>" (e.g. "Change size of Doom Hoodie from L to XL"): the shipping team reads the new size from it.`;
 
 /** The ₹198 manual exchange: a payment link, sent in the reply. Shared with the email agent. */
 const EXCHANGE_FEE_TOOL = {

@@ -15,12 +15,14 @@ import ShipmentDrawer from './shipping/ShipmentDrawer'
 import ManualShipDrawer from './shipping/ManualShipDrawer'
 import Recreated from './shipping/Recreated'
 import Unserviceable from './shipping/Unserviceable'
+import StockAllocation from './shipping/StockAllocation'
 import TeamGuide from '../components/TeamGuide'
 import { ago } from './shipping/common'
 
 const TABS = [
   { key: 'overview', label: 'Overview' },
   { key: 'shipments', label: 'Shipments' },
+  { key: 'allocation', label: 'Stock allocation' },
   { key: 'cancelled', label: 'Auto-cancelled', count: 'cancelled_open', hot: true },
   { key: 'recreated', label: 'Re-created', count: 'recreated' },
   { key: 'unserviceable', label: 'Non-serviceable pincodes', count: 'unserviceable', hot: true },
@@ -209,6 +211,7 @@ export default function Shipping() {
 
       {tab === 'overview' && <Overview {...shared} settings={settings} />}
       {tab === 'shipments' && <Shipments key={`${bucket}|${searchSeed}`} {...shared} bucket={bucket} searchSeed={searchSeed} setBucket={(b) => { setSearchSeed(''); go('shipments', b) }} />}
+      {tab === 'allocation' && <StockAllocation {...shared} />}
       {tab === 'cancelled' && <AutoCancelled {...shared} />}
       {tab === 'recreated' && <Recreated {...shared} />}
       {tab === 'unserviceable' && <Unserviceable {...shared} />}
