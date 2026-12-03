@@ -312,6 +312,16 @@ async function candidates(stocked) {
         units.push({ ...base(o), tier: 4, how: 'create', needs, others, note: null });
         taken.add(o.order_number);
     }
+    // Orders Delhivery refused for the pincode (Shipping → Non-serviceable pincodes) can't get a
+    // new AWB, so they don't take stock until the team sorts them out (another courier, a new address).
+    const noCourier = new Map((await db.query(
+        `SELECT u.order_number, u.pincode FROM shipping_unserviceable u
+          WHERE u.resolved_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM shipments n WHERE n.order_number = u.order_number AND COALESCE(n.direction, 'forward') = 'forward'
+                              AND n.created_at > u.last_at AND n.bucket <> 'cancelled')`)).rows.map(r => [r.order_number, r.pincode]));
+    for (const u of units) {
+        if (u.how !== 'label' && noCourier.has(u.order_number)) u.no_courier = noCourier.get(u.order_number) || 'its pincode';
+    }
     return units;
 }
 
@@ -349,6 +359,11 @@ function allocate(units, stock) {
                 const n = u.needs.find(x => keyOf(x.product, x.size) === k);
                 return start.has(k) ? `${n?.product || p} ${n?.size || s} ran out` : `${n?.product || p} ${n?.size || s} not in this stock`;
             }).join('; ');
+            return;
+        }
+        if (u.no_courier) {
+            u.allocated = false;
+            u.short_reason = `Delhivery doesn't deliver to ${u.no_courier}: on the Non-serviceable pincodes list`;
             return;
         }
         // A ticket's order still on hold in Shopify can't be shipped from here.
