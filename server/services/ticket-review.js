@@ -1,0 +1,219 @@
+/**
+ * The AI agent reviews each open support ticket against everything the CRM knows: the ticket, the
+ * team's note and comments, the order, every AWB on it (forward and return, with Delhivery's latest
+ * scan), and the payments when money is the question. For each it decides:
+ *
+ *   - close:  what the ticket asked for is done or can no longer happen (delivered, picked up so it
+ *             can't be cancelled or changed, a refund that matches the policy, a duplicate…). The
+ *             customer gets a short message saying so, and the ticket closes with a comment.
+ *   - update: nothing is finished, but the customer can be told where it stands (label made and
+ *             pickup booked, parcel on its way with tracking, return on its way and the 48-hour QC,
+ *             parcel coming back as RTO…). The ticket stays open.
+ *   - keep:   nothing new to tell; or it needs the team's decision.
+ *
+ * A ticket is only looked at again when something about it changes (a scan, the team's note, a
+ * comment), so customers never get the same update twice. Some things are always the team's:
+ * a refund waiting for approval, damaged or wrong items before the return is done, a legal threat
+ * whose parcel isn't delivered yet; for those the review can only send an update.
+ */
+
+const crypto = require('crypto');
+const Anthropic = require('@anthropic-ai/sdk');
+const db = require('../db/connection');
+const usage = require('./ai-usage');
+
+const EVERY_MS = 60 * 60_000;
+const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
+const track = (awb) => `https://www.delhivery.com/track-v2/package/${awb}`;
+const day = (v) => (v ? new Date(v).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : null);
+
+// Never closed by the review itself (it may still tell the customer where things stand).
+const NEVER_CLOSE = ['Damaged product', 'Wrong product', 'Initiate Return', 'Initiate Replacement', 'Return QC'];
+
+let client = null;
+const anthropic = () => (client ||= new (Anthropic.default || Anthropic)({ timeout: 90_000, maxRetries: 2 }));
+
+let schemaReady = null;
+const ensureSchema = () => (schemaReady ||= db.exec(`
+    ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ai_review_hash TEXT;
+    ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ai_reviewed_at TIMESTAMP;
+    ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ai_review TEXT;
+`));
+
+const RULES = `You review one Normless customer support ticket and decide what happens to it now. Normless is an
+Indian clothing brand; orders ship with Delhivery from our Chennai warehouse.
+
+How to read the shipments (bucket):
+- waiting_pickup: the label is made and the parcel is packed, waiting for Delhivery to pick it up (usually
+  the same or next working day). Not shipped yet.
+- in_transit / dispatched / pending / out_for_delivery: picked up, on its way. Share the tracking link.
+- delivered: delivered (date given).
+- cancelled: that AWB was cancelled (often auto-cancelled by Delhivery when not picked up; a newer AWB
+  replaces it). The order is not cancelled.
+- rto_transit / rto_returned: the parcel is coming back to us / came back (not delivered). Reship happens
+  only after it is back, through the team.
+- lost: Delhivery lost it; the team resolves it by reshipping or refunding.
+- return_pickup / return_transit / return_done (direction return): the customer's return: pickup booked /
+  on its way to us / reached us. After it reaches us, the team does a 48-hour quality check, then sends the
+  new piece (exchange) or the refund.
+
+Policy: cancellation refunds 80% before the AWB, 50% after the AWB and before pickup; no cancellation
+once picked up. The partial COD advance is never refunded. Returns refund 50% of the item. Refunds reach
+the bank in 5 to 7 business days. No full refunds for delays. No calls. Never invent a date or amount
+that isn't in the facts.
+
+Decide:
+- "close" when what the ticket asks for is done, or can't happen any more and the customer just needs to
+  be told (e.g. the parcel was delivered; it was picked up so it can't be cancelled or changed; a refund
+  amount that matches policy, explained; the size/address change is already in place and the parcel has
+  shipped; a duplicate of another ticket that is handled). Not when the team still has to do something.
+- "update" when nothing is finished but there is real news for the customer that they haven't been told
+  in the comments or last update (label made and pickup booked; on its way with the link; return on its
+  way or reached us; parcel coming back as RTO and the team reships after it arrives).
+- "keep" when there is nothing new, or it needs the team (a decision, a refund, a dispute: Delhivery says
+  delivered but the customer says not received, a lost parcel, a damaged item, a legal threat before delivery).
+
+Reply with ONLY a JSON object:
+{"decision":"close"|"update"|"keep",
+ "customer_message": "for close/update: 1 to 3 short friendly sentences to the customer, with facts only (tracking link if shipped), no ticket number needed; else null",
+ "team_note": "one line for the team: what you saw and did, or what the team must do",
+ "action": "for close only: Shipped | Refunded | null (Shipped when it closes because the parcel shipped/delivered)"}`;
+
+/** Everything about one ticket, as text for the model, and a fingerprint of what can change. */
+async function factsOf(t) {
+    const awbs = [t.forward_awb, t.return_awb].map(a => String(a || '').trim()).filter(Boolean);
+    const ships = (await db.query(
+        `SELECT awb, COALESCE(direction, 'forward') AS direction, bucket, status, status_location, status_at, instructions,
+                picked_up_at, expected_delivery, delivered_at, rto_started_at, ndr_reason, ndr_attempts, consignee_city, consignee_pincode, products_desc
+           FROM shipments WHERE order_number = $1 OR awb = ANY($2)
+          ORDER BY COALESCE(manifested_at, created_at)`, [t.order_number || '', awbs])).rows;
+    const order = t.order_number ? (await db.query(
+        `SELECT order_number, created_at, total_price, financial_status, fulfillment_status, cancelled_at, line_items_json
+           FROM orders WHERE order_number = $1`, [t.order_number])).rows[0] : null;
+    const comments = (await db.query(
+        `SELECT created_by, body, created_at FROM comments WHERE entity = 'support_ticket' AND entity_id = $1 ORDER BY created_at DESC LIMIT 6`, [t.id])).rows;
+    const others = t.order_number ? (await db.query(
+        `SELECT ref_no, reason, status, action FROM support_tickets WHERE order_number = $1 AND id <> $2 ORDER BY id`, [t.order_number, t.id])).rows : [];
+    let money = null;
+    if (t.reason === 'Amount dispute' && order) {
+        money = await require('./ticket-actions').moneyOf((await db.query('SELECT shopify_id FROM orders WHERE order_number = $1', [t.order_number])).rows[0]).catch(() => null);
+    }
+    let items = [];
+    try { items = JSON.parse(order?.line_items_json || '[]').map(li => `${li.title}${li.variant || li.variant_title ? ` / ${li.variant || li.variant_title}` : ''} x${li.quantity}`); } catch { items = []; }
+
+    const text = [
+        `Today: ${day(new Date())}`,
+        `Ticket ${ref(t.ref_no)}: reason "${t.reason}", status ${t.status} / ${t.progress || 'Pending'}${t.priority === 'Top' ? ', top priority' : ''}, raised ${day(t.raised_on)}.`,
+        `What it asks: ${t.request || '-'}`,
+        t.action ? `Team action recorded: ${t.action}` : null,
+        t.ops_note ? `Team note: ${t.ops_note}` : null,
+        t.refund_status ? `Refund on the ticket: ${t.refund_status} ₹${t.refund_amount} (${t.refund_basis || ''})` : null,
+        t.customer_message ? `Last update sent to the customer (${day(t.customer_message_at)}): ${t.customer_message}` : null,
+        t.ai_review ? `Your previous review: ${t.ai_review}` : null,
+        comments.length ? `Comments (newest first):\n${comments.map(c => `- ${day(c.created_at)} ${String(c.created_by || '').split('@')[0]}: ${String(c.body).replace(/\s+/g, ' ').slice(0, 300)}`).join('\n')}` : null,
+        order ? `Order ${order.order_number}: placed ${day(order.created_at)}, ₹${order.total_price}, payment ${order.financial_status}, ${order.fulfillment_status || 'unfulfilled'}${order.cancelled_at ? ', CANCELLED' : ''}. Items: ${items.join('; ') || '-'}` : 'No order on the ticket.',
+        money ? `Payments (Shopify): paid online ₹${money.paid_online}, due on delivery ₹${money.due_on_delivery}, refunded ₹${money.refunded}${money.refunds.length ? ` (${money.refunds.map(r => `₹${r.amount} on ${r.date}`).join(', ')})` : ''}${money.partial_cod ? ', partial COD' : ''}.` : null,
+        ships.length ? `Shipments (oldest first):\n${ships.map(s => `- ${s.direction} AWB ${s.awb}: ${s.bucket} (${s.status || '-'}${s.status_location ? ` at ${s.status_location}` : ''}${s.status_at ? `, ${day(s.status_at)}` : ''})${s.instructions ? ` "${s.instructions}"` : ''}${s.picked_up_at ? `, picked up ${day(s.picked_up_at)}` : ''}${s.expected_delivery && !s.delivered_at ? `, expected ${day(s.expected_delivery)}` : ''}${s.delivered_at ? `, delivered ${day(s.delivered_at)}` : ''}${s.ndr_reason ? `, delivery failed: ${s.ndr_reason} (${s.ndr_attempts || 1} tries)` : ''}. Tracking ${track(s.awb)}`).join('\n')}` : 'No shipments yet.',
+        others.length ? `Other tickets on this order: ${others.map(o => `${ref(o.ref_no)} ${o.reason} ${o.status}${o.action ? ` (${o.action})` : ''}`).join('; ')}` : null,
+    ].filter(Boolean).join('\n');
+    const hash = crypto.createHash('sha1').update(JSON.stringify([
+        t.status, t.progress, t.action, t.ops_note, t.refund_status, t.customer_message, comments.filter(c => c.created_by !== 'ai-agent').length,
+        ships.map(s => [s.awb, s.bucket, s.status, s.ndr_attempts]), money && [money.refunded, money.paid_online],
+    ])).digest('hex').slice(0, 16);
+    return { text, hash, ships };
+}
+
+async function decide(model, facts, lineId) {
+    const book = lineId ? await require('./nl-agent').playbook(lineId).catch(() => null) : null;
+    const response = await anthropic().messages.create({
+        model, max_tokens: 1500,
+        system: [{ type: 'text', text: RULES, cache_control: { type: 'ephemeral' } },
+            ...(book ? [{ type: 'text', text: `The team's current lessons and announcements (follow them):\n${book.text}`, cache_control: { type: 'ephemeral' } }] : [])],
+        messages: [{ role: 'user', content: facts }],
+    });
+    await usage.record('ticket_review', response);
+    const out = response.content.filter(b => b.type === 'text').map(b => b.text).join('');
+    const json = out.match(/\{[\s\S]*\}/)?.[0];
+    let v = null;
+    // Raw line breaks or stray quotes inside a string are the usual slip; mend them before giving up.
+    for (const text of [json, json && json.replace(/\r?\n/g, ' '), json && json.replace(/[\u201c\u201d]/g, "'")]) {
+        if (!text) continue;
+        try { v = JSON.parse(text); break; } catch { /* next */ }
+    }
+    if (!v && json) {
+        const pick = (k) => json.match(new RegExp(`"${k}"\\s*:\\s*"([\\s\\S]*?)"\\s*(,\\s*"[a-z_]+"\\s*:|\\})`))?.[1] ?? null;
+        v = { decision: pick('decision'), customer_message: pick('customer_message'), team_note: pick('team_note'), action: pick('action') };
+    }
+    if (!v || !['close', 'update', 'keep'].includes(v.decision)) throw new Error(`Unreadable review: ${out.slice(0, 200)}`);
+    return v;
+}
+
+let running = false;
+
+/** One pass. `dry` decides but changes nothing; `only` limits it to these ticket numbers. */
+async function review({ dry = false, only = null, limit = 80 } = {}) {
+    if (running) return { busy: true };
+    running = true;
+    const results = [];
+    try {
+        await ensureSchema();
+        const lines = require('./wa-line');
+        const line = lines.get('normless');
+        const settings = line?.id ? await require('./nl-settings').readSettings(line.id) : null;
+        const model = require('./nl-agent').MODELS.includes(settings?.agent?.model) ? settings.agent.model : 'claude-sonnet-5-5';
+        if (!process.env.ANTHROPIC_API_KEY) return { error: 'No Anthropic key' };
+        const tickets = (await db.query(
+            `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled')
+               ${only ? 'AND ref_no = ANY($1)' : ''} ORDER BY priority = 'Top' DESC, id LIMIT ${Number(limit) || 80}`, only ? [only] : [])).rows;
+        for (const t of tickets) {
+            const f = await factsOf(t);
+            if (!dry && !only && t.ai_review_hash === f.hash) continue;   // nothing changed since the last look
+            let v;
+            try { v = await decide(model, f.text, line?.id); } catch (err) {
+                if (require('./ai-outage').isOutage(err)) { results.push({ ref: ref(t.ref_no), error: err.message }); break; }
+                results.push({ ref: ref(t.ref_no), error: err.message });
+                continue;
+            }
+            // The team's own decisions stay theirs.
+            let decision = v.decision;
+            const delivered = f.ships.some(s => s.direction === 'forward' && s.bucket === 'delivered');
+            if (decision === 'close' && (NEVER_CLOSE.includes(t.reason) || t.refund_status === 'proposed'
+                || (t.reason === 'Legal complaint' && !delivered))) decision = v.customer_message ? 'update' : 'keep';
+            const msg = String(v.customer_message || '').trim();
+            results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null });
+            if (dry) continue;
+
+            await db.query(`UPDATE support_tickets SET ai_review_hash = $2, ai_reviewed_at = CURRENT_TIMESTAMP, ai_review = $3 WHERE id = $1`,
+                [t.id, f.hash, `${decision}: ${String(v.team_note || '').slice(0, 400)}`]);
+            if (decision === 'keep') continue;
+            if (decision === 'close') {
+                const action = ['Shipped', 'Refunded'].includes(v.action) && !t.action ? v.action : null;
+                await db.query(
+                    `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = COALESCE($2, action),
+                            resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
+                            ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP
+                      WHERE id = $1 AND status NOT IN ('Closed','Cancelled')`,
+                    [t.id, action, `[AI agent] Closed: ${String(v.team_note || '').slice(0, 300)}`]);
+            }
+            await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+                [t.id, `${decision === 'close' ? 'Closed by the AI agent' : 'AI agent update'}: ${v.team_note || ''}${msg ? `\nTold the customer: "${msg}"` : ''}`]);
+            if (msg) {
+                const row = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
+                await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
+                await require('./nl-agent').ticketUpdated(row, row, { message: msg }).catch(err => console.error('ticket review message:', err.message));
+            }
+        }
+        const n = (d) => results.filter(r => r.decision === d).length;
+        if (!dry && results.length) console.log(`🤖 Ticket review: ${n('close')} closed, ${n('update')} customers updated, ${n('keep')} kept`);
+        return { results };
+    } finally {
+        running = false;
+    }
+}
+
+function start() {
+    setTimeout(() => review().catch(e => console.error('ticket review:', e.message)), 10 * 60_000);
+    setInterval(() => review().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
+}
+
+module.exports = { review, start, factsOf };

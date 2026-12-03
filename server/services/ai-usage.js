@@ -35,6 +35,7 @@ const FEATURES = {
     cf_billing: 'Crewfit billing reader',
     invoice_reader: 'Purchase invoice reader',
     stock_allocation: 'Stock allocation (why a customer cancels)',
+    ticket_review: 'Support ticket review (AI agent)',
 };
 
 function costOf(model, usage = {}) {
