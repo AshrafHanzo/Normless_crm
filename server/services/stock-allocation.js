@@ -224,7 +224,8 @@ async function cancelWhy(t) {
         chat.length ? 'WhatsApp chat (oldest first):' : '', ...chat.map(m => `- ${m.direction === 'in' ? 'Customer' : 'Normless'}: ${clean(m.body).slice(0, 300)}`),
         mail.length ? 'Email (oldest first):' : '', ...mail.map(m => `- ${m.direction === 'in' ? 'Customer' : 'Normless'}: ${clean(m.body).slice(0, 600)}`),
     ].filter(Boolean).join('\n').slice(0, 14000);
-    const key = require('crypto').createHash('sha1').update(text).digest('hex');
+    // The instructions' version is part of the fingerprint, so changing them re-reads every ticket once.
+    const key = require('crypto').createHash('sha1').update(`v2\n${text}`).digest('hex');
     if (t.cancel_why_key === key && t.cancel_why) return { why: t.cancel_why, note: t.cancel_why_note };
     if (!process.env.ANTHROPIC_API_KEY) return { why: 'unknown', note: 'AI not set up on this server' };
     try {
