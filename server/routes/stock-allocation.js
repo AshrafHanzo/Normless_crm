@@ -82,19 +82,24 @@ router.post('/batches/:id/qc', async (req, res) => {
     try { res.json(await alloc.duplicateCheck(id(req.params.id))); } catch (err) { fail(res, err, 'check for duplicates'); }
 });
 
-/** GET /batches/:id/picklist.csv — the given rows in packing order. */
+/**
+ * GET /batches/:id/picklist.csv — the given rows in packing order. ?only=failed gives just the
+ * ones Prepare couldn't make an AWB for, with why and what to do about it.
+ */
 router.get('/batches/:id/picklist.csv', async (req, res) => {
     try {
-        const rows = await alloc.pickList(id(req.params.id));
+        const failed = req.query.only === 'failed';
+        const rows = (await alloc.pickList(id(req.params.id))).filter(r => !failed || r.state === 'failed');
         const out = rows.map(r => ({
             Rank: r.rank, Group: r.tier, Order: r.order_number, Ticket: r.ticket_ref ? `CS-${String(r.ticket_ref).padStart(4, '0')}` : '',
-            Customer: r.customer || '', City: r.city || '',
+            Customer: r.customer || '', City: r.city || '', ...(failed ? { Pincode: r.pincode || '' } : {}),
             Pieces: (r.needs || []).map(n => `${n.product} ${n.size}${n.qty > 1 ? ` x${n.qty}` : ''}${n.from_size ? ` (was ${n.from_size})` : ''}`).join('; '),
             'Other items': (r.others || []).join('; '),
             AWB: r.awb || r.awb_before || '', Action: r.how, State: r.state,
+            ...(failed ? { 'Why it failed': alloc.failReason(r.error), 'What to do': alloc.failFix(r.error), 'Delhivery said': r.error || '' } : {}),
         }));
         const columns = Object.keys(out[0] || { Rank: 1 }).map(k => ({ key: k, label: k }));
-        res.type('text/csv').attachment(`stock-batch-${id(req.params.id)}.csv`).send(toCsv(out, columns));
+        res.type('text/csv').attachment(`stock-batch-${id(req.params.id)}${failed ? '-failed' : ''}.csv`).send(toCsv(out, columns));
     } catch (err) { fail(res, err, 'make the pick list'); }
 });
 

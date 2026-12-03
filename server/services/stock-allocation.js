@@ -603,6 +603,7 @@ async function get(id) {
            FROM stock_batch_rows r
            LEFT JOIN shipments s ON s.awb = COALESCE(r.awb, CASE WHEN r.how = 'label' THEN r.awb_before END)
           WHERE r.batch_id = $1 ORDER BY r.rank`, [id])).rows;
+    for (const r of rows) if (r.state === 'failed') { r.fail_reason = failReason(r.error); r.fail_fix = failFix(r.error); }
     return { batch, rows, tiers: TIER_LABEL };
 }
 
@@ -964,6 +965,30 @@ async function productChoices() {
         .sort((a, b) => b.waiting - a.waiting);
 }
 
+/** A Prepare failure in plain words, and what the team does about it. */
+function failReason(error) {
+    const e = String(error || '');
+    const pin = e.match(/(\d{6}) is non serviceable/i);
+    if (pin) return `Delhivery doesn't deliver to ${pin[1]}`;
+    const awb = e.match(/already has AWB (\d+)/i);
+    if (awb) return `Already has AWB ${awb[1]}${/portal/i.test(e) ? ' (made in the Delhivery portal)' : ''}`;
+    if (/address/i.test(e)) return 'Address missing or too short';
+    if (/phone/i.test(e)) return 'Phone number missing or not valid';
+    if (/pincode/i.test(e)) return 'Pincode missing or not valid';
+    if (/hold/i.test(e)) return 'Order is on hold';
+    if (/cancelled/i.test(e)) return 'Order is cancelled in Shopify';
+    return e.slice(0, 160) || 'Unknown';
+}
+function failFix(error) {
+    const e = String(error || '');
+    if (/non serviceable/i.test(e)) return 'Send with another courier (also on Shipping > Non-serviceable pincodes)';
+    if (/already has AWB/i.test(e)) return 'Pack it with that existing label; no new AWB needed';
+    if (/address|phone|pincode/i.test(e)) return 'Fix the details with "Add details" in Shipping, then press Prepare again';
+    if (/hold/i.test(e)) return 'Release the hold, then press Prepare again';
+    if (/cancelled/i.test(e)) return 'Don\'t ship; the piece is free for someone else';
+    return 'Check the order, then press Prepare again';
+}
+
 /** Rows for the pick list download, in packing order. */
 async function pickList(batchId) {
     const { rows } = await get(batchId);
@@ -971,7 +996,7 @@ async function pickList(batchId) {
 }
 
 module.exports = {
-    ensureSchema, preview, save, setCancelWhy, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
+    ensureSchema, preview, save, setCancelWhy, failReason, failFix, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
     // for tests
     _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },
 };

@@ -316,12 +316,12 @@ function Batch({ id, canManage, changed, open, onBack }) {
     load()
   }
   const print = () => openLabels(apiFetch, toast, { awbs: withAwb.map(r => r.awb) })
-  const csv = async () => {
-    const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv`, { responseType: 'blob' })
+  const csv = async (only) => {
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv${only ? `?only=${only}` : ''}`, { responseType: 'blob' })
     if (!r || r.error) return toast.error(r?.error || 'Download failed')
     const href = URL.createObjectURL(r.blob)
     const a = document.createElement('a')
-    a.href = href; a.download = r.filename || `stock-batch-${id}.csv`
+    a.href = href; a.download = r.filename || `stock-batch-${id}${only ? `-${only}` : ''}.csv`
     document.body.appendChild(a); a.click(); a.remove()
     URL.revokeObjectURL(href)
   }
@@ -399,7 +399,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
           </button>
         )}
         <button className="btn btn-secondary" onClick={print} disabled={!withAwb.length}><Icon name="download" size={15} /> Print labels ({withAwb.length})</button>
-        <button className="btn btn-secondary" onClick={csv}><Icon name="download" size={15} /> Pick list</button>
+        <button className="btn btn-secondary" onClick={() => csv()}><Icon name="download" size={15} /> Pick list</button>
         {canManage && batch.status !== 'discarded' && withAwb.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
           <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup</button>
         )}
@@ -451,6 +451,40 @@ function Batch({ id, canManage, changed, open, onBack }) {
               </table>
             </div>
           )}
+        </section>
+      )}
+
+      {failed.length > 0 && batch.prepare_state !== 'running' && (
+        <section className="ship-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div>
+              <strong style={{ color: 'var(--danger)' }}>Failed · {failed.length}</strong>
+              <div className="packed-sub" style={{ margin: 0 }}>No AWB was made for these. Their pieces stay set aside in this batch.</div>
+            </div>
+            <button className="btn btn-secondary" style={{ marginLeft: 'auto' }} onClick={() => csv('failed')}>
+              <Icon name="download" size={15} /> Download failed ({failed.length})
+            </button>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead><tr><th>#</th><th>Order</th><th>Customer</th><th>Pieces</th><th>Why it failed</th><th>What to do</th></tr></thead>
+              <tbody>
+                {failed.map(r => (
+                  <tr key={r.id}>
+                    <td data-label="#">{r.rank}</td>
+                    <td data-label="Order" className="cell-primary">
+                      {r.order_number}
+                      {r.ticket_ref && <div className="packed-sub">{ticketRef(r.ticket_ref)}</div>}
+                    </td>
+                    <td data-label="Customer">{r.customer || '—'}<div className="packed-sub">{[r.city, r.pincode].filter(Boolean).join(' · ')}</div></td>
+                    <td data-label="Pieces">{(r.needs || []).map((n, i) => <div key={i}>{n.product} <strong>{n.size}</strong>{n.qty > 1 ? ` ×${n.qty}` : ''}</div>)}</td>
+                    <td data-label="Why it failed" style={{ color: 'var(--danger)' }}>{r.fail_reason || r.error}</td>
+                    <td data-label="What to do">{r.fail_fix || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
