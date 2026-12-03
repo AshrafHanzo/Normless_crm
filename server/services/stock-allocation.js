@@ -163,9 +163,9 @@ const ORDER_JOINS = `LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_
 // An order's shipments to the customer, newest first.
 async function shipmentsByOrder(orderNumbers) {
     const rows = orderNumbers.length ? (await db.query(
-        `SELECT id, awb, order_number, delhivery_order, bucket, status_code, cancel_kind, cancel_handled, source, source_ref,
+        `SELECT id, awb, order_number, delhivery_order, bucket, status, status_code, cancel_kind, cancel_handled, source, source_ref, direction,
                 consignee_name, consignee_phone, consignee_city, consignee_pincode, payment_mode
-           FROM shipments WHERE order_number = ANY($1) AND COALESCE(direction, 'forward') = 'forward'
+           FROM shipments WHERE order_number = ANY($1)
           ORDER BY id DESC`, [orderNumbers])).rows : [];
     const map = new Map();
     for (const r of rows) { if (!map.has(r.order_number)) map.set(r.order_number, []); map.get(r.order_number).push(r); }
@@ -209,7 +209,7 @@ async function candidates(stocked) {
     /* 1–2. Support tickets */
     const tickets = (await db.query(
         `SELECT t.id, t.ref_no, t.order_number, t.nature, t.reason, t.request, t.status, t.priority, t.action, t.items,
-                t.forward_awb, t.customer_name, t.customer_phone, t.raised_on, ${ORDER_COLS}
+                t.forward_awb, t.return_awb, t.customer_name, t.customer_phone, t.raised_on, ${ORDER_COLS}
            FROM support_tickets t
            JOIN orders o ON o.order_number = t.order_number
            ${ORDER_JOINS}
@@ -219,6 +219,9 @@ async function candidates(stocked) {
             AND COALESCE(t.action, '') <> 'Refunded'
           ORDER BY o.created_at, t.id`)).rows;
     const tShips = await shipmentsByOrder([...new Set(tickets.map(t => t.order_number))]);
+    const retAwbs = [...new Set(tickets.map(t => String(t.return_awb || '').trim()).filter(Boolean))];
+    const byAwb = new Map((retAwbs.length ? (await db.query(
+        `SELECT id, awb, order_number, bucket, status, direction FROM shipments WHERE awb = ANY($1)`, [retAwbs])).rows : []).map(r => [r.awb, r]));
     for (const t of tickets) {
         if (given.tickets.has(t.id) || given.orders.has(t.order_number) || taken.has(t.order_number)) continue;
         if (t.cancelled_at) continue;
@@ -228,7 +231,11 @@ async function candidates(stocked) {
         const { needs, others } = split(want.lines);
         if (!needs.length) continue;
 
-        const ships = tShips.get(t.order_number) || [];
+        const all = tShips.get(t.order_number) || [];
+        const ships = all.filter(s => (s.direction || 'forward') === 'forward');
+        const returnAwb = String(t.return_awb || '').trim();
+        const backs = all.filter(s => s.direction === 'return' || (returnAwb && s.awb === returnAwb));
+        if (returnAwb && byAwb.has(returnAwb) && !backs.some(s => s.awb === returnAwb)) backs.push(byAwb.get(returnAwb));
         const fulfilled = ['FULFILLED', 'RESTOCKED'].includes(String(t.fulfillment_status || '').toUpperCase());
         const own = t.forward_awb ? ships.find(s => s.awb === t.forward_awb && s.bucket === 'waiting_pickup' && s.source_ref === `support:${t.id}`) : null;
         const live = ships.find(LIVE);
@@ -245,6 +252,18 @@ async function candidates(stocked) {
         else if (RESEND.test(`${t.nature} ${t.reason} ${t.request}`) && !ships.some(s => s.bucket === 'waiting_pickup')) how = 'support';
         else continue;      // nothing to send (a cancel wish after delivery, or a parcel already waiting)
 
+        // A replacement waits for the piece coming back: the ticket has a return AWB (or says a
+        // return was started) and that return hasn't reached us yet.
+        let waitReturn = null;
+        if (how === 'support') {
+            const expected = returnAwb || /return initiated/i.test(t.action || '') || backs.length;
+            const got = backs.some(s => s.bucket === 'return_done');
+            if (expected && !got) {
+                const b = backs.find(s => !returnAwb || s.awb === returnAwb) || backs[0];
+                const where = b ? (b.bucket === 'return_closed' ? 'pickup closed without the parcel' : (b.status || b.bucket.replace(/_/g, ' '))) : 'not tracked yet';
+                waitReturn = `Return not received yet${returnAwb || b ? ` (AWB ${returnAwb || b.awb}: ${where})` : ''}: send the new one once it's back`;
+            }
+        }
         const wantsOut = CANCEL_WORDS.test(`${t.nature} ${t.reason}`) || t.status === 'Cancelled';
         const tier = t.priority === 'Top' || wantsOut ? 1 : 2;
         const notes = [];
@@ -259,7 +278,7 @@ async function candidates(stocked) {
             shipment_id: from?.id || null, awb_before: how === 'label' ? from.awb : (from?.awb || null),
             // A re-send carries only what the ticket is about; the order's other pieces already went.
             needs, others: how === 'support' ? [] : others, note: notes.join(' · ') || null,
-            on_hold: t.on_hold, shopify_hold: t.shopify_hold, held_by: t.held_by,
+            on_hold: t.on_hold, shopify_hold: t.shopify_hold, held_by: t.held_by, wait_return: waitReturn,
         });
         taken.add(t.order_number);
     }
@@ -280,7 +299,7 @@ async function candidates(stocked) {
         if (w.cancelled_at || REFUNDED.includes(String(w.financial_status || '').toLowerCase())) continue;
         const isCancel = w.bucket === 'cancelled';
         // An auto-cancel whose order already has a live parcel (re-made in the portal) is done.
-        if (isCancel && (wShips.get(w.order_number) || []).some(LIVE)) continue;
+        if (isCancel && (wShips.get(w.order_number) || []).some(s => (s.direction || 'forward') === 'forward' && LIVE(s))) continue;
         const { needs, others } = split(asLines(w.line_items_json));
         if (!needs.length) continue;
         units.push({
@@ -359,6 +378,11 @@ function allocate(units, stock) {
                 const n = u.needs.find(x => keyOf(x.product, x.size) === k);
                 return start.has(k) ? `${n?.product || p} ${n?.size || s} ran out` : `${n?.product || p} ${n?.size || s} not in this stock`;
             }).join('; ');
+            return;
+        }
+        if (u.wait_return) {
+            u.allocated = false;
+            u.short_reason = u.wait_return;
             return;
         }
         if (u.no_courier) {

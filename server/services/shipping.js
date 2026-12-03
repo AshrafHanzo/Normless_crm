@@ -422,6 +422,17 @@ async function sync({ actor } = {}) {
                 else if (r?.row) await linkRemake(r.row);
             }
 
+            // 2f. Return pickups written on support tickets (made in the portal or the Returns
+            //     centre, so not found by order number): tracked so a replacement waits until the
+            //     returned piece is back with us.
+            try {
+                const returns = (await db.query(
+                    `SELECT DISTINCT TRIM(t.return_awb) AS awb FROM support_tickets t
+                      WHERE t.status NOT IN ('Closed', 'Cancelled') AND TRIM(COALESCE(t.return_awb, '')) ~ '^[0-9]{6,20}$'
+                        AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.awb = TRIM(t.return_awb))`)).rows.map(r => r.awb);
+                if (returns.length) for (const S of await dlv.track(returns)) { const r = await applyTracking(S, { createdVia: 'portal' }); if (r?.row && !r.was) found++; }
+            } catch (err) { errors.push({ error: `Ticket return pickups: ${err.message}`, soft: true }); }
+
             // 2e. Freight estimates for shipments that don't have one yet.
             try { await fillCharges(s); } catch (err) { errors.push({ error: `Charges: ${err.message}`, soft: true }); }
 
