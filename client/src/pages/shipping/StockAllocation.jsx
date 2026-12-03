@@ -429,7 +429,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
                       <td data-label="This batch" className="ship-mono" style={{ cursor: 'pointer' }} onClick={() => open(q.shipment_id)}>{q.order_number}<div className="packed-sub">{q.awb}{q.customer ? ` · ${q.customer}` : ''}</div></td>
                       <td data-label="Other parcel" className="ship-mono" style={{ cursor: 'pointer' }} onClick={() => open(q.other_id)}>{q.other_order || '—'}<div className="packed-sub">{q.other_awb} · {q.other_status}</div></td>
                       <td>
-                        {canManage && q.other_bucket === 'waiting_pickup' && <button className="btn btn-secondary btn-sm" onClick={() => cancelAwb(q.other_id, q.other_awb)}>Cancel {q.other_awb}</button>}
+                        {canManage && q.level === 'duplicate' && q.other_bucket === 'waiting_pickup' && <button className="btn btn-secondary btn-sm" onClick={() => cancelAwb(q.other_id, q.other_awb)}>Cancel {q.other_awb}</button>}
                       </td>
                     </tr>
                   ))}
