@@ -12,7 +12,8 @@ import { blankTicket, refOf, trackingFor } from './support/ticket'
 
 const day = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }) : '—')
 const TABS = [
-  { key: 'open', label: 'Open' },
+  { key: 'pending', label: 'Pending' },
+  { key: 'in_progress', label: 'In progress' },
   { key: 'top', label: 'Top priority' },
   { key: 'refunds', label: 'Refunds to approve' },
   { key: 'closed', label: 'Closed & cancelled' },
@@ -45,7 +46,7 @@ export default function Support() {
   const [summary, setSummary] = useState(null)
   const [loading, setLoading] = useState(true)
   const [options, setOptions] = useState({})
-  const [view, setView] = useState('open')
+  const [view, setView] = useState('pending')
   const [search, setSearch] = useState('')
   const [term, setTerm] = useState('')
   const [nature, setNature] = useState('')
@@ -142,7 +143,8 @@ export default function Support() {
           <button key={tab.key} className={view === tab.key ? 'active' : ''}
             onClick={() => { setView(tab.key); t.resetPage() }}>
             {tab.label}
-            {tab.key === 'open' && summary?.open > 0 && <span className="tab-badge">{summary.open}</span>}
+            {tab.key === 'pending' && summary?.pending > 0 && <span className="tab-badge">{summary.pending}</span>}
+            {tab.key === 'in_progress' && summary?.in_progress > 0 && <span className="tab-badge">{summary.in_progress}</span>}
             {tab.key === 'top' && summary?.top > 0 && <span className="tab-badge">{summary.top}</span>}
             {tab.key === 'refunds' && summary?.refunds > 0 && <span className="tab-badge">{summary.refunds}</span>}
           </button>
@@ -173,8 +175,8 @@ export default function Support() {
         {loading ? <div className="loader"><div className="spinner" /></div> : !tickets.length ? (
           <div className="empty-state">
             <div className="empty-icon">🎧</div>
-            <h3>{term || nature || from ? 'Nothing matches that' : view === 'open' ? 'No open tickets' : 'Nothing here yet'}</h3>
-            <p>{view === 'open'
+            <h3>{term || nature || from ? 'Nothing matches that' : ['pending', 'in_progress'].includes(view) ? 'No open tickets here' : 'Nothing here yet'}</h3>
+            <p>{['pending', 'in_progress'].includes(view)
               ? 'Every customer request has been settled. A new one starts with the order number.'
               : 'Raise a ticket when a customer asks for a return, a replacement or a refund.'}</p>
           </div>

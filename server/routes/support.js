@@ -157,6 +157,8 @@ router.get('/tickets', async (req, res) => {
         const view = String(req.query.view || 'open').toLowerCase();
         if (view === 'open') where.push(`NOT ${FINISHED}`);
         else if (view === 'closed') where.push(FINISHED);
+        else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress'`);
+        else if (view === 'in_progress') where.push(`NOT ${FINISHED} AND progress = 'In Progress'`);
         else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top'`);
         else if (view === 'refunds') where.push(`refund_status = 'proposed'`);
 
@@ -193,6 +195,8 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top')::int AS top,
                     COUNT(*) FILTER (WHERE refund_status = 'proposed')::int AS refunds,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND progress = 'In Progress')::int AS in_progress,
                     COUNT(*)::int AS total
                FROM support_tickets`)).rows[0];
 

@@ -2713,6 +2713,8 @@ app.listen(PORT, async () => {
     require('./services/nl-agent').start();
     require('./services/email-agent').start();
     require('./services/exchange-fee').start();
+    // The AI agent closes support tickets the parcel has answered (shipped, delivered).
+    require('./services/ticket-resolver').start();
     // WhatsApp updates to vendors, after their short hold.
     require('./services/vendor-wa').start();
     // Marketing broadcasts that were going when the server stopped carry on.
