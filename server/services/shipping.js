@@ -45,6 +45,7 @@ async function getSettings() {
     if (!s.boxes.some(b => b.key === s.default_box)) s.default_box = s.boxes[0].key;
     if (!Array.isArray(s.pack_rules)) s.pack_rules = [];
     if (!Array.isArray(s.combo_rules)) s.combo_rules = [];
+    if (!Array.isArray(s.mode_rules)) s.mode_rules = [];
     // The warehouse name as Delhivery has it: whatever recent shipments were picked up from.
     const seen = (await db.query(
         `SELECT pickup_location FROM shipments WHERE pickup_location IS NOT NULL AND created_at > NOW() - INTERVAL '60 days'
@@ -87,6 +88,12 @@ async function saveSettings(patch, by) {
                 item_g: Number(r.item_g) > 0 ? Math.round(Number(r.item_g)) : null,
             }))
             .filter(r => r.value && (r.box || r.item_g) && !seen.has(`${r.match}:${r.value}`) && seen.add(`${r.match}:${r.value}`));
+    }
+    if (Array.isArray(patch.mode_rules)) {
+        const seen = new Set();
+        next.mode_rules = patch.mode_rules.slice(0, 300)
+            .map(r => ({ match: r.match === 'product' ? 'product' : 'type', value: clean(r.value).slice(0, 120), label: str(r.label, 160) }))
+            .filter(r => r.value && !seen.has(`${r.match}:${r.value}`) && seen.add(`${r.match}:${r.value}`));
     }
     if (Array.isArray(patch.combo_rules)) {
         const keys = new Set(next.boxes.map(b => b.key));
@@ -666,7 +673,9 @@ function withOverride(facts, ov) {
         name: ov.name || facts.name, phone: ov.phone || facts.phone, add: ov.address || facts.add,
         city: ov.city || facts.city, state: ov.state || facts.state, pin: ov.pincode || facts.pin,
         products_desc: ov.products_desc || facts.products_desc,
-        edited: { by: ov.updated_by, at: ov.updated_at, note: ov.note || null },
+        mode_override: ['Express', 'Surface'].includes(ov.shipping_mode) ? ov.shipping_mode : null,
+        edited: (ov.name || ov.phone || ov.address || ov.city || ov.state || ov.pincode || ov.products_desc)
+            ? { by: ov.updated_by, at: ov.updated_at, note: ov.note || null } : facts.edited,
     };
 }
 
@@ -690,7 +699,10 @@ async function saveOverride(orderNumber, fields = {}, actor) {
     if (v.pincode && !/^[1-9]\d{5}$/.test(v.pincode)) throw Object.assign(new Error('That pincode isn\'t valid'), { status: 400 });
     if (v.address && v.address.length < 8) throw Object.assign(new Error('That address is too short'), { status: 400 });
     if (!Object.entries(v).some(([k, x]) => k !== 'note' && x)) {
-        await db.query('DELETE FROM shipping_overrides WHERE order_number = $1', [num]);
+        // Only the delivery details are cleared: a Surface / Express choice on the order stays.
+        await db.query(`DELETE FROM shipping_overrides WHERE order_number = $1 AND shipping_mode IS NULL`, [num]);
+        await db.query(`UPDATE shipping_overrides SET name = NULL, phone = NULL, address = NULL, city = NULL, state = NULL, pincode = NULL,
+                               products_desc = NULL, note = NULL, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE order_number = $1`, [num, actor || null]);
         return null;
     }
     return (await db.query(
@@ -827,6 +839,54 @@ const rank = (b) => (b.kind === 'box' ? 1e9 : 0) + volume(b);
  * of those; if there are more pieces than that holds, the next size up that holds them all.
  * Weight is the empty packaging plus every piece (rule weight, else Shopify's, else the default).
  */
+/**
+ * Which mode an order ships by, before anyone chooses in the drawer: Surface or Express set on the
+ * order by the team, else Express when any item matches an Express rule (a product, or a product
+ * type), else the default. Returns { mode, why, source: 'order' | 'rule' | 'default' }.
+ */
+function modeOf(lines, override, s, types) {
+    if (override === 'Express' || override === 'Surface') return { mode: override, why: `set to ${override} on the order`, source: 'order' };
+    for (const r of s.mode_rules || []) {
+        const hit = (lines || []).some(l => (r.match === 'product'
+            ? String(l.product_id || '') === r.value
+            : (types.get(String(l.product_id || '')) || '').toLowerCase() === r.value.toLowerCase()));
+        if (hit) return { mode: 'Express', why: `Express rule "${r.label || r.value}"`, source: 'rule' };
+    }
+    return { mode: s.default_mode || 'Surface', why: 'default mode', source: 'default' };
+}
+async function modeFor(facts, s) {
+    const types = (s.mode_rules || []).some(r => r.match === 'type') ? await productTypes((facts.lines || []).map(l => l.product_id)) : new Map();
+    return modeOf(facts.lines, facts.mode_override, s, types);
+}
+/** Modes for many orders at once (the Pending AWB list): order number → { mode, why, source }. */
+async function modesForOrders(orders) {
+    const s = await getSettings();
+    const nums = orders.map(o => o.order_number);
+    const ov = new Map((await db.query(`SELECT order_number, shipping_mode FROM shipping_overrides WHERE order_number = ANY($1) AND shipping_mode IS NOT NULL`, [nums]))
+        .rows.map(r => [r.order_number, r.shipping_mode]));
+    const linesOf = (o) => { try { return (JSON.parse(o.line_items_json || '[]') || []).map(li => ({ product_id: li.shopify_product_id ? String(li.shopify_product_id) : null })); } catch { return []; } };
+    const all = orders.map(o => [o, linesOf(o)]);
+    const types = (s.mode_rules || []).some(r => r.match === 'type') ? await productTypes(all.flatMap(([, l]) => l.map(x => x.product_id))) : new Map();
+    return new Map(all.map(([o, l]) => [o.order_number, modeOf(l, ov.get(o.order_number), s, types)]));
+}
+/** Set Surface or Express on orders (no AWB yet), or 'auto' to go back to the rules. */
+async function setModes(orderNumbers, mode, actor) {
+    const nums = [...new Set(orderNumbers.map(n => orderOf(n)).filter(Boolean))].slice(0, 500);
+    if (!nums.length) throw Object.assign(new Error('Choose the orders'), { status: 400 });
+    const m = mode === 'Express' || mode === 'Surface' ? mode : null;
+    if (m) {
+        await db.query(
+            `INSERT INTO shipping_overrides (order_number, shipping_mode, updated_by, updated_at)
+             SELECT x, $2, $3, CURRENT_TIMESTAMP FROM unnest($1::text[]) x
+             ON CONFLICT (order_number) DO UPDATE SET shipping_mode = $2, updated_by = $3, updated_at = CURRENT_TIMESTAMP`, [nums, m, actor || null]);
+    } else {
+        await db.query(`UPDATE shipping_overrides SET shipping_mode = NULL, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE order_number = ANY($1)`, [nums, actor || null]);
+        await db.query(`DELETE FROM shipping_overrides WHERE order_number = ANY($1) AND shipping_mode IS NULL
+                          AND name IS NULL AND phone IS NULL AND address IS NULL AND city IS NULL AND state IS NULL AND pincode IS NULL AND products_desc IS NULL`, [nums]);
+    }
+    return { updated: nums.length, mode: m || 'auto' };
+}
+
 async function packFor(facts, s) {
     const lines = facts.lines || [];
     const types = await productTypes(lines.map(l => l.product_id));
@@ -900,7 +960,7 @@ function payloadFor(facts, choice, s, delhiveryOrder, pack) {
             shipment_length: String(Number(choice.length_cm) || box.l),
             shipment_width: String(Number(choice.width_cm) || box.b),
             shipment_height: String(Number(choice.height_cm) || box.h),
-            shipping_mode: choice.shipping_mode === 'Express' ? 'Express' : (s.default_mode || 'Surface'),
+            shipping_mode: ['Express', 'Surface'].includes(choice.shipping_mode) ? choice.shipping_mode : (s.default_mode || 'Surface'),
             seller_name: s.seller_name || 'Normless', seller_add: r.address || '', seller_inv: '',
             return_name: r.name || '', return_add: r.address || '', return_city: r.city || '', return_state: r.state || '',
             return_pin: r.pincode || '', return_phone: r.phone || '', return_country: r.address ? 'India' : '',
@@ -916,8 +976,13 @@ async function quote(orderNumber, choice = {}) {
     if (!o) throw Object.assign(new Error(`Order ${orderNumber} isn't in the CRM`), { status: 404 });
     const facts = withOverride(orderFacts(await shopifyOrder(o.shopify_id)), await overrideFor(orderNumber));
     const pack = await packFor(facts, s);
+    // Surface / Express: chosen in the drawer, else set on the order, else the Express rules.
+    const auto = await modeFor(facts, s);
+    const ship = ['Express', 'Surface'].includes(choice.shipping_mode) ? choice.shipping_mode : auto.mode;
+    choice = { ...choice, shipping_mode: ship };
     const { grams, mode, cod, box } = payloadFor(facts, choice, s, orderNumber, pack);
-    const out = { order_number: orderNumber, facts, problems: problemsOf(facts), suggested: pack, box: box.key, weight_g: grams, payment_mode: mode, cod_amount: cod };
+    const out = { order_number: orderNumber, facts, problems: problemsOf(facts), suggested: pack, box: box.key, weight_g: grams, payment_mode: mode, cod_amount: cod,
+        shipping_mode: ship, mode_auto: auto };
     // Delhivery may already have an AWB for it from the portal that the sync hasn't seen yet.
     try { await refreshFromDelhivery([orderNumber]); } catch (e) { out.check_error = `Couldn't check Delhivery for an existing AWB (${e.message})`; }
     try { out.pincode = /^\d{6}$/.test(facts.pin) ? await dlv.pincode(facts.pin) : null; } catch (e) { out.pincode_error = e.message; }
@@ -1052,6 +1117,8 @@ async function createMany(items, { actor, kind = 'create' } = {}) {
                 cod_amount: it.cod_amount ?? (old.payment_mode === 'COD' ? old.cod_amount : undefined), shipping_mode: it.shipping_mode || old.shipping_mode,
                 length_cm: old.length_cm, width_cm: old.width_cm, height_cm: old.height_cm,
             } : it;
+            // Surface / Express: chosen in the drawer, else set on the order, else the Express rules.
+            if (!['Express', 'Surface'].includes(choice.shipping_mode)) choice.shipping_mode = (await modeFor(facts, s)).mode;
             const p = payloadFor(facts, choice, s, delhiveryOrder, await packFor(facts, s));
             ready.push({ orderNumber, delhiveryOrder, shopifyId: o?.shopify_id || null, inShopify: !!so, facts, old, ...p });
         } catch (err) {
@@ -1658,7 +1725,7 @@ function start() {
 
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
-    getSettings, saveSettings, sync, quote, createMany, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
+    getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf,
 };

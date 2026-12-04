@@ -115,6 +115,17 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
     if (r.errors.length) toast.error(r.errors.map(e => `${e.order_number} ${e.error}`).join("; "), { title: `${plural(r.errors.length, 'order')} not held` })
     setPicked({}); changed?.()
   }
+  // Surface or Express on orders before their AWB ('auto' = back to the Express rules).
+  const setMode = async (list, mode) => {
+    setBusy('mode')
+    const r = await apiFetch('/api/shipping/orders/mode', { method: 'POST', body: JSON.stringify({ order_numbers: list.map(o => o.order_number), mode }) })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Could not set the mode')
+    toast.success(mode === 'auto' ? `${plural(list.length, 'order')} back to the Express rules` : `${plural(list.length, 'order')} set to ${mode}`)
+    setRows(rs => rs.map(o => (list.some(x => x.order_number === o.order_number)
+      ? { ...o, mode_source: mode === 'auto' ? 'pending' : 'order', ...(mode === 'auto' ? {} : { mode, mode_why: `set to ${mode} on the order` }) } : o)))
+    if (mode === 'auto') changed?.()
+  }
   const release = async (list) => {
     const mine = list.filter(o => o.held_at)
     if (!mine.length) return toast.error('These are on hold in Shopify; they come back by themselves once Shopify releases them.')
@@ -274,6 +285,14 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                 </button>
               )}
               {isOrders && !isHold && canManage && (
+                <span className="ship-mode-bulk" role="group" aria-label="Shipping mode for the selected orders">
+                  <span className="packed-sub" style={{ margin: 0 }}>Mode:</span>
+                  <button className="btn btn-secondary btn-sm" disabled={busy === 'mode'} onClick={() => setMode(pickedList, 'Express')}>Express (air)</button>
+                  <button className="btn btn-secondary btn-sm" disabled={busy === 'mode'} onClick={() => setMode(pickedList, 'Surface')}>Surface</button>
+                  <button className="btn btn-secondary btn-sm" disabled={busy === 'mode'} onClick={() => setMode(pickedList, 'auto')} title="Go back to the Express rules in Settings">By rules</button>
+                </span>
+              )}
+              {isOrders && !isHold && canManage && (
                 <button className="btn btn-secondary btn-sm" disabled={busy === 'hold'} onClick={() => hold(pickedList)}>
                   <Icon name="clock" size={14} /> Hold {pickedList.length}
                 </button>
@@ -343,7 +362,18 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                         {o.edited_at && <div className="packed-sub" style={{ color: 'var(--warning)' }}>Details edited</div>}</td>
                       <td data-label="Customer">{o.customer_name || '—'}<div className="packed-sub">{[o.city, o.pincode].filter(Boolean).join(' · ')}</div></td>
                       <td data-label="Items" style={{ maxWidth: 280 }}>{o.items.slice(0, 2).join(', ')}{o.items.length > 2 ? ` +${o.items.length - 2}` : ''}</td>
-                      <td data-label="Payment">{money(o.total_price)} <span className={`status-badge ${o.cod ? 'pending' : 'paid'}`}>{o.cod ? 'COD' : 'Prepaid'}</span></td>
+                      <td data-label="Payment">{money(o.total_price)} <span className={`status-badge ${o.cod ? 'pending' : 'paid'}`}>{o.cod ? 'COD' : 'Prepaid'}</span>
+                        <div className="ship-mode-row" title={o.mode_why || ''}>
+                          {o.mode === 'Express' && <span className="ship-mode-chip">Express</span>}
+                          {canManage && !isHold && (
+                            <select aria-label={`Shipping mode for ${o.order_number}`} className="ship-mode-pick" disabled={busy === 'mode'}
+                              value={o.mode_source === 'order' ? o.mode : ''} onChange={e => setMode([o], e.target.value || 'auto')}>
+                              <option value="">{o.mode_source === 'rule' ? 'Express by rule' : o.mode_source === 'order' ? 'By rules' : `${o.mode || 'Surface'} (rules)`}</option>
+                              <option value="Surface">Surface</option>
+                              <option value="Express">Express (air)</option>
+                            </select>
+                          )}
+                        </div></td>
                       <td data-label="Packed">{o.packed_at ? <span style={{ color: 'var(--success)' }}>{dayTime(o.packed_at)}</span> : <span style={{ color: 'var(--text-muted)' }}>Not yet</span>}</td>
                       <td>{canManage && (
                         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
@@ -371,7 +401,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                     return (
                       <tr key={s.id} onClick={() => open(s.id)} style={{ cursor: 'pointer' }}>
                         <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!picked[s.id]} onChange={() => toggle(s)} aria-label={`Select ${s.awb}`} /></td>
-                        <td data-label="Order · AWB" className="cell-primary">{s.order_number || s.delhivery_order || '—'}<div className="packed-sub ship-mono">{s.awb}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
+                        <td data-label="Order · AWB" className="cell-primary">{s.order_number || s.delhivery_order || '—'}{s.shipping_mode === 'Express' && <span className="ship-mode-chip" style={{ marginLeft: 6 }}>Express</span>}<div className="packed-sub ship-mono">{s.awb}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
                           {s.ordered_at && <div className="packed-sub">ordered {day(s.ordered_at)}</div>}</td>
                         <td data-label="Customer">{s.consignee_name || '—'}<div className="packed-sub">{[s.consignee_city || s.destination, s.consignee_pincode].filter(Boolean).join(' · ')}</div></td>
                         <td data-label="Items" style={{ maxWidth: 240 }}>{(s.items || []).slice(0, 2).join(', ') || '—'}{(s.items || []).length > 2 ? ` +${s.items.length - 2}` : ''}</td>

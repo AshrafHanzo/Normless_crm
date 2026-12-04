@@ -21,6 +21,8 @@ const DEFAULT_SETTINGS = {
     return_address: { name: '', address: '', city: '', state: '', pincode: '', phone: '' },
     seller_name: 'Normless',
     default_mode: 'Surface',
+    // Products or product types that always ship Express (air): [{ match, value, label }].
+    mode_rules: [],
     // Packaging the warehouse uses. `pack_g` is the empty packaging; `max_items` is how many pieces
     // fit. Which one an order gets comes from the packing rules below.
     boxes: [
@@ -156,6 +158,8 @@ async function ensureShippingSchema() {
                 updated_by TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            -- Surface or Express chosen for one order by the team, over the Express rules.
+            ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS shipping_mode TEXT;
 
             -- Delhivery order ids for manual shipments: M1001, M1002…
             CREATE SEQUENCE IF NOT EXISTS shipments_manual_seq START 1001;

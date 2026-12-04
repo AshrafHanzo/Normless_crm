@@ -359,14 +359,20 @@ router.get('/pending', async (req, res) => {
                     o.held_at, o.held_by, o.hold_reason, COALESCE(o.shopify_hold, false) AS shopify_hold,
                     COALESCE(NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer_name,
                     COALESCE(ov.city, p.ship_city) AS ship_city, COALESCE(ov.pincode, p.ship_pincode) AS ship_pincode, p.packed_at, p.packed_by,
-                    ov.updated_at AS edited_at, ov.updated_by AS edited_by,
+                    CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_at END AS edited_at,
+                    CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_by END AS edited_by,
                     (SELECT s.awb FROM shipments s WHERE s.order_number = o.order_number AND s.bucket = 'cancelled' AND s.cancel_kind = 'auto' ORDER BY s.id DESC LIMIT 1) AS cancelled_awb
              ${PENDING_FROM(where)} ${t.orderBy} LIMIT $${vals.length - 1} OFFSET $${vals.length}`, vals)).rows;
         res.json({
             total, pagination: pagination(total, t),
-            orders: rows.map(r => {
+            orders: (await (async () => {
+                // Surface or Express for each order: set on it, else the Express rules.
+                const modes = await shipping.modesForOrders(rows).catch(() => new Map());
+                return rows.map(r => ({ ...r, mode: modes.get(r.order_number) || null }));
+            })()).map(r => {
                 const items = parseLines(r.line_items_json);
                 return {
+                    mode: r.mode?.mode || null, mode_why: r.mode?.why || null, mode_source: r.mode?.source || null,
                     order_number: r.order_number, created_at: r.created_at, total_price: r.total_price,
                     financial_status: r.financial_status, on_hold: r.on_hold,
                     held_at: r.held_at, held_by: r.held_by, hold_reason: r.hold_reason, shopify_hold: r.shopify_hold,
@@ -481,6 +487,14 @@ router.get('/shipments/:id', async (req, res) => {
             `SELECT id, ref_no, status FROM support_tickets WHERE order_number = $1 ORDER BY id DESC LIMIT 1`, [row.order_number])).rows[0] || null;
         res.json({ shipment: row, ticket, tracking_url: shipping.trackingUrl(row.awb) });
     } catch (err) { fail(res, err, 'load the shipment'); }
+});
+
+/** POST /orders/mode { order_numbers, mode: 'Express' | 'Surface' | 'auto' } — set the mode on orders before their AWB. */
+router.post('/orders/mode', manage, async (req, res) => {
+    try {
+        const list = Array.isArray(req.body?.order_numbers) ? req.body.order_numbers : [];
+        res.json(await shipping.setModes(list, String(req.body?.mode || 'auto'), me(req)));
+    } catch (err) { fail(res, err, 'set the shipping mode'); }
 });
 
 /** POST /quote { order_number, box?, weight_g?, payment_mode?, shipping_mode? } — the drawer's preview. */

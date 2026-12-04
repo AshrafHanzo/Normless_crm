@@ -129,6 +129,16 @@ Lists the new AWBs made for cancelled parcels, in the CRM or cloned in the porta
 - An order cancelled in Shopify is marked **not shipping** by itself.
 - A support ticket or marketing order that showed the old AWB switches to the new one.
 
+## Express or Surface
+
+Every order ships **Surface** (cheaper) unless something says Express (air, faster):
+
+1. **Express rules** (Shipping → Settings → Express rules): products, or whole product types, that always go Express. An order with any of them gets an Express AWB.
+2. **Set on the order:** on Pending AWB, the mode box under each order's amount sets that one order to Surface or Express. To change several, tick them and use **Mode: Express (air) / Surface / By rules** in the bar. A mode set on the order beats the rules; **By rules** goes back to them.
+3. **In the Get AWB drawer:** Shipping mode shows what each order will use. Choosing Surface or Express there applies to every order in the drawer for this AWB only.
+
+Express orders show an **Express** tag in the lists. Delhivery can't change the mode of an AWB already made: to switch one, cancel it and get a new AWB.
+
 ## Changing a shipment
 
 What can change depends on how far the parcel has gone. Once Delhivery picks it up, it is in their hands.

@@ -23,7 +23,7 @@ export default function ShipDrawer({ orders, settings, onClose, onDone, editFirs
   const [box, setBox] = useState('')                  // '' = what the packing rules say
   const [weight, setWeight] = useState('')            // '' = worked out from the packaging and items
   const [dims, setDims] = useState({ l: '', b: '', h: '' })   // '' = the packaging's own size
-  const [mode, setMode] = useState(settings?.default_mode || 'Surface')
+  const [mode, setMode] = useState('')                // '' = as set on the order, else the Express rules
   const [payment, setPayment] = useState('')          // '' = as Shopify says
   const [cod, setCod] = useState('')
   const [quote, setQuote] = useState(null)
@@ -44,7 +44,7 @@ export default function ShipDrawer({ orders, settings, onClose, onDone, editFirs
     let live = true
     setChecking(true)
     const t = setTimeout(async () => {
-      const r = await apiFetch('/api/shipping/quote', { method: 'POST', body: JSON.stringify({ order_number: single.order_number, box: box || undefined, weight_g: weight === '' ? undefined : Number(weight), ...dimsOut, shipping_mode: mode, payment_mode: payment || undefined, cod_amount: cod === '' ? undefined : Number(cod) }) })
+      const r = await apiFetch('/api/shipping/quote', { method: 'POST', body: JSON.stringify({ order_number: single.order_number, box: box || undefined, weight_g: weight === '' ? undefined : Number(weight), ...dimsOut, shipping_mode: mode || undefined, payment_mode: payment || undefined, cod_amount: cod === '' ? undefined : Number(cod) }) })
       if (!live) return
       setChecking(false)
       setQuote(r && !r.error ? r : { error: r?.error || 'Could not check this order' })
@@ -66,7 +66,7 @@ export default function ShipDrawer({ orders, settings, onClose, onDone, editFirs
   const submit = async () => {
     setBusy(true)
     const items = orders.map(o => ({
-      order_number: o.order_number, box: box || undefined, weight_g: weight === '' ? undefined : Number(weight) || undefined, ...dimsOut, shipping_mode: mode,
+      order_number: o.order_number, box: box || undefined, weight_g: weight === '' ? undefined : Number(weight) || undefined, ...dimsOut, shipping_mode: mode || undefined,
       ...(single && payment ? { payment_mode: payment } : {}),
       ...(single && (payment || quote?.payment_mode) === 'COD' && cod !== '' ? { cod_amount: Number(cod) } : {}),
     }))
@@ -174,8 +174,18 @@ export default function ShipDrawer({ orders, settings, onClose, onDone, editFirs
                     <input id="ship-w" type="number" min="50" step="50" placeholder={single ? '' : 'Worked out per order'}
                       value={weight !== '' ? weight : (single && quote?.weight_g ? quote.weight_g : '')} onChange={e => setWeight(e.target.value)} />
                     {single && suggested && weight === '' && <span className="ship-pack-why">{plural(suggested.pieces, 'piece')} · {suggested.items_g} g of items plus the packaging</span>}</div>
-                  <div className="input-group"><label htmlFor="ship-mode">Shipping mode</label>
-                    <select id="ship-mode" value={mode} onChange={e => setMode(e.target.value)}><option>Surface</option><option>Express</option></select></div>
+                  <div className="input-group"><label htmlFor="ship-mode">Shipping mode <span className="label-hint">{mode ? 'chosen here' : 'by the order and rules'}</span></label>
+                    <select id="ship-mode" value={mode} onChange={e => setMode(e.target.value)}>
+                      <option value="">{single
+                        ? (quote?.mode_auto ? `${quote.mode_auto.mode} (${quote.mode_auto.why})` : 'As set on the order / rules')
+                        : (() => {
+                          if (orders.some(o => !o.mode)) return 'Per order: as set on each order, else the Express rules'
+                          const ex = orders.filter(o => o.mode === 'Express').length
+                          return ex ? `Per order: ${ex} Express, ${orders.length - ex} Surface` : 'Per order (all Surface)'
+                        })()}</option>
+                      <option value="Surface">Surface for {single ? 'this order' : 'all of these'}</option>
+                      <option value="Express">Express (air) for {single ? 'this order' : 'all of these'}</option>
+                    </select></div>
                 </div>
                 <div className="form-row">
                   {[['l', 'Length'], ['b', 'Breadth'], ['h', 'Height']].map(([k, label]) => (

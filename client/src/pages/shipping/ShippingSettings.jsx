@@ -22,6 +22,7 @@ const SECTIONS = [
   { key: 'warehouse', label: 'Warehouse', icon: 'box', blurb: 'Where parcels are picked up from, and where returns come back to.' },
   { key: 'packaging', label: 'Packaging', icon: 'shirt', blurb: 'The polybags and boxes you pack in. Delhivery charges on size and weight, so keep these close to the real thing.' },
   { key: 'rules', label: 'Packing rules', icon: 'note', blurb: 'Which packaging each order gets. Whole-order combinations are checked first, then the per-product rules.' },
+  { key: 'mode', label: 'Express rules', icon: 'truck', blurb: 'Products that always ship Express (air) instead of the default mode. The team can still change any order to Surface or Express.' },
   { key: 'automation', label: 'Automation', icon: 'refresh', blurb: 'What the CRM does on its own.' },
   { key: 'alerts', label: 'Alerts', icon: 'bell', blurb: 'Who hears about auto-cancels and parcels left waiting.' },
 ]
@@ -252,6 +253,33 @@ export default function ShippingSettings({ settings, isAdmin, onSaved }) {
               )}
             </div>
           </>
+        )}
+
+        {section === 'mode' && (
+          <div className="stg-card">
+            <div className="stg-card-head">
+              <div><h3>Ship these Express</h3><p>An order with any of these products (or any product of these types) gets an Express (air) AWB. Everything else goes {f.default_mode || 'Surface'}, the default set under Warehouse. On Pending AWB the team can set any order, or a selection, to Surface or Express; that beats these rules.</p></div>
+              {!ro && <button className="btn btn-secondary btn-sm" onClick={() => set({ mode_rules: [...(f.mode_rules || []), { match: 'product', value: '', label: '' }] })}><Icon name="plus" size={14} /> Add product or type</button>}
+            </div>
+            {!(f.mode_rules || []).length ? <p className="stg-empty">No Express rules: every order goes {f.default_mode || 'Surface'} unless the team changes it.</p> : (
+              <div className="stg-table-wrap">
+                <table className="stg-table">
+                  <thead><tr><th>Ships Express</th><th aria-label="Remove" /></tr></thead>
+                  <tbody>
+                    {f.mode_rules.map((r, i) => (
+                      <tr key={i}>
+                        <td style={{ minWidth: 280 }}>{ro || !cat ? <span>{ruleLabel(r) || '—'}{r.match === 'type' && <span className="packed-sub"> · product type</span>}</span>
+                          : targetSelect({ label: 'Product or product type', value: r.value ? `${r.match}:${r.value}` : '', anyText: '(every product of this type)',
+                            onChange: (t) => set({ mode_rules: f.mode_rules.map((x, j) => (j === i ? { ...x, ...t } : x)) }) })}</td>
+                        <td className="act">{!ro && <button className="btn-icon" aria-label="Remove rule" onClick={() => set({ mode_rules: f.mode_rules.filter((_, j) => j !== i) })}><Icon name="trash" size={15} /></button>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {catError && <p className="packed-sub" style={{ color: 'var(--warning)', maxWidth: 'none' }}>{catError}</p>}
+          </div>
         )}
 
         {section === 'automation' && (
