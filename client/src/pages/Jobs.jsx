@@ -7,6 +7,7 @@ import Icon from '../components/Icon'
 const KIND = {
   ticket_review: { icon: 'spark', tone: 'violet', label: 'AI ticket review' },
   ticket_resolver: { icon: 'check', tone: 'green', label: 'Auto-close tickets' },
+  chat_cleanup: { icon: 'whatsapp', tone: 'blue', label: 'WhatsApp clean-up' },
 }
 const kindOf = (k) => KIND[k] || (String(k).startsWith('shipping_') ? { icon: 'truck', tone: 'blue', label: 'Shipping' } : { icon: 'activity', tone: 'violet', label: k })
 

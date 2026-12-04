@@ -819,6 +819,59 @@ async function idleClose() {
 }
 
 /**
+ * Chats nothing is waiting on close by themselves: the last message is ours (an automatic template
+ * such as an order or ticket update, a reminder, a broadcast, the bot or the AI) or the customer
+ * only reacted, and it has been quiet for the idle time (15 minutes by default). Nothing is sent to
+ * the customer; the chat reopens the moment they write. Left open: a chat with a question for the
+ * team, one a team member took over, and one where a team member wrote last.
+ *
+ * Runs every minute a little at a time; `limit` and a Jobs-page job for the big clean-up.
+ */
+const QUIET_SQL = `
+    SELECT c.id FROM wa_conversations c
+    JOIN LATERAL (SELECT m.direction, m.sender_type, m.type, m.created_at FROM wa_messages m
+                   WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) last ON true
+     WHERE c.line_id = $1 AND c.status = 'open' AND NOT COALESCE(c.ai_paused, false)
+       AND last.created_at < now() - make_interval(mins => $2)
+       AND ((last.direction = 'out' AND last.sender_type IN ('auto', 'bot', 'ai')) OR (last.direction = 'in' AND last.type = 'reaction'))
+       AND NOT EXISTS (SELECT 1 FROM nl_ai_questions q WHERE q.conversation_id = c.id AND q.status = 'open')
+     ORDER BY c.id LIMIT $3`;
+
+async function closeQuiet({ limit = 100, dry = false, by = null } = {}) {
+    const line = lines.get('normless');
+    if (!line?.id) return { closed: 0 };
+    const { agent } = await settingsFor(line.id);
+    const minutes = Math.max(5, Math.round(Number(agent.idle_close_minutes) || 15));
+    if (dry) return { would_close: (await db.query(QUIET_SQL, [line.id, minutes, limit])).rowCount };
+    const job = by ? await require('./jobs').start('chat_cleanup', 'Close quiet WhatsApp chats', { actor: by }) : null;
+    let closed = 0;
+    try {
+        if (job) job.setTotal((await db.query(QUIET_SQL, [line.id, minutes, 100000])).rowCount);
+        for (;;) {
+            const ids = (await db.query(QUIET_SQL, [line.id, minutes, Math.min(500, limit - closed)])).rows.map(r => r.id).filter(id => !running.has(id));
+            if (!ids.length) break;
+            job?.now(`Closing ${ids.length} chats…`);
+            const done = (await db.query(
+                `UPDATE wa_conversations SET status = 'closed', assigned_to = NULL, nl_handoff_at = NULL, updated_at = CURRENT_TIMESTAMP
+                  WHERE id = ANY($1) AND status = 'open' RETURNING id`, [ids])).rows.map(r => r.id);
+            if (done.length) {
+                await db.query(
+                    `INSERT INTO wa_activity (conversation_id, kind, body, actor)
+                     SELECT x, 'status', 'Closed automatically: nothing waiting (our message was the last, and it went quiet)', 'ai-agent' FROM unnest($1::int[]) x`, [done]);
+            }
+            closed += done.length;
+            if (job) { for (let i = 0; i < done.length; i++) job.step(null, 'closed'); job.log(`Closed ${done.length} chats (${closed} so far)`, 'closed'); }
+            if (closed >= limit || done.length < ids.length) break;
+        }
+        await job?.finish(closed ? `${closed} quiet chats closed` : 'No quiet chats to close');
+    } catch (err) {
+        await job?.fail(err);
+        throw err;
+    }
+    return { closed };
+}
+
+/**
  * A photo arrived on a chat: put it on the chat's open support tickets raised in the last two
  * weeks (the proof a damaged or wrong item needs usually comes after the ticket).
  */
@@ -842,6 +895,7 @@ function start() {
     seedPlaybook();
     sweeping = setInterval(sweep, SWEEP_MS);
     setInterval(idleClose, IDLE_MS);
+    setInterval(() => closeQuiet({ limit: 200 }).catch(err => console.error('normless quiet close:', err.message)), IDLE_MS);
     setTimeout(sweep, 60_000);
 }
 
@@ -994,4 +1048,4 @@ async function tryIt(turns) {
     });
 }
 
-module.exports = { run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, mediaArrived, requestFor, createTicket, afterTicket, chartUrl, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };
+module.exports = { run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, closeQuiet, mediaArrived, requestFor, createTicket, afterTicket, chartUrl, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };

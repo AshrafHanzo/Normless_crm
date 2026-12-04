@@ -30,6 +30,7 @@ router.get('/count', canView, async (req, res) => {
 // What can be started by hand, and what runs it.
 const RUNNERS = {
     ticket_review: { label: 'Run AI ticket review', run: (by) => require('../services/ticket-review').review({ by }) },
+    chat_cleanup: { label: 'Close quiet WhatsApp chats', run: (by) => require('../services/nl-agent').closeQuiet({ limit: 100000, by }) },
     ticket_resolver: { label: 'Close shipped tickets now', run: (by) => require('../services/ticket-resolver').sweep({ by }) },
 };
 
