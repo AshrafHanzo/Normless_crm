@@ -68,7 +68,11 @@ async function ticketFor(num, reason, request, owner, { extra = {} } = {}) {
         [num, reason])).rows[0];
     if (open) return { ticket: open, created: false };
     const agent = require('./nl-agent');
-    const conv = owner.convId ? (await db.query(`SELECT customer_name, profile_name, phone FROM wa_conversations WHERE id = $1`, [owner.convId])).rows[0] : null;
+    // A chat's name and phone live on its contact (and the Shopify customer behind it).
+    const conv = owner.convId ? (await db.query(
+        `SELECT NULLIF(TRIM(CONCAT(cu.first_name, ' ', cu.last_name)), '') AS customer_name, k.profile_name, k.phone
+           FROM wa_conversations c JOIN wa_contacts k ON k.id = c.contact_id LEFT JOIN customers cu ON cu.id = k.customer_id
+          WHERE c.id = $1`, [owner.convId])).rows[0] : null;
     const thread = owner.threadId ? (await db.query(`SELECT customer_email, customer_name FROM email_threads WHERE id = $1`, [owner.threadId])).rows[0] : null;
     const order = (await db.query(`SELECT email FROM orders WHERE order_number = $1`, [num])).rows[0];
     const id = await agent.createTicket({

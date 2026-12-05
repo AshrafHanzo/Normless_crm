@@ -232,8 +232,8 @@ function inventedFigure(text, allowedText) {
         const near = (x) => Math.abs(x - v) < 0.011 || Math.round(x) === v;
         if (v === 0) return true;
         for (const a of money) {
-            if (near(a * 0.5) || near(a * 0.8)) return true;
-            for (const b of money) if (a > b && near(a - b)) return true;
+            if (near(a * 0.5) || near(a * 0.8) || near(a * 0.95)) return true;   // 50%/80% refunds, the 5% code
+            for (const b of money) if ((a > b && near(a - b)) || near(a + b) || near((a + b) * 0.95)) return true;   // COD balance, a cart total
         }
         return false;
     };
