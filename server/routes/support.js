@@ -130,7 +130,7 @@ const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, custo
                 customer_email, source, nature, reason, payment_status, request, status, progress, priority,
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
                 customer_message, customer_message_at, customer_message_by,
-                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error,
+                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify,
                 TO_CHAR(raised_on,'YYYY-MM-DD') AS raised_on,
                 TO_CHAR(resolved_on,'YYYY-MM-DD') AS resolved_on,
                 created_by, created_at, updated_at, ${AGING} AS aging`;
@@ -446,6 +446,23 @@ router.post('/tickets/:id/refund', canEdit, async (req, res) => {
         if (err.status) return res.status(err.status).json({ error: err.message });
         console.error('support refund error:', err);
         res.status(500).json({ error: 'Could not do that refund' });
+    }
+});
+
+/**
+ * POST /api/support/tickets/:id/cancel-order — after a cancellation refund: cancel the order in
+ * Shopify (or hold it in the CRM when the app can't) and cancel an AWB not yet picked up.
+ */
+router.post('/tickets/:id/cancel-order', canEdit, async (req, res) => {
+    try {
+        if (!['owner', 'admin'].includes(req.user?.role)) return res.status(403).json({ error: 'Only owners and admins can cancel orders' });
+        const out = await require('../services/ticket-actions').cancelOrderForTicket(parseInt(req.params.id, 10) || 0, req.user?.username || null);
+        const row = (await db.query(`SELECT ${FIELDS} FROM support_tickets WHERE id = $1`, [req.params.id])).rows[0];
+        res.json({ ...out, ticket: hydrate(row) });
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        console.error('support cancel-order error:', err);
+        res.status(500).json({ error: 'Could not cancel that order' });
     }
 });
 

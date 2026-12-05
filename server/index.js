@@ -2241,6 +2241,9 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_by TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_at TIMESTAMP;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_error TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS order_cancelled_at TIMESTAMP;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS order_cancelled_by TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS order_cancel_shopify TEXT;
             -- The ₹198 manual-exchange fee: a Razorpay link the AI agent sends; once it is paid the
             -- exchange ticket is raised with the payment on it.
             CREATE TABLE IF NOT EXISTS nl_exchange_fees (

@@ -31,6 +31,18 @@ export default function RefundApproval({ ticket, onSaved }) {
     onSaved?.(r.ticket)
   }
 
+  const cancelOrder = async () => {
+    if (!window.confirm(`Cancel ${ticket.order_number} without refunding again? Shopify is cancelled if the CRM is allowed to; otherwise the order is held here. An AWB not yet picked up is cancelled with Delhivery.`)) return
+    setBusy(true)
+    const r = await apiFetch(`/api/support/tickets/${ticket.id}/cancel-order`, { method: 'POST' })
+    setBusy(false)
+    if (!r || r.error) return toast.error(r?.error || 'Could not cancel the order')
+    if (r.shopify === 'cancelled' || r.shopify === 'already') toast.success('Order cancelled')
+    else toast.success('Order held in the CRM. Cancel it in Shopify too.')
+    onSaved?.(r.ticket)
+  }
+  const shopifyLink = ticket.order_number && `https://admin.shopify.com/store/uqcyff-my/orders?query=${encodeURIComponent(String(ticket.order_number).replace('#', ''))}`
+
   return (
     <section className="ship-card" style={{ margin: 0 }}>
       <div>
@@ -47,9 +59,20 @@ export default function RefundApproval({ ticket, onSaved }) {
         {ticket.refund_status === 'done' && (
           <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
             Sent {when(ticket.refund_at)} by {String(ticket.refund_by || '').split('@')[0]} (Razorpay {ticket.refund_id}).
-            {ticket.refund_kind === 'cancel' && ' Cancel the order in Shopify without refunding again.'}
           </p>
         )}
+        {ticket.refund_status === 'done' && ticket.refund_kind === 'cancel' && (ticket.order_cancelled_at ? (
+          <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
+            Order cancelled {when(ticket.order_cancelled_at)} by {String(ticket.order_cancelled_by || '').split('@')[0]}
+            {['cancelled', 'already'].includes(ticket.order_cancel_shopify) ? ' (cancelled in Shopify).'
+              : <> (held in the CRM). <a href={shopifyLink} target="_blank" rel="noreferrer">Cancel it in Shopify</a> without refunding again.</>}
+          </p>
+        ) : canApprove && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6 }}>
+            <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={cancelOrder}>{busy ? 'Working…' : 'Cancel order'}</button>
+            <span className="packed-sub" style={{ margin: 0 }}>The refund is sent. Cancel {ticket.order_number} so it isn't shipped.</span>
+          </div>
+        ))}
         {ticket.refund_error && ticket.refund_status === 'proposed' && (
           <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0', color: 'var(--danger, #c0392b)' }}>Last try failed: {ticket.refund_error}</p>
         )}

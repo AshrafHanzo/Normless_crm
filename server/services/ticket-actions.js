@@ -381,12 +381,73 @@ async function decideRefund(ticketId, { approve, amount = null, note: why = '' }
         `UPDATE support_tickets SET refund_status = 'done', refund_amount = $2, refund_id = $3, refund_by = $4, refund_at = CURRENT_TIMESTAMP, refund_error = NULL,
                 action = 'Refunded', status = 'Closed', progress = 'Completed', resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
                 ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $5::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-        [t.id, value, refund.id, actor, `Refunded ₹${value} in Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Cancel the order in Shopify WITHOUT refunding again.' : ''}`]);
+        [t.id, value, refund.id, actor, `Refunded ₹${value} in Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Next: Cancel order on the ticket.' : ''}`]);
     await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
-        [t.id, `Refund of ₹${value} sent through Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Remember to cancel the order in Shopify without a second refund.' : ''}`, actor]);
+        [t.id, `Refund of ₹${value} sent through Razorpay (${refund.id}).${t.refund_kind === 'cancel' ? ' Next: press Cancel order on the ticket.' : ''}`, actor]);
     const row = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
     require('./nl-agent').ticketUpdated(before, row).catch(() => {});
     return { refunded: value, refund_id: refund.id };
+}
+
+/**
+ * Cancel the order once its cancellation refund has gone out. Shopify cancels it without a second
+ * refund when the app has write_orders; until then the order is held in the CRM so nobody ships or
+ * allocates stock to it, and the team cancels it in Shopify by hand. An AWB not yet picked up is
+ * cancelled with Delhivery; one already on its way is left for the customer to refuse.
+ */
+async function cancelOrderForTicket(ticketId, actor) {
+    const t = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [ticketId])).rows[0];
+    if (!t) throw Object.assign(new Error('That ticket is gone'), { status: 404 });
+    if (t.order_cancelled_at) throw Object.assign(new Error('This order is already cancelled from the ticket'), { status: 409 });
+    const num = orderKey(t.order_number);
+    const o = num && (await db.query('SELECT order_number, shopify_id, cancelled_at FROM orders WHERE order_number = $1', [num])).rows[0];
+    if (!o) throw Object.assign(new Error(`${num || 'The order'} isn't in the CRM`), { status: 404 });
+    const shipping = require('./shipping');
+    const done = [];
+
+    // 1. The parcel: cancel an AWB that hasn't been picked up; leave one on its way.
+    let awbNote = '';
+    const ships = (await db.query(
+        `SELECT id, awb, bucket FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
+            AND bucket NOT IN ('cancelled', 'rto_transit', 'rto_returned') ORDER BY id DESC`, [num])).rows;
+    for (const sh of ships) {
+        if (sh.bucket === 'waiting_pickup') {
+            try { await shipping.cancelOne(sh.id, actor); done.push(`AWB ${sh.awb} cancelled with Delhivery`); }
+            catch (err) { awbNote = `AWB ${sh.awb} could not be cancelled (${err.message}); cancel it in the Delhivery portal.`; }
+        } else {
+            awbNote = `AWB ${sh.awb} is already ${sh.bucket.replace(/_/g, ' ')}, so it was left alone: the customer refuses it at the door and it comes back to us.`;
+        }
+    }
+
+    // 2. Shopify, without a second refund.
+    let shopify = 'already';
+    if (!o.cancelled_at) {
+        try {
+            const { shopifyGraphQL } = require('./shopify');
+            const d = await shopifyGraphQL(`mutation($id: ID!, $note: String) {
+                orderCancel(orderId: $id, reason: CUSTOMER, restock: true, notifyCustomer: false, staffNote: $note,
+                            refundMethod: { originalPaymentMethodsRefund: false }) {
+                    job { id } orderCancelUserErrors { message } } }`,
+            { id: o.shopify_id, note: `${ref(t.ref_no)}: refunded ₹${t.refund_amount || 0} in Razorpay${t.refund_id ? ` (${t.refund_id})` : ''}` });
+            const errs = d?.orderCancel?.orderCancelUserErrors || [];
+            if (errs.length) throw new Error(errs.map(e => e.message).join('; '));
+            shopify = 'cancelled';
+            await db.query('UPDATE orders SET cancelled_at = COALESCE(cancelled_at, now()) WHERE order_number = $1', [num]);
+            done.push('order cancelled in Shopify (no second refund, stock put back)');
+        } catch (err) {
+            shopify = /access|scope|denied|write_orders/i.test(err.message) ? 'no_access' : 'failed';
+            const why = `Cancelled & refunded on ${ref(t.ref_no)}: cancel in Shopify without refunding`;
+            await db.query(`UPDATE orders SET held_at = now(), held_by = $2, hold_reason = $3, on_hold = true WHERE order_number = $1`, [num, actor, why]);
+            done.push('order held in the CRM so it is not shipped or given stock');
+            if (shopify === 'failed') awbNote = `${awbNote} Shopify said: ${clean(err.message).slice(0, 160)}.`.trim();
+        }
+    }
+
+    const summary = `Order ${num}: ${done.join('; ') || 'nothing to change'}.${shopify === 'cancelled' || shopify === 'already' ? '' : ' Cancel it in Shopify by hand without refunding.'}${awbNote ? ` ${awbNote}` : ''}`;
+    await db.query(`UPDATE support_tickets SET order_cancelled_at = CURRENT_TIMESTAMP, order_cancelled_by = $2, order_cancel_shopify = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [t.id, actor, shopify]);
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`, [t.id, summary, actor]);
+    return { shopify, summary, shopify_url: `https://admin.shopify.com/store/${String(process.env.SHOPIFY_STORE_DOMAIN || '').replace('.myshopify.com', '')}/orders/${restId(o.shopify_id)}` };
 }
 
 /* ── Tool definitions ─────────────────────────────────────────────────────────────────────── */
@@ -464,4 +525,4 @@ async function run(name, input, owner) {
     return null;
 }
 
-module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf, syncSizeTicket, changeSize, changeAddress };
+module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, cancelOrderForTicket, moneyOf, syncSizeTicket, changeSize, changeAddress };
