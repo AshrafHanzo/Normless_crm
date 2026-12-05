@@ -61,7 +61,10 @@ router.post('/customer-change', async (req, res) => {
         const ok = isAdmin(req) || await hasPermission(req, 'can_manage_shipping') || await hasPermission(req, 'can_edit_support');
         if (!ok) return res.status(403).json({ error: 'You can\'t change delivery details' });
         const { order_number: num, ...fields } = req.body || {};
-        res.json(await shipping.changeForCustomer(num, fields, me(req)));
+        const out = await shipping.changeForCustomer(num, fields, me(req));
+        // A new size: the order's Size Change ticket follows, and the customer is told.
+        if (fields.products_desc) out.ticket = await require('../services/ticket-actions').syncSizeTicket(num, fields.products_desc, me(req)).catch(() => null);
+        res.json(out);
     } catch (err) { fail(res, err, 'change the delivery details'); }
 });
 
@@ -359,6 +362,7 @@ router.get('/pending', async (req, res) => {
                     o.held_at, o.held_by, o.hold_reason, COALESCE(o.shopify_hold, false) AS shopify_hold,
                     COALESCE(NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer_name,
                     COALESCE(ov.city, p.ship_city) AS ship_city, COALESCE(ov.pincode, p.ship_pincode) AS ship_pincode, p.packed_at, p.packed_by,
+                    ov.products_desc AS edited_products,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_at END AS edited_at,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_by END AS edited_by,
                     (SELECT s.awb FROM shipments s WHERE s.order_number = o.order_number AND s.bucket = 'cancelled' AND s.cancel_kind = 'auto' ORDER BY s.id DESC LIMIT 1) AS cancelled_awb
@@ -380,7 +384,9 @@ router.get('/pending', async (req, res) => {
                     customer_name: r.customer_name || '', city: r.ship_city || '', pincode: r.ship_pincode || '',
                     packed_at: r.packed_at, packed_by: r.packed_by, cancelled_awb: r.cancelled_awb,
                     edited_at: r.edited_at, edited_by: r.edited_by,
-                    items: items.map(lineText).filter(Boolean),
+                    // Products changed in the shipment details (a new size) are what ships, so they show instead.
+                    items: r.edited_products ? r.edited_products.split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(x => x.trim().replace(/\s+-\s+/, ' / ').replace(/\s+x1$/, '').replace(/\s+x(\d+)$/, ' ×$1')) : items.map(lineText).filter(Boolean),
+                    products_edited: !!r.edited_products,
                     qty: items.reduce((n, li) => n + (Number(li.quantity) || 1), 0),
                 };
             }),
@@ -519,7 +525,11 @@ router.get('/orders/:num/details', async (req, res) => {
     catch (err) { fail(res, err, 'load the details'); }
 });
 router.put('/orders/:num/details', manage, async (req, res) => {
-    try { res.json({ override: await shipping.saveOverride(req.params.num, req.body || {}, me(req)) }); }
+    try {
+        const override = await shipping.saveOverride(req.params.num, req.body || {}, me(req));
+        const ticket = override?.products_desc ? await require('../services/ticket-actions').syncSizeTicket(req.params.num, override.products_desc, me(req)).catch(() => null) : null;
+        res.json({ override, ticket });
+    }
     catch (err) { fail(res, err, 'save the details'); }
 });
 

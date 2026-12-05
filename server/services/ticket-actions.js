@@ -148,6 +148,43 @@ async function changeSize(input, owner) {
     };
 }
 
+/**
+ * The team changed an order's products in the shipment details (Shipping → details, or the
+ * ticket's "Change details"). When that changes a size, the order's open Size Change ticket is
+ * brought in line: its items (which the stock allocation and packers go by), action Size Updated,
+ * a comment, and the customer is told. Returns the ticket ref it updated, or null.
+ */
+async function syncSizeTicket(orderNumber, productsDesc, actor) {
+    const num = orderKey(orderNumber);
+    if (!num || !clean(productsDesc)) return null;
+    const order = (await db.query('SELECT line_items_json FROM orders WHERE order_number = $1', [num])).rows[0];
+    const ls = lines(order?.line_items_json).map(li => ({ title: clean(li.title), size: sizeOf(variantOf(li)) || 'One size', quantity: Number(li.quantity) || 1 }));
+    const wanted = String(productsDesc).split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(part => {
+        const m = clean(part).match(/^(.*?)(?:\s+-\s+(.*?))?\s+x(\d+)$/);
+        return m ? { title: clean(m[1]), size: sizeOf(m[2] || '') || 'One size', qty: Number(m[3]) || 1 } : null;
+    }).filter(Boolean);
+    if (!wanted.length) return null;
+    const items = wanted.map(w => {
+        const was = ls.find(l => l.title.toLowerCase() === w.title.toLowerCase());
+        return { product: w.title, size: w.size, qty: w.qty, from_size: was && !sameSize(was.size, w.size) ? was.size : null };
+    });
+    const changed = items.filter(i => i.from_size);
+    if (!changed.length) return null;
+    const t = (await db.query(
+        `SELECT * FROM support_tickets WHERE order_number = $1 AND reason = 'Size Change' AND status NOT IN ('Closed','Cancelled') ORDER BY id DESC LIMIT 1`, [num])).rows[0];
+    if (!t) return null;
+    const what = changed.map(i => `${i.product} ${i.from_size} → ${i.size}`).join(', ');
+    await db.query(
+        `UPDATE support_tickets SET items = $2, action = 'Size Updated', progress = 'In Progress',
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [t.id, JSON.stringify(items), `[${String(actor || 'team').split('@')[0]}] ${what} changed in the shipment details. Shopify order not edited.`]);
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
+        [t.id, `Size changed in the shipment details: ${what}. The ticket stays open until the parcel ships in the new size.`, actor || 'team']);
+    const after = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
+    require('./nl-agent').ticketUpdated(t, after).catch(() => {});
+    return ref(t.ref_no);
+}
+
 /* ── change_address ───────────────────────────────────────────────────────────────────────── */
 
 async function changeAddress(input, owner) {
@@ -417,4 +454,4 @@ async function run(name, input, owner) {
     return null;
 }
 
-module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf };
+module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf, syncSizeTicket };
