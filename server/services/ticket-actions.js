@@ -316,10 +316,13 @@ async function proposeRefund(input, owner) {
         if (m.partial_cod) {
             return { nothing_to_refund: true, note: 'This is a partial COD order: the advance paid online is never refunded, so cancelling it refunds nothing. Tell the customer kindly; if they still want to cancel, raise a "Cancel & Refund" ticket so the team cancels it.' };
         }
-        const pct = parcel ? 50 : 80;
+        // 80% before the AWB, 50% after. A Dr Doom Hoodie order is 50% either way: it is cancelled over
+        // a delay the website announced (owner's decision, 5 Dec 2026).
+        const doom = lines(order.line_items_json).some(li => /dr doom hoodie/i.test(li.title || ''));
+        const pct = parcel || doom ? 50 : 80;
         amount = money((m.paid_online - m.refunded) * pct / 100);
         paymentId = m.payment_id;
-        basis = `${pct}% of ₹${money(m.paid_online - m.refunded)} paid online (${parcel ? `AWB ${parcel.awb} created, not picked up` : 'no AWB yet'})`;
+        basis = `${pct}% of ₹${money(m.paid_online - m.refunded)} paid online (${parcel ? `AWB ${parcel.awb} created, not picked up` : doom ? 'Dr Doom Hoodie order: 50% while it waits for the announced 8 Dec dispatch' : 'no AWB yet'})`;
         if (amount <= 0) return { nothing_to_refund: true, note: 'Nothing was paid online on this order, so there is nothing to refund.' };
     }
 
