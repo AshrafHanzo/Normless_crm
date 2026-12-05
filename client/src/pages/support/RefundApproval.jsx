@@ -38,6 +38,7 @@ export default function RefundApproval({ ticket, onSaved }) {
           {ticket.refund_status === 'proposed' && <span className="status-badge warning">Waiting for approval</span>}
           {ticket.refund_status === 'done' && <span className="status-badge fulfilled">Refunded</span>}
           {ticket.refund_status === 'rejected' && <span className="status-badge cancelled">Not approved</span>}
+          {ticket.refund_status === 'withdrawn' && <span className="status-badge cancelled" title="The parcel shipped before anyone approved it, so it can no longer be cancelled">Withdrawn: order shipped</span>}
         </h3>
         <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
           Worked out by the AI agent: {rs(ticket.refund_amount)} — {ticket.refund_basis || 'by our refund policy'}.

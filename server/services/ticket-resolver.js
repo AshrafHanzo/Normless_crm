@@ -13,10 +13,15 @@
  *    with the AWB, and the customer is told it has shipped (WhatsApp / email, by the agent).
  *    Tickets about a parcel stuck, lost, not reaching, returning (RTO), an address or a refund
  *    stay open: shipping doesn't answer those.
+ *  - Refund-for-delay and legal-threat tickets (Cancel & Refund, Legal complaint): once the parcel is
+ *    picked up it can't be cancelled, and the delay they were about is over, so they close too. A
+ *    refund the agent had proposed is withdrawn. Not when a refund was already sent: that's the team's.
  *  - Never touched: damaged / wrong product, returns and replacements, Return QC, amount disputes,
- *    a refund waiting for approval, cancellations (Cancel & Refund) and legal threats before delivery.
+ *    a parcel coming back (RTO), a failed delivery attempt, or a customer disputing a delivery.
  *
- * Every close carries a comment by the AI agent saying why, so the team can reopen it.
+ * Every close tells the customer where their parcel is (tracking link, expected or delivered date)
+ * on WhatsApp or email, wherever the ticket came from, and that they can message us for anything
+ * else; and leaves a comment by the AI agent saying why, so the team can reopen it.
  */
 
 const db = require('../db/connection');
@@ -25,8 +30,10 @@ const EVERY_MS = 30 * 60_000;
 const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
 
 // Reasons this ever closes, by what it takes.
-const ON_DELIVERY = ['Other', 'Failed Shipment', 'Legal complaint', 'Address update', 'Size Change', 'Store pickup', 'Hold order', 'Order Cancelled'];
-const ON_PICKUP = ['Other', 'Failed Shipment', 'Store pickup'];
+const ON_DELIVERY = ['Other', 'Failed Shipment', 'Legal complaint', 'Cancel & Refund', 'Address update', 'Size Change', 'Store pickup', 'Hold order', 'Order Cancelled'];
+const ON_PICKUP = ['Other', 'Failed Shipment', 'Store pickup', 'Legal complaint', 'Cancel & Refund'];
+// About the delay itself: the parcel moving answers them, whatever else the words say.
+const DELAY_TICKETS = ['Legal complaint', 'Cancel & Refund'];
 // A ticket only about getting the parcel out of our warehouse.
 const ABOUT_DISPATCH = /delay|dispatch|not (yet )?(been )?(shipped|dispatched|picked)|pick ?up|prioriti|priority|urgent|asap|fast|waiting|when will|ship|manifest|auto-?cancel|collect|in person/i;
 // Things shipping doesn't answer.
@@ -34,20 +41,21 @@ const NOT_DISPATCH = /stuck|\blost\b|not reaching|not (been )?delivered|not rece
 // The customer says they never got a parcel Delhivery calls delivered: a dispute, not a close.
 const NOT_RECEIVED = /\blost\b|not received|never received|didn.?t receive|not (been )?delivered|not reach/i;
 
-const PICKED = ['in_transit', 'dispatched', 'out_for_delivery', 'pending', 'ndr', 'open'];
+const PICKED = ['in_transit', 'dispatched', 'out_for_delivery', 'pending', 'open'];
 const RETURNING = ['rto_transit', 'rto_returned', 'lost', 'return', 'return_transit', 'return_done', 'return_closed', 'return_pickup'];
 
 /** The order's newest forward parcel. */
 async function parcelOf(orderNumber) {
     return (await db.query(
-        `SELECT awb, bucket, status, picked_up_at, delivered_at FROM shipments
+        `SELECT awb, bucket, status, status_location, picked_up_at, expected_delivery, delivered_at FROM shipments
           WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [orderNumber])).rows[0] || null;
 }
 
 /** What to do with one ticket now: null, or { why, shipped, awb }. */
 function verdict(t, p) {
-    if (!p || p.bucket === 'waiting_pickup' || RETURNING.includes(p.bucket)) return null;
+    if (!p || p.bucket === 'waiting_pickup' || p.bucket === 'ndr' || RETURNING.includes(p.bucket)) return null;
+    if (t.refund_status === 'done') return null;   // money already went back and it shipped: the team's call
     const words = `${t.request || ''} ${t.ops_note || ''}`;
     const delivered = p.bucket === 'delivered' || !!p.delivered_at;
     if (delivered) {
@@ -59,10 +67,26 @@ function verdict(t, p) {
     }
     if (!PICKED.includes(p.bucket) && !p.picked_up_at) return null;
     if (!ON_PICKUP.includes(t.reason)) return null;
+    if (DELAY_TICKETS.includes(t.reason)) return { why: `Delhivery picked the parcel up (AWB ${p.awb}, ${p.status || p.bucket}), so the delay is over and it can't be cancelled`, shipped: true, awb: p.awb };
     // "the first AWB was auto-cancelled" is part of the delay story, not a cancellation request.
     const asked = String(t.request || '').replace(/auto-?cancel\w*|cancelled by (the )?courier|prepaid|shipment not received from client/gi, ' ');
     if (!ABOUT_DISPATCH.test(words) || NOT_DISPATCH.test(asked)) return null;
     return { why: `Delhivery picked the parcel up (AWB ${p.awb}, ${p.status || p.bucket})`, shipped: true, awb: p.awb };
+}
+
+const day = (v) => new Date(v).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short' });
+
+/** What the customer is told when their ticket closes: where the parcel is, and how to ask more. */
+function messageFor(t, p) {
+    const link = `https://www.delhivery.com/track-v2/package/${p.awb}`;
+    const order = t.order_number ? `order ${t.order_number}` : 'your order';
+    let where;
+    if (p.bucket === 'delivered' || p.delivered_at) where = `Your ${order} was delivered${p.delivered_at ? ` on ${day(p.delivered_at)}` : ''}. Tracking: ${link}`;
+    else if (p.bucket === 'out_for_delivery') where = `Your ${order} is out for delivery today with Delhivery. Track it here: ${link}`;
+    else where = `Your ${order} has been picked up from our warehouse and is on its way with Delhivery${p.expected_delivery ? `, expected by ${day(p.expected_delivery)}` : ''}. Track it here: ${link}`;
+    const cancel = t.reason === 'Cancel & Refund' && !(p.bucket === 'delivered' || p.delivered_at)
+        ? ' As it has already shipped, it can no longer be cancelled.' : '';
+    return `${where}.${cancel} We've closed your request ${ref(t.ref_no)}. If you need anything else, just message us here and we'll help.`.replace('..', '.');
 }
 
 let running = false;
@@ -76,7 +100,6 @@ async function sweep({ dry = false, by = null } = {}) {
         const tickets = (await db.query(
             `SELECT * FROM support_tickets
               WHERE status NOT IN ('Closed','Cancelled') AND order_number IS NOT NULL
-                AND COALESCE(refund_status, '') <> 'proposed'
                 AND reason = ANY($1)
               ORDER BY id`, [[...new Set([...ON_DELIVERY, ...ON_PICKUP])]])).rows;
         // On the Jobs page only when it closes something, or someone started it by hand.
@@ -98,13 +121,16 @@ async function sweep({ dry = false, by = null } = {}) {
                         ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $4::text)), updated_at = CURRENT_TIMESTAMP
                   WHERE id = $1 AND status NOT IN ('Closed','Cancelled')`,
                 [t.id, v.shipped, v.awb, `[AI agent] Closed: ${v.why}.`]);
-            await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
-                [t.id, `Closed by the AI agent: ${v.why}. Reopen it if something is still left to do.`]);
-            if (v.shipped) {
-                // They are waiting to hear it has shipped; a delivered parcel needs no message.
-                const after = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
-                await require('./nl-agent').ticketUpdated(t, after).catch(() => {});
+            const msg = messageFor(t, p);
+            if (t.refund_status === 'proposed') {
+                await db.query(`UPDATE support_tickets SET refund_status = 'withdrawn', refund_by = 'ai-agent', refund_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id]);
             }
+            await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+                [t.id, `Closed by the AI agent: ${v.why}.${t.refund_status === 'proposed' ? ` The proposed refund of ₹${t.refund_amount} was withdrawn.` : ''}\nTold the customer: "${msg}"\nReopen it if something is still left to do.`]);
+            // The customer hears where the parcel is, on WhatsApp or email, wherever the ticket came from.
+            await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
+            const after = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
+            await require('./nl-agent').ticketUpdated(after, after, { message: msg }).catch(err => console.error('ticket resolver message:', err.message));
         }
         if (closed.length && !dry) console.log(`🤖 AI agent closed ${closed.length} support ticket(s) the parcel answered`);
         await job?.finish(closed.length ? `${closed.length} ticket${closed.length > 1 ? 's' : ''} closed, ${tickets.length - closed.length} still open` : `Nothing to close among ${tickets.length} tickets`);
@@ -119,4 +145,4 @@ function start() {
     setInterval(() => sweep().catch(e => console.error('ticket resolver:', e.message)), EVERY_MS);
 }
 
-module.exports = { sweep, verdict, start };
+module.exports = { sweep, verdict, start, messageFor };
