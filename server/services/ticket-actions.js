@@ -39,7 +39,8 @@ const descOf = (ls) => ls.map(l => `${l.title}${l.variant ? ` - ${l.variant}` : 
 async function ownOrder(orderNumber, owner) {
     const num = orderKey(orderNumber);
     if (!num) return { error: 'Give the order number' };
-    const check = await shop.orderByNumber({ phone: owner.phone || '' }, num, { email: owner.email || null });
+    // The ticket review works on tickets the team already has: the order on the ticket is the one.
+    const check = owner.trusted ? {} : await shop.orderByNumber({ phone: owner.phone || '' }, num, { email: owner.email || null });
     if (check.error) return { error: check.error };
     if (check.needs_verification) return { error: `${num} isn't on this customer's phone number or email. Verify it with find_orders first, or raise a ticket for the team.` };
     const o = (await db.query(
@@ -133,11 +134,12 @@ async function changeSize(input, owner) {
         return { raised: ref(ticket.ref_no), error: `The size change couldn't be saved (${err.message}); the team will do it on ${ref(ticket.ref_no)}.` };
     }
 
-    // The ticket keeps the items to send, which the stock allocation and packers go by. It stays
-    // open until the parcel goes out (the allocation closes it then).
+    // Done: the shipment details carry the new size, which the stock allocation, the label and the
+    // packers go by; the ticket keeps the items as a record and closes.
     const items = newLines.map((l, i) => ({ product: l.title, size: sizeOf(l.variant) || 'One size', qty: l.quantity, from_size: ls[i] === line ? old : null }));
     await db.query(
-        `UPDATE support_tickets SET items = $2, request = $3, action = 'Size Updated', progress = 'In Progress',
+        `UPDATE support_tickets SET items = $2, request = $3, action = 'Size Updated', status = 'Closed', progress = 'Completed',
+                resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
                 ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $4::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
         [ticket.id, JSON.stringify(items), request,
             `[AI agent] ${old} → ${to} changed in the shipment details${applied.applied === 'delhivery' ? ` and on AWB ${applied.awb}` : ''}. Shopify order not edited.`]);
@@ -175,11 +177,12 @@ async function syncSizeTicket(orderNumber, productsDesc, actor) {
     if (!t) return null;
     const what = changed.map(i => `${i.product} ${i.from_size} → ${i.size}`).join(', ');
     await db.query(
-        `UPDATE support_tickets SET items = $2, action = 'Size Updated', progress = 'In Progress',
+        `UPDATE support_tickets SET items = $2, action = 'Size Updated', status = 'Closed', progress = 'Completed',
+                resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
                 ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
         [t.id, JSON.stringify(items), `[${String(actor || 'team').split('@')[0]}] ${what} changed in the shipment details. Shopify order not edited.`]);
     await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, $3, '[]')`,
-        [t.id, `Size changed in the shipment details: ${what}. The ticket stays open until the parcel ships in the new size.`, actor || 'team']);
+        [t.id, `Size changed in the shipment details: ${what}. Closed: the parcel ships in the new size (the stock allocation and the label use the shipment details).`, actor || 'team']);
     const after = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
     require('./nl-agent').ticketUpdated(t, after).catch(() => {});
     return ref(t.ref_no);
@@ -454,4 +457,4 @@ async function run(name, input, owner) {
     return null;
 }
 
-module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf, syncSizeTicket };
+module.exports = { TOOLS, NAMES, GUIDE, run, decideRefund, moneyOf, syncSizeTicket, changeSize, changeAddress };

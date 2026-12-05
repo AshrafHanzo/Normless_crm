@@ -70,7 +70,7 @@ const TICKET_REASONS = {
     'Cancel & Refund': 'Cancel & Refund',               // holds the order until the team cancels it
     'Hold order': 'Order Edits (Pre-fulfilment)',        // holds the order until the team releases it
     'Legal complaint': 'Refund',                         // a legal threat: the team calls or refunds in full
-    'Store pickup': 'Store Pickup',                      // the customer wants to collect: team checks stock, calls
+    // No 'Store pickup': collecting in person is paused (high volume); the playbook says so.
     'Return QC': 'Return & Replacement',                 // return reached us: team confirms QC, releases replacement/refund
     'Amount dispute': 'Refund',                          // the customer disputes a refund or payment amount: team checks and replies
     'Other': 'Other',

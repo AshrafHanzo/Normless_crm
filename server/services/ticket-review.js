@@ -57,10 +57,26 @@ How to read the shipments (bucket):
   on its way to us / reached us. After it reaches us, the team does a 48-hour quality check, then sends the
   new piece (exchange) or the refund.
 
+Dates: the "Dispatch dates" announcement in the lessons is the latest word and overrides any older date
+in the comments or previous updates. An order with a Dr Doom Hoodie is dispatched by 8 December.
+If the customer was earlier told a date that is now out of date, include the correct one in your message.
+
 Policy: cancellation refunds 80% before the AWB, 50% after the AWB and before pickup; no cancellation
 once picked up. The partial COD advance is never refunded. Returns refund 50% of the item. Refunds reach
 the bank in 5 to 7 business days. No full refunds for delays. No calls. Never invent a date or amount
 that isn't in the facts.
+
+You can also make two changes yourself, before Delhivery picks the parcel up, with "do":
+- {"tool":"change_size","product":"<product on the order>","from_size":"S","to_size":"L"} for a Size Change ticket
+- {"tool":"change_address","address":"house, street, area","city":"...","state":"...","pincode":"6 digits","name":"only if it changes","phone":"only if it changes"} for an Address update ticket
+Take the values from the ticket's request and comments only. If the shipment details already show the
+change ("Changed in the shipment details" below), don't do it again: "close" the ticket, because the stock
+allocation, the label and the packers all go by the shipment details, so nothing is left for the team. In
+that case send a short confirmation only if the customer hasn't been told yet (else customer_message null). After a change is done, "close" with
+a message confirming it (for a size: their Shopify order page still shows the old size, the parcel goes in
+the new one). If the parcel is already picked up, don't change anything: close and tell them it can't be
+changed now (an address: it goes to the original address and comes back to us if nobody takes it; a size:
+they can ask for a size exchange after delivery). If the values are unclear, "keep" and say what's missing.
 
 Decide:
 - "close" when what the ticket asks for is done, or can't happen any more and the customer just needs to
@@ -75,6 +91,7 @@ Decide:
 
 Reply with ONLY a JSON object:
 {"decision":"close"|"update"|"keep",
+ "do": [ ...changes as above, or empty ],
  "customer_message": "for close/update: 1 to 3 short friendly sentences to the customer, with facts only (tracking link if shipped), no ticket number needed; else null",
  "team_note": "one line for the team: what you saw and did, or what the team must do",
  "action": "for close only: Shipped | Refunded | null (Shipped when it closes because the parcel shipped/delivered)"}`;
@@ -90,6 +107,7 @@ async function factsOf(t) {
     const order = t.order_number ? (await db.query(
         `SELECT order_number, created_at, total_price, financial_status, fulfillment_status, cancelled_at, line_items_json
            FROM orders WHERE order_number = $1`, [t.order_number])).rows[0] : null;
+    const override = t.order_number ? (await db.query('SELECT * FROM shipping_overrides WHERE order_number = $1', [t.order_number])).rows[0] || null : null;
     const comments = (await db.query(
         `SELECT created_by, body, created_at FROM comments WHERE entity = 'support_ticket' AND entity_id = $1 ORDER BY created_at DESC LIMIT 6`, [t.id])).rows;
     const others = t.order_number ? (await db.query(
@@ -114,6 +132,7 @@ async function factsOf(t) {
         order ? `Order ${order.order_number}: placed ${day(order.created_at)}, ₹${order.total_price}, payment ${order.financial_status}, ${order.fulfillment_status || 'unfulfilled'}${order.cancelled_at ? ', CANCELLED' : ''}. Items: ${items.join('; ') || '-'}` : 'No order on the ticket.',
         money ? `Payments (Shopify): paid online ₹${money.paid_online}, due on delivery ₹${money.due_on_delivery}, refunded ₹${money.refunded}${money.refunds.length ? ` (${money.refunds.map(r => `₹${r.amount} on ${r.date}`).join(', ')})` : ''}${money.partial_cod ? ', partial COD' : ''}.` : null,
         ships.length ? `Shipments (oldest first):\n${ships.map(s => `- ${s.direction} AWB ${s.awb}: ${s.bucket} (${s.status || '-'}${s.status_location ? ` at ${s.status_location}` : ''}${s.status_at ? `, ${day(s.status_at)}` : ''})${s.instructions ? ` "${s.instructions}"` : ''}${s.picked_up_at ? `, picked up ${day(s.picked_up_at)}` : ''}${s.expected_delivery && !s.delivered_at ? `, expected ${day(s.expected_delivery)}` : ''}${s.delivered_at ? `, delivered ${day(s.delivered_at)}` : ''}${s.ndr_reason ? `, delivery failed: ${s.ndr_reason} (${s.ndr_attempts || 1} tries)` : ''}. Tracking ${track(s.awb)}`).join('\n')}` : 'No shipments yet.',
+        override ? `Changed in the shipment details (what ships): ${[override.products_desc && `products: ${override.products_desc}`, override.address && `address: ${[override.name, override.address, override.city, override.state, override.pincode, override.phone].filter(Boolean).join(', ')}`].filter(Boolean).join('; ')}` : null,
         others.length ? `Other tickets on this order: ${others.map(o => `${ref(o.ref_no)} ${o.reason} ${o.status}${o.action ? ` (${o.action})` : ''}`).join('; ')}` : null,
     ].filter(Boolean).join('\n');
     const hash = crypto.createHash('sha1').update(JSON.stringify([
@@ -188,9 +207,29 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
             const delivered = f.ships.some(s => s.direction === 'forward' && s.bucket === 'delivered');
             if (decision === 'close' && (NEVER_CLOSE.includes(t.reason) || t.refund_status === 'proposed'
                 || (t.reason === 'Legal complaint' && !delivered))) decision = v.customer_message ? 'update' : 'keep';
-            const msg = String(v.customer_message || '').trim();
-            results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null });
+            let msg = String(v.customer_message || '').trim();
+            const todoChanges = (Array.isArray(v.do) ? v.do : []).filter(d => ['change_size', 'change_address'].includes(d?.tool)
+                && ['Size Change', 'Address update'].includes(t.reason));
+            results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null, do: todoChanges.length ? todoChanges : undefined });
             if (dry) continue;
+            // The changes it decided to make, in the shipment details, on the ticket's own order.
+            if (todoChanges.length) {
+                const actions = require('./ticket-actions');
+                const owner = { trusted: true, convId: t.wa_conversation_id, phone: t.customer_phone, threadId: t.email_thread_id, email: t.customer_email };
+                for (const d of todoChanges) {
+                    job?.now(`${ref(t.ref_no)}: ${d.tool === 'change_size' ? `size ${d.from_size || ''} → ${d.to_size}` : 'new address'} in the shipment details`);
+                    const r = d.tool === 'change_size'
+                        ? await actions.changeSize({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }))
+                        : await actions.changeAddress({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }));
+                    if (r.error || r.not_in_stock || (!r.size_changed && !r.address_changed)) {
+                        // It couldn't: the team takes it, and the customer hears nothing new yet.
+                        decision = 'keep'; msg = '';
+                        v.team_note = `${v.team_note || ''} Tried ${d.tool.replace('_', ' ')} but: ${r.error || r.note || (r.not_in_stock ? `not in stock (in stock: ${(r.sizes_in_stock || []).join(', ')})` : 'no change made')}`.trim();
+                        break;
+                    }
+                    job?.log(`${ref(t.ref_no)}: ${r.size_changed || 'address changed'} in the shipment details`, 'closed');
+                }
+            }
             const WORD = { close: 'closed', update: 'updated', keep: 'kept' };
             job?.step(`${ref(t.ref_no)} ${WORD[decision]}: ${String(v.team_note || '').slice(0, 220)}`, WORD[decision]);
 

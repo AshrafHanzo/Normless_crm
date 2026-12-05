@@ -160,7 +160,7 @@ function ticketNeeds(t, lines) {
 
 const ORDER_COLS = `o.order_number, o.created_at AS ordered_at, o.line_items_json, o.financial_status, o.fulfillment_status,
     o.cancelled_at, COALESCE(o.on_hold, false) AS on_hold, o.held_by, o.hold_reason, COALESCE(o.shopify_hold, false) AS shopify_hold,
-    o.total_price, o.phones,
+    o.total_price, o.phones, ov.products_desc AS edited_products,
     COALESCE(NULLIF(ov.name, ''), NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer,
     COALESCE(ov.city, p.ship_city) AS city, COALESCE(ov.pincode, p.ship_pincode) AS pincode`;
 const ORDER_JOINS = `LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
@@ -288,6 +288,20 @@ async function candidates(stocked) {
         return { needs, others };
     };
     const asLines = (json) => parseLines(json).map(li => ({ title: li.title, size: sizeOf(li.variant || li.variant_title), quantity: li.quantity, price: li.price, variant: variantOf(li) }));
+    // What the order ships: the products as changed in the shipment details (a new size the
+    // customer asked for, set by the team or the AI agent) when there are any, else Shopify's lines.
+    const orderLines = (row) => {
+        const shopify = asLines(row.line_items_json);
+        if (!clean(row.edited_products)) return shopify;
+        const edited = String(row.edited_products).split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(part => {
+            const m = clean(part).match(/^(.*?)(?:\s+-\s+(.*?))?\s+x(\d+)$/);
+            if (!m) return null;
+            const was = shopify.find(l => clean(l.title).toLowerCase() === clean(m[1]).toLowerCase());
+            const variant = clean(m[2] || '');
+            return { title: clean(m[1]), size: sizeOf(variant), quantity: Number(m[3]) || 1, price: was?.price, variant };
+        }).filter(Boolean);
+        return edited.length ? edited : shopify;
+    };
     const base = (o) => ({
         order_number: o.order_number, ordered_at: o.ordered_at, customer: clean(o.customer) || null,
         city: o.city || null, pincode: o.pincode || null,
@@ -324,7 +338,7 @@ async function candidates(stocked) {
         if (t.cancelled_at) continue;
         const fin = String(t.financial_status || '').toLowerCase();
         if (REFUNDED.includes(fin) || (t.status === 'Cancelled' && fin === 'partially_refunded')) continue;
-        const want = ticketNeeds(t, asLines(t.line_items_json));
+        const want = ticketNeeds(t, orderLines(t));
         const { needs, others } = split(want.lines);
         if (!needs.length) continue;
 
@@ -421,7 +435,7 @@ async function candidates(stocked) {
         const isCancel = w.bucket === 'cancelled';
         // An auto-cancel whose order already has a live parcel (re-made in the portal) is done.
         if (isCancel && (wShips.get(w.order_number) || []).some(s => (s.direction || 'forward') === 'forward' && LIVE(s))) continue;
-        const { needs, others } = split(asLines(w.line_items_json));
+        const { needs, others } = split(orderLines(w));
         if (!needs.length) continue;
         units.push({
             ...base(w), customer: clean(w.customer) || clean(w.consignee_name) || null,
@@ -447,7 +461,7 @@ async function candidates(stocked) {
           ORDER BY o.created_at, o.id`)).rows;
     for (const o of pending) {
         if (taken.has(o.order_number) || given.orders.has(o.order_number)) continue;
-        const { needs, others } = split(asLines(o.line_items_json));
+        const { needs, others } = split(orderLines(o));
         if (!needs.length) continue;
         units.push({ ...base(o), tier: 4, how: 'create', needs, others, note: null });
         taken.add(o.order_number);
