@@ -30,14 +30,14 @@ const EVERY_MS = 30 * 60_000;
 const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
 
 // Reasons this ever closes, by what it takes.
-const ON_DELIVERY = ['Other', 'Failed Shipment', 'Legal complaint', 'Cancel & Refund', 'Address update', 'Size Change', 'Store pickup', 'Hold order', 'Order Cancelled'];
-const ON_PICKUP = ['Other', 'Failed Shipment', 'Store pickup', 'Legal complaint', 'Cancel & Refund'];
+const ON_DELIVERY = ['Other', 'Failed Shipment', 'Legal complaint', 'Cancel & Refund', 'Address update', 'Size Change', 'Store pickup', 'Hold order', 'Order Cancelled', 'Return QC'];
+const ON_PICKUP = ['Other', 'Failed Shipment', 'Store pickup', 'Legal complaint', 'Cancel & Refund', 'Return QC'];
 // About the delay itself: the parcel moving answers them, whatever else the words say.
 const DELAY_TICKETS = ['Legal complaint', 'Cancel & Refund'];
 // A ticket only about getting the parcel out of our warehouse.
 const ABOUT_DISPATCH = /delay|dispatch|not (yet )?(been )?(shipped|dispatched|picked)|pick ?up|prioriti|priority|urgent|asap|fast|waiting|when will|ship|manifest|auto-?cancel|collect|in person/i;
 // Things shipping doesn't answer.
-const NOT_DISPATCH = /stuck|\blost\b|not reaching|not (been )?delivered|not received|\brto\b|return to origin|attempts?\b|refus|address|refund|\bcancel|damag|defect|wrong product|amount|\bpaid\b|payment id|screenshot/i;
+const NOT_DISPATCH = /stuck|\blost\b|not reaching|not (been )?delivered|not received|\brto\b|return to origin|attempts?\b|refus|damag|defect|wrong product|amount|\bpaid\b|payment id|screenshot/i;
 // The customer says they never got a parcel Delhivery calls delivered: a dispute, not a close.
 const NOT_RECEIVED = /\blost\b|not received|never received|didn.?t receive|not (been )?delivered|not reach/i;
 
@@ -56,6 +56,10 @@ async function parcelOf(orderNumber) {
 function verdict(t, p) {
     if (!p || p.bucket === 'waiting_pickup' || p.bucket === 'ndr' || RETURNING.includes(p.bucket)) return null;
     if (t.refund_status === 'done') return null;   // money already went back and it shipped: the team's call
+    // A parcel delivered before the ticket was raised: the ticket is about something after delivery
+    // (a return, an exchange, a dispute), which shipping doesn't answer.
+    if (p.delivered_at && t.raised_on && new Date(p.delivered_at) < new Date(t.raised_on)) return null;
+    if (t.reason === 'Return QC') return { why: `the replacement shipped (AWB ${p.awb}, ${p.status || p.bucket})`, shipped: true, awb: p.awb };
     const words = `${t.request || ''} ${t.ops_note || ''}`;
     const delivered = p.bucket === 'delivered' || !!p.delivered_at;
     if (delivered) {
@@ -79,7 +83,7 @@ const day = (v) => new Date(v).toLocaleDateString('en-IN', { timeZone: 'Asia/Kol
 /** What the customer is told when their ticket closes: where the parcel is, and how to ask more. */
 function messageFor(t, p) {
     const link = `https://www.delhivery.com/track-v2/package/${p.awb}`;
-    const order = t.order_number ? `order ${t.order_number}` : 'your order';
+    const order = t.reason === 'Return QC' ? 'replacement' : t.order_number ? `order ${t.order_number}` : 'order';
     let where;
     if (p.bucket === 'delivered' || p.delivered_at) where = `Your ${order} was delivered${p.delivered_at ? ` on ${day(p.delivered_at)}` : ''}. Tracking: ${link}`;
     else if (p.bucket === 'out_for_delivery') where = `Your ${order} is out for delivery today with Delhivery. Track it here: ${link}`;
