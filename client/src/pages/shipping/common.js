@@ -32,6 +32,16 @@ BUCKET_LABEL.everything = 'Search results'
 BUCKET_LABEL.recreated_all = 'Re-created'
 Object.assign(BUCKET_LABEL, { return_pickup: 'Return: waiting for pickup', return_transit: 'Return: on the way back', return_done: 'Return received', return_closed: 'Return closed' })
 
+/**
+ * A shipment's stage in words. Before pickup Delhivery has two: "Manifest uploaded" (X-UCI) is
+ * Ready to ship (AWB made, no pickup booked); anything after it is Ready for pickup.
+ */
+export const shipLabel = (s) => {
+  if (!s) return '—'
+  if (s.bucket === 'waiting_pickup') return !s.status_code || s.status_code === 'X-UCI' ? 'Ready to ship' : 'Ready for pickup'
+  return BUCKET_LABEL[s.bucket] || s.status || s.bucket
+}
+
 // Which status-badge colour each bucket wears.
 export const BUCKET_BADGE = {
   waiting_pickup: 'pending', in_transit: 'partial', out_for_delivery: 'partial', ndr: 'on-hold',

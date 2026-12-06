@@ -169,8 +169,10 @@ router.get('/tickets', async (req, res) => {
         else if (view === 'closed') where.push(FINISHED);
         else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress'`);
         else if (view === 'in_progress') where.push(`NOT ${FINISHED} AND progress = 'In Progress'`);
-        else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top'`);
-        else if (view === 'refunds') where.push(`(refund_status = 'proposed' OR (NOT ${FINISHED} AND ready_at IS NOT NULL))`);
+        // Top priority is what nobody has started yet: once a ticket is In progress it leaves the tab.
+        else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress'`);
+        // Only open tickets: a closed or cancelled one is in Closed & cancelled, whatever its refund says.
+        else if (view === 'refunds') where.push(`NOT ${FINISHED} AND (refund_status = 'proposed' OR ready_at IS NOT NULL)`);
         else if (view === 'courier') where.push(`NOT ${FINISHED} AND courier_status = 'open'`);
         else if (view === 'mine') { vals.push(req.user?.username || ''); where.push(`NOT ${FINISHED} AND assigned_to = $${vals.length}`); }
 
@@ -195,7 +197,7 @@ router.get('/tickets', async (req, res) => {
         // Top-priority tickets still open come first, whatever the sort.
         const rows = (await db.query(
             `SELECT ${FIELDS} FROM support_tickets ${clause}
-              ORDER BY (NOT ${FINISHED} AND priority = 'Top') DESC${t.orderBy.replace(/^\s*ORDER BY/i, ',')}
+              ORDER BY (NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress') DESC${t.orderBy.replace(/^\s*ORDER BY/i, ',')}
               LIMIT ${t.limit} OFFSET ${t.offset}`, vals)).rows;
         const total = (await db.query(`SELECT COUNT(*)::int AS n FROM support_tickets ${clause}`, vals)).rows[0].n;
 
@@ -205,8 +207,8 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE ${FINISHED})::int AS closed,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top')::int AS top,
-                    COUNT(*) FILTER (WHERE refund_status = 'proposed' OR (NOT ${FINISHED} AND ready_at IS NOT NULL))::int AS refunds,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS top,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND (refund_status = 'proposed' OR ready_at IS NOT NULL))::int AS refunds,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND assigned_to = $1)::int AS mine,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND courier_status = 'open')::int AS courier,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
@@ -285,7 +287,7 @@ router.get('/order/:number', async (req, res) => {
             dispatch: packed,
             // The order's latest parcel to the customer, from the CRM's Delhivery tracking.
             parcel: (await db.query(
-                `SELECT awb, bucket, status, payment_mode, cod_amount, consignee_name, consignee_phone, consignee_address, consignee_city,
+                `SELECT awb, bucket, status, status_code, payment_mode, cod_amount, consignee_name, consignee_phone, consignee_address, consignee_city,
                         consignee_state, consignee_pincode, delivered_at, COALESCE(manifested_at, created_at) AS made_at
                    FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
                   ORDER BY (bucket = 'cancelled'), COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [orderNumber])).rows[0] || null,

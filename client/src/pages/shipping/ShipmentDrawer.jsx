@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels } from './common'
+import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels, shipLabel } from './common'
 
 /** One shipment: where it is, every scan, and what can still be done to it. */
 export default function ShipmentDrawer({ id, canManage, settings, onClose, onChanged, onRecreate }) {
@@ -98,7 +98,7 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
           <div style={{ minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 18, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
               {s.order_number || 'No order'} · {s.consignee_name || '—'}
-              <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{BUCKET_LABEL[s.bucket] || s.bucket}</span>
+              <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{shipLabel(s)}</span>
             </h2>
             <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>
               AWB <span className="ship-mono">{s.awb}</span>{s.expected_delivery && ` · expected by ${dayTime(s.expected_delivery)}`}

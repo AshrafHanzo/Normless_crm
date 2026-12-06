@@ -1217,8 +1217,8 @@ select { cursor: pointer; appearance: none;
 .scan-compact .scan-bar-title h1 { font-size: 19px; }
 .scan-bar-title p { color: var(--text-muted); font-size: 14px; margin-top: 4px; }
 
-.scan-tabs { display: inline-flex; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); width: fit-content; }
-.scan-tabs button { padding: 9px 20px; border-radius: 9px; border: none; background: transparent; color: var(--text-secondary); font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.15s; }
+.scan-tabs { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); width: fit-content; max-width: 100%; }
+.scan-tabs button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; white-space: nowrap; padding: 9px 20px; border-radius: 9px; border: none; background: transparent; color: var(--text-secondary); font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.15s; }
 .scan-tabs button.active { background: var(--primary); color: #fff; box-shadow: var(--shadow-glow); }
 .scan-compact .scan-tabs button { padding: 7px 14px; font-size: 12.5px; }
 

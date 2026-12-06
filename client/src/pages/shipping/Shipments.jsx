@@ -5,7 +5,7 @@ import Icon from '../../components/Icon'
 import Pagination from '../../components/Pagination'
 import useServerTable from '../../hooks/useServerTable'
 import MultiSearchSelect from '../../components/MultiSearchSelect'
-import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, daysSince, plural, openLabels } from './common'
+import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, daysSince, plural, openLabels, shipLabel } from './common'
 
 const countOf = (counts, key) => (key === 'pending' ? counts.pending_awb : counts[key])
 const ORDER_LISTS = ['pending', 'on_hold']
@@ -410,7 +410,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                           <>{money(s.charge_estimate)}<div className="packed-sub">{(s.pieces || 1) > 1 ? `${money(Number(s.charge_estimate) / s.pieces)} per item · ` : ''}{s.charge_zone ? `zone ${s.charge_zone}` : ''}</div></>
                         ) : <span style={{ color: 'var(--text-muted)' }}>—</span>}</td>
                         <td data-label="Status">
-                          <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{BUCKET_LABEL[s.bucket] || s.bucket}</span>
+                          <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{shipLabel(s)}</span>
                           <div className="packed-sub" style={['FMEOD-152', 'X-PNP'].includes(s.status_code) ? { color: 'var(--warning)' } : undefined}>{statusText(s)}</div>
                           {s.recreated_as && <div className="packed-sub">Re-created as <span className="ship-mono">{s.recreated_as}</span></div>}
                         </td>

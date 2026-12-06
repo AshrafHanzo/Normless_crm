@@ -16,7 +16,7 @@ import TicketDesk from './TicketDesk'
 import AssignTicket from './AssignTicket'
 import TicketHistory from './TicketHistory'
 import DelhiveryCase from './DelhiveryCase'
-import { BUCKET_BADGE } from '../shipping/common'
+import { BUCKET_BADGE, shipLabel } from '../shipping/common'
 
 const today = () => new Date().toLocaleDateString('en-CA')
 const cap = (v) => String(v || '').toLowerCase().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase())
@@ -438,7 +438,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                     {lookup.parcel ? (
                       <span>
                         Parcel <b className="ship-mono">{lookup.parcel.awb}</b>{' '}
-                        <span className={`status-badge ${BUCKET_BADGE[lookup.parcel.bucket] || 'pending'}`}>{BUCKET_LABEL[lookup.parcel.bucket] || lookup.parcel.status || lookup.parcel.bucket}</span>
+                        <span className={`status-badge ${BUCKET_BADGE[lookup.parcel.bucket] || 'pending'}`}>{shipLabel(lookup.parcel)}</span>
                         {lookup.parcel.payment_mode ? ` · ${lookup.parcel.payment_mode}${Number(lookup.parcel.cod_amount) > 0 ? ` ${rupees(lookup.parcel.cod_amount)}` : ''}` : ''}
                         {' · '}<a href={trackingFor(lookup.parcel.awb)} target="_blank" rel="noreferrer">Track ↗</a>
                       </span>

@@ -70,7 +70,7 @@ async function parcelsOf(t) {
     const phone = await phoneOf(t);
     const rows = (await db.query(
         `SELECT id, awb, order_number, delhivery_order, COALESCE(direction, 'forward') AS direction, bucket, status, instructions, status_location,
-                status_at, expected_delivery, delivered_at, picked_up_at, payment_mode, cod_amount, products_desc, scans, source_ref,
+                status_at, status_code, expected_delivery, delivered_at, picked_up_at, payment_mode, cod_amount, products_desc, scans, source_ref,
                 consignee_name, consignee_city, consignee_pincode, recreated_from, recreated_as,
                 COALESCE(manifested_at, created_at) AS made_at
            FROM shipments
@@ -81,7 +81,8 @@ async function parcelsOf(t) {
         [num, awbs, phone])).rows;
     const shipping = require('./shipping');
     return rows.map(r => ({
-        ...r, label: LABEL[r.bucket] || r.status || r.bucket, tracking_url: shipping.trackingUrl(r.awb),
+        ...r, label: r.bucket === 'waiting_pickup' ? (!r.status_code || r.status_code === 'X-UCI' ? 'Ready to ship' : 'Ready for pickup') : LABEL[r.bucket] || r.status || r.bucket,
+        tracking_url: shipping.trackingUrl(r.awb),
         this_order: !!num && r.order_number === num, rto_reason: rtoReason(r.scans)?.text || null,
         scans: (Array.isArray(r.scans) ? r.scans : []).slice().reverse(),
     }));

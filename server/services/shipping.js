@@ -1403,7 +1403,7 @@ async function statusOf({ awbs = [], orders = [] } = {}) {
            FROM shipments WHERE awb = ANY($1) OR order_number = ANY($2)`, [a, o])).rows;
     const view = (r) => r && ({
         id: r.id, awb: r.awb, order_number: r.order_number, bucket: r.bucket,
-        label: STATUS_TEXT[r.bucket] || r.status || r.bucket, detail: r.instructions || r.status || '',
+        label: r.bucket === 'waiting_pickup' ? (!r.status_code || r.status_code === 'X-UCI' ? 'Ready to ship' : 'Ready for pickup') : STATUS_TEXT[r.bucket] || r.status || r.bucket, detail: r.instructions || r.status || '',
         at: r.status_at, expected_delivery: r.expected_delivery, delivered_at: r.delivered_at,
         replaced_by: r.recreated_as || null, tracking_url: trackingUrl(r.awb),
         needs_new_label: r.bucket === 'cancelled' && !r.recreated_as && r.cancel_handled !== 'not_shipping',
