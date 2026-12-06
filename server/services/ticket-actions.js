@@ -242,7 +242,7 @@ async function changeAddress(input, owner) {
 const restId = (gid) => String(gid || '').match(/(\d+)\s*$/)?.[1] || null;
 
 async function shopifyGet(path) {
-    const res = await fetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2026-04/${path}`, {
+    const res = await require('../utils/shopify-fetch').shopifyFetch(`https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2026-04/${path}`, {
         headers: { 'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN },
     });
     if (res.status === 404) throw Object.assign(new Error('Shopify no longer returns this order (older than 60 days)'), { tooOld: true });
@@ -251,7 +251,18 @@ async function shopifyGet(path) {
 }
 
 /** Money on an order, from Shopify: paid online, due on delivery, refunded, and the Razorpay payment. */
-async function moneyOf(order) {
+const moneyCache = new Map();   // Shopify id → { at, value }: a ticket opened then acted on reads it once
+async function moneyOf(order, { fresh = false } = {}) {
+    const key = restId(order.shopify_id);
+    const hit = moneyCache.get(key);
+    if (!fresh && hit && Date.now() - hit.at < 60000) return hit.value;
+    const value = await readMoney(order);
+    moneyCache.set(key, { at: Date.now(), value });
+    if (moneyCache.size > 500) moneyCache.delete(moneyCache.keys().next().value);
+    return value;
+}
+
+async function readMoney(order) {
     const id = restId(order.shopify_id);
     if (!id) throw new Error('This order has no Shopify id');
     const o = (await shopifyGet(`orders/${id}.json?fields=id,total_price,current_total_price,total_outstanding,financial_status,payment_gateway_names,tags,refunds`)).order;

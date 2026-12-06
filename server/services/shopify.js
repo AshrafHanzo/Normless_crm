@@ -161,12 +161,13 @@ function orderPhones(o) {
  * Fetch all orders using REST API (status=any gets ALL orders including closed/archived)
  * GraphQL is limited to ~60 days by read_orders scope, but REST returns everything.
  */
-async function fetchAllOrders() {
+async function fetchAllOrders(updatedSince = null) {
     const allOrders = [];
-    let url = `${REST_BASE}/orders.json?status=any&limit=250&fields=id,name,created_at,total_price,currency,financial_status,fulfillment_status,cancelled_at,customer,line_items,phone,email,shipping_address,billing_address,tags`;
+    let url = `${REST_BASE}/orders.json?status=any&limit=250&fields=id,name,created_at,total_price,currency,financial_status,fulfillment_status,cancelled_at,customer,line_items,phone,email,shipping_address,billing_address,tags`
+        + (updatedSince ? `&updated_at_min=${encodeURIComponent(updatedSince)}` : '');
 
     while (url) {
-        const response = await fetch(url, {
+        const response = await require('../utils/shopify-fetch').shopifyFetch(url, {
             headers: { 'X-Shopify-Access-Token': SHOPIFY_ACCESS_TOKEN }
         });
 

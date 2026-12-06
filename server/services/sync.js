@@ -73,8 +73,23 @@ async function customerSince() {
     return new Date(Date.parse(mark) - OVERLAP_MS).toISOString();
 }
 
+/* Orders the same way. Fetching all ~2,600 every 30 seconds took ~11 REST pages a cycle and kept
+   Shopify's 2-calls-a-second allowance used up, so ticket refunds, cancels and address reads
+   were refused with 429 (6 Dec 2026). Each cycle now asks only for orders updated since the last
+   one (with the same overlap), and the whole list is swept every 30 minutes. */
+const ORDER_MARK = 'orders_synced_through';
+const ORDER_SWEEP = 'orders_full_sweep_at';
+const ORDER_SWEEP_EVERY_MS = 30 * 60 * 1000;
+
+async function orderSince() {
+    const mark = await readState(ORDER_MARK);
+    const sweptAt = await readState(ORDER_SWEEP);
+    if (!mark || !sweptAt || Date.now() - Date.parse(sweptAt) > ORDER_SWEEP_EVERY_MS) return null;
+    return new Date(Date.parse(mark) - OVERLAP_MS).toISOString();
+}
+
 /**
- * Full sync - orders every cycle, customers incrementally from a watermark
+ * Full sync - orders and customers incrementally from a watermark, swept in full now and then
  */
 async function syncAll() {
     const startedAt = new Date().toISOString();
@@ -118,8 +133,10 @@ async function syncAll() {
         totalSynced += customers.length;
 
         // Sync Orders
-        console.log('📥 Fetching orders...');
-        const orders = await shopify.fetchAllOrders();
+        const orderCutoff = new Date().toISOString();
+        const ordersFrom = await orderSince();
+        console.log(ordersFrom ? `📥 Fetching orders changed since ${ordersFrom}...` : '📥 Fetching all orders (full sweep)...');
+        const orders = await shopify.fetchAllOrders(ordersFrom);
 
         // Line items are refreshed, not left frozen: a customer who changes size after ordering
         // must move the right blank in inventory. They can't simply be overwritten either —
@@ -154,7 +171,9 @@ async function syncAll() {
             ]);
         }
 
-        console.log(`✅ Synced ${orders.length} orders`);
+        await writeState(ORDER_MARK, orderCutoff);
+        if (!ordersFrom) await writeState(ORDER_SWEEP, orderCutoff);
+        console.log(`✅ Synced ${orders.length} orders${ordersFrom ? ' (changed since the last cycle)' : ' — full sweep'}`);
         totalSynced += orders.length;
 
         // Shopify says whether an order is fulfilled, never when. Stamp the moment we first see it,

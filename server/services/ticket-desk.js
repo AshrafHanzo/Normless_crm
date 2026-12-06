@@ -74,7 +74,7 @@ async function ticketRefunds(num) {
 /**
  * The ticket's desk: the order, its money, its parcels, and which actions make sense now.
  */
-async function state(id) {
+async function state(id, { light = false } = {}) {
     const t = await ticketOf(id);
     const num = orderKey(t.order_number);
     const order = num ? (await db.query(
@@ -95,7 +95,7 @@ async function state(id) {
     // Where the customer is, for a pickup or a replacement: Shopify's address with the CRM's edits,
     // else the last parcel's.
     let address = null;
-    try {
+    if (!light) try {
         const shipping = require('./shipping');
         let f = null;
         if (order?.shopify_id) f = await shipping.shopifyOrder(order.shopify_id).then(shipping.orderFacts).catch(() => null);
@@ -152,7 +152,7 @@ async function state(id) {
 async function refund(id, { amount, kind = 'refund', cancel_order = false, note: why = '' } = {}, actor) {
     const t = await ticketOf(id);
     if (t.refund_status === 'done' && !cancel_order) throw fail(`₹${t.refund_amount} was already refunded on this ticket`, 409);
-    const s = await state(id);
+    const s = await state(id, { light: true });
     if (cancel_order && !s.cancel.allowed) throw fail(s.cancel.why, 409);
     const value = money(amount);
     if (value < 0) throw fail('That amount looks wrong');
@@ -164,7 +164,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         if (!s.money?.has_payment) throw fail('No Razorpay payment on this order (COD or paid another way): refund it by hand', 409);
         if (value > s.money.refundable + 0.5) throw fail(`Only ₹${s.money.refundable} is left to refund on this order`);
         const order = (await db.query('SELECT shopify_id FROM orders WHERE order_number = $1', [orderKey(t.order_number)])).rows[0];
-        const paymentId = (await require('./ticket-actions').moneyOf(order)).payment_id;
+        const paymentId = (await require('./ticket-actions').moneyOf(order)).payment_id;   // cached from the read above
         try {
             refunded = await require('../config/razorpay').client().payments.refund(paymentId, {
                 amount: Math.round(value * 100), speed: 'normal',
@@ -267,7 +267,7 @@ async function dropReplacement(id, why, actor) {
 
 async function reship(id, { payment_mode, cod_amount } = {}, actor) {
     const t = await ticketOf(id);
-    const s = await state(id);
+    const s = await state(id, { light: true });
     if (!s.reship.allowed) throw fail(s.reship.why, 409);
     const shipping = require('./shipping');
     const item = { order_number: orderKey(t.order_number), recreate_of: s.reship.from.id };

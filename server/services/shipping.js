@@ -528,7 +528,7 @@ async function shopifyOrder(shopifyId) {
         + '?fields=id,name,phone,email,created_at,shipping_address,billing_address,line_items,total_price,current_total_price,total_outstanding,financial_status,payment_gateway_names,fulfillments,tags,cancelled_at';
     let res;
     try {
-        res = await fetch(url, { headers: { 'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN } });
+        res = await require('../utils/shopify-fetch').shopifyFetch(url, { headers: { 'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN } });
     } catch (err) {
         throw new Error(`Couldn't reach Shopify to read the address (${err.message})`);
     }
