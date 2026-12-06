@@ -416,7 +416,18 @@ async function dropReplacement(id, why, actor) {
 const LOST_REASONS = ['Lost or stuck in transit', 'Marked delivered, not received', 'Damaged in transit'];
 const LOST_FROM = ['delivered', 'in_transit', 'out_for_delivery', 'ndr', 'lost'];
 
-async function reship(id, { payment_mode, cod_amount, anyway_reason } = {}, actor) {
+/**
+ * The items a reship sends, as "Product - Variant xN, …" and the piece count: from the team's
+ * edited lines ([{ title, variant_title, quantity }]), or null to send what the order had.
+ */
+function itemsFrom(lines) {
+    const ok = (Array.isArray(lines) ? lines : []).map(l => ({ title: clean(l.title), variant: clean(l.variant_title), qty: Math.round(Number(l.quantity)) }))
+        .filter(l => l.title && l.qty > 0);
+    if (!ok.length) return null;
+    return { desc: ok.map(l => `${l.title}${l.variant ? ` - ${l.variant}` : ''} x${l.qty}`).join(', ').slice(0, 480), pieces: ok.reduce((n, l) => n + l.qty, 0) };
+}
+
+async function reship(id, { payment_mode, cod_amount, anyway_reason, lines } = {}, actor) {
     const t = await ticketOf(id);
     const s = await state(id, { light: true });
     let from = s.reship.from;
@@ -426,12 +437,22 @@ async function reship(id, { payment_mode, cod_amount, anyway_reason } = {}, acto
     const shipping = require('./shipping');
     const item = { order_number: orderKey(t.order_number), recreate_of: from.id };
     if (payment_mode === 'Prepaid' || payment_mode === 'COD') { item.payment_mode = payment_mode; item.cod_amount = payment_mode === 'COD' ? Number(cod_amount) || 0 : 0; }
+    // Edited items (another size, a different quantity, a second piece) are what the new AWB carries:
+    // kept on the order as its shipment details, which the AWB, the label and stock allocation read.
+    const items = itemsFrom(lines);
+    if (items) {
+        await db.query(
+            `INSERT INTO shipping_overrides (order_number, products_desc, quantity, note, updated_by, updated_at) VALUES ($1,$2,$3,$4,$5,CURRENT_TIMESTAMP)
+             ON CONFLICT (order_number) DO UPDATE SET products_desc = $2, quantity = $3, note = $4, updated_by = $5, updated_at = CURRENT_TIMESTAMP`,
+            [item.order_number, items.desc, items.pieces, `Reship on ${ref(t.ref_no)}`, actor || null]);
+    }
     const r = await shipping.createMany([item], { actor, kind: 'reship' });
     if (!r.created?.length) throw fail(r.failed?.[0]?.error || 'Delhivery made no AWB', 502);
     const awb = r.created[0].awb;
     await note(t, anyway
         ? `Reshipped: new AWB ${awb}, because AWB ${from.awb} was ${anyway_reason.toLowerCase()} (Delhivery showed it as ${from.label.toLowerCase()}).`
         : `Reshipped: new AWB ${awb} (the parcel ${from.awb} came back to us).`, actor);
+    if (items) await note(t, `Reshipped items: ${items.desc} (${items.pieces} piece${items.pieces === 1 ? '' : 's'}).`, actor);
     const after = await update(t, {
         forward_awb: awb, action: 'Reshipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, waiting_for: null, changed_by: actor,
         ops_note: addNote(t, `${today()}: reshipped on AWB ${awb}.`),

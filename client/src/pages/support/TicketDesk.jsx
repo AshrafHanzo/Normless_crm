@@ -48,6 +48,39 @@ function AddressFields({ v, set, disabled }) {
   )
 }
 
+/**
+ * The items a parcel carries: each order line with its size (every variant Shopify has, with
+ * stock) and quantity; a line can be left out or duplicated (a second piece, another size).
+ */
+function ItemLines({ lines, setLines, disabled }) {
+  const set = (k, patch) => setLines(ls => ls.map((x, i) => (i === k ? { ...x, ...patch } : x)))
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {lines.map((l, k) => (
+        <div key={k} style={{ display: 'grid', gridTemplateColumns: '18px minmax(0,1fr) 220px 76px 150px', gap: 10, alignItems: 'center' }}>
+          <input type="checkbox" checked={l.include} disabled={disabled} title="Send this item" onChange={e => set(k, { include: e.target.checked })} />
+          <span style={{ fontSize: 13, opacity: l.include ? 1 : 0.5 }}><b>{l.title}</b>{l.copy ? <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · extra</span> : <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · ordered {l.variant || '—'} × {l.ordered_qty}</span>}</span>
+          {(l.variants || []).length ? (
+            <select className="input" value={l.variant_id || ''} disabled={disabled || !l.include} onChange={e => set(k, { variant_id: e.target.value })}>
+              {(l.variants || []).map(v => <option key={v.id} value={v.id}>{v.title}{v.stock != null ? ` · ${v.stock} in stock` : ''}</option>)}
+            </select>
+          ) : (
+            <input className="input" value={l.variant_title || ''} placeholder="Size / variant" disabled={disabled || !l.include} onChange={e => set(k, { variant_title: e.target.value })} />
+          )}
+          <input className="input" type="number" min="1" value={l.quantity} disabled={disabled || !l.include} onChange={e => set(k, { quantity: e.target.value })} />
+          <span style={{ display: 'flex', gap: 4 }}>
+            <button type="button" className="mini-btn" disabled={disabled} title="Add another of this product" onClick={() => setLines(ls => [...ls.slice(0, k + 1), { ...l, copy: true, include: true, quantity: 1 }, ...ls.slice(k + 1)])}>+ Duplicate</button>
+            {l.copy && <button type="button" className="mini-btn" disabled={disabled} onClick={() => setLines(ls => ls.filter((_, i) => i !== k))}>Remove</button>}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+const chosenItems = (lines) => lines.filter(l => l.include && Number(l.quantity) > 0)
+  .map(l => ({ title: l.title, quantity: Number(l.quantity), variant_title: (l.variants || []).find(v => v.id === l.variant_id)?.title || l.variant_title || l.variant || '' }))
+const itemWords = (items) => items.map(i => `${i.title}${i.variant_title ? ` - ${i.variant_title}` : ''} x${i.quantity}`).join(', ')
+
 /** A parcel with its scans, newest first. */
 function Parcel({ p }) {
   const [open, setOpen] = useState(false)
@@ -106,6 +139,7 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [value, setValue] = useState('')
   const [returnMode, setReturnMode] = useState(() => (/return & refund|refund/i.test(`${ticket?.nature || ''}`) && !/replacement/i.test(`${ticket?.nature || ''}`) ? 'refund' : 'replace'))
   const [repLines, setRepLines] = useState([])
+  const [shipLines, setShipLines] = useState([])
   const [repItems, setRepItems] = useState('')
   const [elsewhere, setElsewhere] = useState(false)
   const [repTo, setRepTo] = useState({})
@@ -127,6 +161,7 @@ export default function TicketDesk({ ticket, onSaved }) {
     }
     if (r.replacement_lines?.lines) {
       setRepLines(ls => ls.length ? ls : r.replacement_lines.lines.map(l => ({ ...l, include: true, variant_id: l.suggested_variant_id || l.current_variant_id || '' })))
+      setShipLines(ls => ls.length ? ls : r.replacement_lines.lines.map(l => ({ ...l, include: true, ordered_qty: l.quantity, variant_title: l.variant, variant_id: l.current_variant_id || '' })))
     }
     if (r.reship?.from) { setPay(p => p || r.reship.from.payment_mode || 'Prepaid'); setCod(c => c || String(r.reship.from.cod_amount || '')) }
     else if (r.reship?.anyway) setPay(p => p || 'Prepaid')
@@ -380,14 +415,20 @@ export default function TicketDesk({ ticket, onSaved }) {
               {d.reship.from.rto_reason ? ` (why: ${d.reship.from.rto_reason})` : ''}. Reship makes a new AWB for the same order, updates Shopify's tracking and sends the customer the new number.
             </p>
             {d.reship.early && <p className="packed-sub" style={{ ...sub, color: 'var(--warning)' }}>Reshipping before the RTO arrives sends a second piece from stock; the returning one goes back on the shelf when it lands.</p>}
+            {shipLines.length > 0 && (
+              <>
+                <div className="form-section" style={{ margin: 0 }}>Items to send</div>
+                <ItemLines lines={shipLines} setLines={setShipLines} disabled={ro} />
+              </>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <select className="input" style={{ width: 130 }} value={pay} disabled={ro} onChange={e => setPay(e.target.value)}>
                 <option value="Prepaid">Prepaid</option><option value="COD">COD</option>
               </select>
               {pay === 'COD' && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>Collect ₹
                 <input className="input" type="number" min="0" style={{ width: 110 }} value={cod} disabled={ro} onChange={e => setCod(e.target.value)} /></label>}
-              <button type="button" className="btn btn-primary btn-sm" disabled={ro || (pay === 'COD' && !(Number(cod) > 0))}
-                onClick={() => act('reship', { payment_mode: pay, cod_amount: Number(cod) || 0 }, `${d.reship.early ? 'The parcel is not back yet. ' : ''}Make a new AWB for ${num} (${pay}${pay === 'COD' ? ` ${money(cod)}` : ''})?`, (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
+              <button type="button" className="btn btn-primary btn-sm" disabled={ro || (pay === 'COD' && !(Number(cod) > 0)) || (shipLines.length > 0 && !chosenItems(shipLines).length)}
+                onClick={() => act('reship', { payment_mode: pay, cod_amount: Number(cod) || 0, lines: shipLines.length ? chosenItems(shipLines) : undefined }, `${d.reship.early ? 'The parcel is not back yet. ' : ''}Make a new AWB for ${num} with ${shipLines.length ? itemWords(chosenItems(shipLines)) : 'the same items'} (${pay}${pay === 'COD' ? ` ${money(cod)}` : ''})?`, (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
                 {busy ? 'Working…' : 'Reship'}</button>
             </div>
           </>
@@ -397,6 +438,12 @@ export default function TicketDesk({ ticket, onSaved }) {
               Delhivery shows AWB <b className="ship-mono">{d.reship.anyway.from.awb}</b> as <b>{d.reship.anyway.from.label.toLowerCase()}</b>.
               If the parcel was lost, never reached the customer, or was damaged on the way, reship it: a new AWB replaces the old one in Shopify and the customer gets the new number.
             </p>
+            {shipLines.length > 0 && (
+              <>
+                <div className="form-section" style={{ margin: 0 }}>Items to send</div>
+                <ItemLines lines={shipLines} setLines={setShipLines} disabled={ro} />
+              </>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <select className="input" style={{ width: 260 }} value={lostWhy || d.reship.anyway.suggested || ''} disabled={ro} onChange={e => setLostWhy(e.target.value)}>
                 <option value="">Why reship?</option>
@@ -407,9 +454,9 @@ export default function TicketDesk({ ticket, onSaved }) {
               </select>
               {pay === 'COD' && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>Collect ₹
                 <input className="input" type="number" min="0" style={{ width: 110 }} value={cod} disabled={ro} onChange={e => setCod(e.target.value)} /></label>}
-              <button type="button" className="btn btn-primary btn-sm" disabled={ro || !(lostWhy || d.reship.anyway.suggested) || (pay === 'COD' && !(Number(cod) > 0))}
-                onClick={() => act('reship', { payment_mode: pay === 'COD' ? 'COD' : 'Prepaid', cod_amount: Number(cod) || 0, anyway_reason: lostWhy || d.reship.anyway.suggested },
-                  `Send ${num} again on a new AWB because the parcel was ${String(lostWhy || d.reship.anyway.suggested).toLowerCase()}? A new piece goes from stock.`,
+              <button type="button" className="btn btn-primary btn-sm" disabled={ro || !(lostWhy || d.reship.anyway.suggested) || (pay === 'COD' && !(Number(cod) > 0)) || (shipLines.length > 0 && !chosenItems(shipLines).length)}
+                onClick={() => act('reship', { payment_mode: pay === 'COD' ? 'COD' : 'Prepaid', cod_amount: Number(cod) || 0, anyway_reason: lostWhy || d.reship.anyway.suggested, lines: shipLines.length ? chosenItems(shipLines) : undefined },
+                  `Send ${num} again on a new AWB (${shipLines.length ? itemWords(chosenItems(shipLines)) : 'the same items'}) because the parcel was ${String(lostWhy || d.reship.anyway.suggested).toLowerCase()}? It goes from stock.`,
                   (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
                 {busy ? 'Working…' : 'Reship anyway'}</button>
             </div>
