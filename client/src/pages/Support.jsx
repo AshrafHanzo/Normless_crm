@@ -15,7 +15,8 @@ const TABS = [
   { key: 'pending', label: 'Pending' },
   { key: 'in_progress', label: 'In progress' },
   { key: 'top', label: 'Top priority' },
-  { key: 'refunds', label: 'Refunds to approve' },
+  { key: 'refunds', label: 'Approve & refund' },
+  { key: 'mine', label: 'Assigned to me' },
   { key: 'closed', label: 'Closed & cancelled' },
   { key: 'all', label: 'All' },
 ]
@@ -147,6 +148,7 @@ export default function Support() {
             {tab.key === 'in_progress' && summary?.in_progress > 0 && <span className="tab-badge">{summary.in_progress}</span>}
             {tab.key === 'top' && summary?.top > 0 && <span className="tab-badge">{summary.top}</span>}
             {tab.key === 'refunds' && summary?.refunds > 0 && <span className="tab-badge">{summary.refunds}</span>}
+            {tab.key === 'mine' && summary?.mine > 0 && <span className="tab-badge">{summary.mine}</span>}
           </button>
         ))}
       </div>
@@ -239,6 +241,9 @@ export default function Support() {
                         <span className={`status-badge ${x.status === 'Closed' ? 'fulfilled' : x.status === 'Cancelled' ? 'cancelled' : PROGRESS_CLASS[x.progress] || 'pending'}`}>
                           {done ? x.status : x.progress || 'Pending'}
                         </span>
+                        {!done && x.ready_at && <div className="packed-sub" style={{ color: 'var(--success, #2e9e5b)' }}>{x.waiting_for === 'rto' ? 'RTO back: act now' : 'Return received: act now'}</div>}
+                        {!done && !x.ready_at && x.waiting_for && <div className="packed-sub">{x.waiting_for === 'rto' ? 'Waiting for the RTO' : 'Waiting for the return'}</div>}
+                        {x.assigned_to && <div className="packed-sub">With {String(x.assigned_to).split('@')[0]}</div>}
                       </td>
                       <td data-label="Raised" className="support-nowrap">{day(x.raised_on)}</td>
                       <td data-label="Aging" style={stale ? { color: 'var(--warning)', fontWeight: 700 } : undefined}>
@@ -256,6 +261,7 @@ export default function Support() {
 
       {target && (
         <TicketDrawer
+          key={target.id || 'new'}
           ticket={target}
           options={options}
           canEdit={canEdit}

@@ -2248,6 +2248,9 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS replacement_status TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS qc_at TIMESTAMP;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS qc_by TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS waiting_for TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ready_at TIMESTAMP;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ready_awb TEXT;
             -- The ₹198 manual-exchange fee: a Razorpay link the AI agent sends; once it is paid the
             -- exchange ticket is raised with the payment on it.
             CREATE TABLE IF NOT EXISTS nl_exchange_fees (
@@ -2264,6 +2267,7 @@ async function ensureSupportSchema() {
                 last_checked_at TIMESTAMPTZ,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
+            ALTER TABLE nl_exchange_fees ADD COLUMN IF NOT EXISTS kind TEXT DEFAULT 'exchange';
             CREATE INDEX IF NOT EXISTS nl_exchange_fees_order_idx ON nl_exchange_fees (order_number);
             -- Proof the team shares with the customer (what was raised with Delhivery, a QC result),
             -- sent to them by itself on WhatsApp and/or email.
@@ -2725,6 +2729,7 @@ app.listen(PORT, async () => {
     require('./services/exchange-fee').start();
     // The AI agent closes support tickets the parcel has answered (shipped, delivered).
     require('./services/ticket-resolver').start();
+    require('./services/ticket-desk').start();
     // ...and reviews every open ticket against its AWBs: tells the customer the news, closes what is done.
     require('./services/ticket-review').start();
     // WhatsApp updates to vendors, after their short hold.

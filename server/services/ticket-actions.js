@@ -321,7 +321,8 @@ async function proposeRefund(input, owner) {
         } else return { error: `No paid ₹198 exchange fee found on ${num}. Give the exchange order number (the ₹198 order), or raise a ticket.` };
     } else {
         const parcel = await parcelOf(num);
-        if (parcel?.picked) return { error: `${num} has been picked up by Delhivery (AWB ${parcel.awb}), so it can't be cancelled.` };
+        const rto = ['rto_transit', 'rto_returned'].includes(parcel?.bucket);
+        if (parcel?.picked && !rto) return { error: `${num} has been picked up by Delhivery (AWB ${parcel.awb}), so it can't be cancelled.` };
         let m;
         try { m = await moneyOf(order); } catch (err) { return { error: `Couldn't read the payment (${err.message}); raise a "Cancel & Refund" ticket instead.` }; }
         if (m.partial_cod) {
@@ -333,7 +334,7 @@ async function proposeRefund(input, owner) {
         const pct = parcel || doom ? 50 : 80;
         amount = money((m.paid_online - m.refunded) * pct / 100);
         paymentId = m.payment_id;
-        basis = `${pct}% of ₹${money(m.paid_online - m.refunded)} paid online (${parcel ? `AWB ${parcel.awb} created, not picked up` : doom ? 'Dr Doom Hoodie order: 50% while it waits for the announced 8 Dec dispatch' : 'no AWB yet'})`;
+        basis = `${pct}% of ₹${money(m.paid_online - m.refunded)} paid online (${rto ? `came back to us (RTO, AWB ${parcel.awb})` : parcel ? `AWB ${parcel.awb} created, not picked up` : doom ? 'Dr Doom Hoodie order: 50% while it waits for the announced 8 Dec dispatch' : 'no AWB yet'})`;
         if (amount <= 0) return { nothing_to_refund: true, note: 'Nothing was paid online on this order, so there is nothing to refund.' };
     }
 
@@ -359,6 +360,55 @@ async function proposeRefund(input, owner) {
         proposed: `₹${amount}`, ticket: ref(ticket.ref_no), basis,
         note: `Tell the customer the ${kind === 'cancel' ? 'cancellation' : 'exchange cancellation'} and a refund of ₹${amount} are with our team on ${ref(ticket.ref_no)}; once processed it reaches their bank account in 5 to 7 business days.`,
     };
+}
+
+/* ── rto_reship ───────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * An order that came back to us (RTO). The scans say why: if it was the customer's side (not
+ * available, refused, rescheduled), reshipping costs ₹198, paid by link, and the Reship ticket is
+ * raised once paid; if they would rather cancel, it is a 50% refund (propose_refund). A parcel the
+ * courier failed on is reshipped free: the Reship ticket is raised now.
+ */
+async function rtoReship(input, owner) {
+    const found = await ownOrder(input.order_number, owner);
+    if (found.error) return found;
+    const { num } = found;
+    const p = (await db.query(
+        `SELECT awb, bucket, scans FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
+          ORDER BY COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [num])).rows[0];
+    if (!p || !['rto_transit', 'rto_returned', 'ndr'].includes(p.bucket)) {
+        return { error: `${num} isn't coming back to us${p ? ` (AWB ${p.awb} is ${p.bucket.replace(/_/g, ' ')})` : ''}. Use track_shipment to tell them where it is.` };
+    }
+    const why = require('./ticket-desk').rtoReason(p.scans);
+    const state = p.bucket === 'rto_returned' ? 'back with us' : p.bucket === 'ndr' ? 'not delivered yet (a delivery attempt failed)' : 'on its way back to us';
+    const facts = { order: num, awb: p.awb, parcel: state, reason: why?.text || 'not given by Delhivery', delivery_attempts: why?.attempts || 0, customer_side: !!why?.customer };
+    const choice = clean(input.choice).toLowerCase();
+
+    if (choice === 'cancel') return proposeRefund({ order_number: num, kind: 'cancel', reason: `Cancel after RTO (${facts.reason})` }, owner);
+    if (choice !== 'reship') {
+        return {
+            ...facts,
+            next: facts.customer_side
+                ? 'It came back because of the customer\'s side. Offer: reship for ₹198 (call rto_reship with choice "reship" for the payment link), or cancel with a 50% refund (choice "cancel").'
+                : 'It came back for a reason on the courier\'s side, so we reship it free: call rto_reship with choice "reship" when they want it.',
+        };
+    }
+    if (facts.customer_side) {
+        const conv = owner.convId ? (await db.query(
+            `SELECT NULLIF(TRIM(CONCAT(cu.first_name, ' ', cu.last_name)), '') AS customer_name, k.profile_name, k.phone
+               FROM wa_conversations c JOIN wa_contacts k ON k.id = c.contact_id LEFT JOIN customers cu ON cu.id = k.customer_id WHERE c.id = $1`, [owner.convId])).rows[0] : null;
+        const thread = owner.threadId ? (await db.query(`SELECT customer_email, customer_name FROM email_threads WHERE id = $1`, [owner.threadId])).rows[0] : null;
+        const link = await require('./exchange-fee').linkFor({
+            kind: 'reship', order_number: num, request: `Reship ${num} after RTO (AWB ${p.awb}: ${facts.reason})`,
+            wa_conversation_id: owner.convId || null, email_thread_id: owner.threadId || null,
+            customer_name: conv?.customer_name || String(conv?.profile_name || '').replace(/^~/, '') || thread?.customer_name || null,
+            customer_phone: conv?.phone || null, customer_email: thread?.customer_email || null,
+        });
+        return { ...facts, ...link };
+    }
+    const { ticket, created } = await ticketFor(num, 'Failed Shipment', `Reship ${num} after RTO (AWB ${p.awb}: ${facts.reason}). Courier side, so no fee.`, owner);
+    return { ...facts, ticket: ref(ticket.ref_no), created, note: `Reship ticket ${ref(ticket.ref_no)} is raised, free of charge. Tell them the team ships it again once the parcel is back with us.` };
 }
 
 /** A person approves (or turns down) the refund the agent proposed on a ticket. */
@@ -465,6 +515,18 @@ async function cancelOrderForTicket(ticketId, actor) {
 
 const TOOLS = [
     {
+        name: 'rto_reship',
+        description: 'For an order that came back to us (RTO) or failed delivery: why it came back (from Delhivery\'s scans) and the way forward. choice "check" first; then "reship" (a ₹198 payment link when it was the customer\'s side, the Reship ticket is raised by itself once paid; a free Reship ticket when the courier failed) or "cancel" (proposes the 50% refund). Use this instead of raising "Failed Shipment".',
+        input_schema: {
+            type: 'object',
+            properties: {
+                order_number: { type: 'string' },
+                choice: { type: 'string', enum: ['check', 'reship', 'cancel'] },
+            },
+            required: ['order_number', 'choice'],
+        },
+    },
+    {
         name: 'change_size',
         description: 'Change the size of an item on the customer\'s order before Delhivery picks it up. Checks the new size is in stock, changes it in the shipment details, and records it on a Size Change ticket. The Shopify order is not edited, so tell the customer the size is changed in their shipment details. Use this instead of raising a Size Change ticket.',
         input_schema: {
@@ -522,6 +584,11 @@ const GUIDE = `- You can do these yourself, before Delhivery picks the parcel up
   If either tool returns an error, follow what it says (raise a ticket only when it tells you to).
 - Amounts, balances, advances, refunds received: call payment_details first and answer from it. Raise
   an "Amount dispute" ticket only when the customer's numbers still don't match.
+- An order that came back to us (RTO), or a customer asking to resend one: call rto_reship ("check")
+  first. If it came back because they weren't available or refused it, reshipping costs ₹198: offer the
+  reship (rto_reship "reship" gives the payment link; the Reship ticket is raised by itself once they pay)
+  or cancelling with a 50% refund (rto_reship "cancel"). If the courier failed, reship it free
+  (rto_reship "reship" raises the ticket). Don't raise "Failed Shipment" yourself for these.
 - When a customer confirms they want to cancel, or to cancel a size exchange and get the ₹198 back:
   call propose_refund (kind "cancel" or "exchange_fee") instead of raising "Cancel & Refund". It works
   out the refund by our policy and puts it on a ticket for the team to approve. Tell them the amount is
@@ -533,6 +600,7 @@ async function run(name, input, owner) {
     if (name === 'change_address') return changeAddress(input || {}, owner);
     if (name === 'payment_details') return paymentDetails(input || {}, owner);
     if (name === 'propose_refund') return proposeRefund(input || {}, owner);
+    if (name === 'rto_reship') return rtoReship(input || {}, owner);
     return null;
 }
 

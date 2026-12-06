@@ -1,14 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { Link } from 'react-router-dom'
 import { useApi, useAuth } from '../../App'
 import { useToast } from '../../components/Toast'
 import { BUCKET_BADGE, money, dayTime } from '../shipping/common'
 
 const ACTIONS = [
+  { key: 'order', label: 'Order' },
   { key: 'cancel', label: 'Cancel & refund' },
   { key: 'refund', label: 'Refund' },
   { key: 'return', label: 'Return & replace' },
   { key: 'reship', label: 'Reship' },
-  { key: 'track', label: 'Track' },
+  { key: 'track', label: 'Shipments' },
 ]
 // The action that fits what the customer asked for opens first.
 const firstFor = (nature = '', reason = '') => {
@@ -17,8 +19,10 @@ const firstFor = (nature = '', reason = '') => {
   if (/replacement|return & replacement|damaged|wrong product|initiate return/.test(n)) return 'return'
   if (/reship|failed shipment/.test(n)) return 'reship'
   if (/refund/.test(n)) return /return/.test(n) ? 'return' : 'refund'
-  return 'track'
+  return 'order'
 }
+const dateOf = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—')
+const cap = (v) => String(v || '').toLowerCase().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase())
 const sub = { maxWidth: 'none', margin: 0 }
 
 function Field({ label, value, onChange, wide, type = 'text', disabled }) {
@@ -52,7 +56,8 @@ function Parcel({ p }) {
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <b className="ship-mono">{p.awb}</b>
         <span className={`status-badge ${BUCKET_BADGE[p.bucket] || 'pending'}`}>{p.label}</span>
-        <span className="packed-sub" style={sub}>{p.direction === 'return' ? 'Return from the customer' : 'To the customer'}{p.delhivery_order ? ` · ${p.delhivery_order}` : ''}</span>
+        <span className="packed-sub" style={sub}>{p.direction === 'return' ? 'Return from the customer' : 'To the customer'}{p.delhivery_order ? ` · ${p.delhivery_order}` : ''}{p.made_at ? ` · made ${dateOf(p.made_at)}` : ''}</span>
+        {!p.this_order && p.order_number && <span className="status-badge pending" title="Another order from the same customer">Other order {p.order_number}</span>}
         <span style={{ flex: 1 }} />
         <a href={p.tracking_url} target="_blank" rel="noreferrer" style={{ fontSize: 12.5 }}>Delhivery ↗</a>
         {p.scans?.length > 0 && <button type="button" className="mini-btn" onClick={() => setOpen(o => !o)}>{open ? 'Hide scans' : `${p.scans.length} scans`}</button>}
@@ -61,6 +66,8 @@ function Parcel({ p }) {
         {[p.instructions || p.status, p.status_location, p.status_at && dayTime(p.status_at)].filter(Boolean).join(' · ')}
         {p.expected_delivery && !p.delivered_at && p.direction !== 'return' ? ` · expected ${dayTime(p.expected_delivery)}` : ''}
       </p>
+      {p.products_desc && <p className="packed-sub" style={{ ...sub, marginTop: 2 }}>{p.products_desc}{p.payment_mode ? ` · ${p.payment_mode}${Number(p.cod_amount) > 0 ? ` ${money(p.cod_amount)}` : ''}` : ''}</p>}
+      {p.rto_reason && ['rto_transit', 'rto_returned', 'ndr'].includes(p.bucket) && <p className="packed-sub" style={{ ...sub, marginTop: 2, color: 'var(--warning)' }}>Why: {p.rto_reason}</p>}
       {open && (
         <ol style={{ margin: '8px 0 0', paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 4 }}>
           {p.scans.map((s, i) => (
@@ -158,13 +165,74 @@ export default function TicketDesk({ ticket, onSaved }) {
           {d.order?.cancelled ? ' · cancelled' : d.order?.on_hold ? ' · on hold' : ''}
         </p>
         {!canAct && <p className="packed-sub" style={sub}>Owners and admins can act from here; you can track.</p>}
+        {d.stage?.ready_at && <p className="packed-sub" style={{ ...sub, marginTop: 4, color: 'var(--success, #2e9e5b)', fontWeight: 600 }}>
+          {d.stage.waiting_for === 'rto' ? 'The RTO parcel is back with us' : 'The return reached us'} ({dayTime(d.stage.ready_at)}): check it, then refund, send the replacement or reship.</p>}
+        {!d.stage?.ready_at && d.stage?.waiting_for && <p className="packed-sub" style={{ ...sub, marginTop: 4 }}>
+          Waiting for {d.stage.waiting_for === 'rto' ? 'the RTO parcel' : 'the return pickup'} to reach us; this ticket moves to Approve & refund by itself when it does.</p>}
       </div>
+
+      {d.related?.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span className="packed-sub" style={{ ...sub, fontWeight: 600 }}>Related tickets ({d.related.length})</span>
+          {d.related.map(r => (
+            <div key={r.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+              <Link to={`/support?focus=${r.id}`} className="ship-mono">{r.ref}</Link>
+              <span>{r.reason || r.nature || '—'}</span>
+              <span className={`status-badge ${['Closed'].includes(r.status) ? 'fulfilled' : r.status === 'Cancelled' ? 'cancelled' : 'pending'}`}>{['Closed', 'Cancelled'].includes(r.status) ? r.status : r.progress || 'Pending'}</span>
+              <span className="packed-sub" style={sub}>{r.same_order ? r.order_number : `${r.order_number || 'no order'} · same phone`} · {dateOf(r.raised_on)}{r.action ? ` · ${r.action}` : ''}{r.assigned_to ? ` · with ${String(r.assigned_to).split('@')[0]}` : ''}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="chip-picker">
         {ACTIONS.map(a => (
           <button key={a.key} type="button" className={`chip ${tab === a.key ? 'chip-on' : ''}`} onClick={() => setTab(a.key)}>{a.label}</button>
         ))}
       </div>
+
+      {tab === 'order' && (
+        <>
+          {d.order ? (
+            <>
+              <p className="packed-sub" style={sub}>
+                Placed {dateOf(d.order.created)} · {cap(d.order.financial_status)} · {cap(d.order.fulfillment_status)}
+                {d.order.cancelled ? ' · cancelled' : ''}{d.order.on_hold ? ` · on hold${d.order.hold_reason ? ` (${d.order.hold_reason})` : ''}` : ''}
+                {d.order.tags ? ` · tags: ${d.order.tags}` : ''}
+                {d.order.shopify_url && <> · <a href={d.order.shopify_url} target="_blank" rel="noreferrer">Open in Shopify ↗</a></>}
+              </p>
+              <div style={{ border: '1px solid var(--border)', borderRadius: 10, overflow: 'hidden' }}>
+                {(d.order.items || []).map((i, k) => (
+                  <div key={k} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '8px 12px', fontSize: 13, borderTop: k ? '1px solid var(--border)' : 'none' }}>
+                    <span style={{ flex: 1, minWidth: 0 }}><b>{i.title}</b>{i.variant ? <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · {i.variant}</span> : null}</span>
+                    <span className="packed-sub" style={sub}>× {i.quantity}</span>
+                    <span style={{ minWidth: 70, textAlign: 'right' }}>{money(i.price)}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="packed-sub" style={sub}>
+                Order total {money(d.order.total)}
+                {m ? ` · paid online ${money(m.paid_online)}${m.due_on_delivery > 0 ? ` · due on delivery ${money(m.due_on_delivery)}` : ''}${m.partial_cod ? ' (partial COD)' : ''} · refunded ${money((m.refunded_in_shopify || 0) + (m.refunded_on_tickets || 0))} · ${money(m.refundable)} left to refund` : d.money_error ? ` · payment not read (${d.money_error})` : ''}
+              </p>
+              {d.address && (
+                <p className="packed-sub" style={sub}>
+                  Deliver to: <b>{d.address.name}</b>, {d.address.phone} · {[d.address.address, d.address.city, d.address.state, d.address.pincode].filter(Boolean).join(', ')}
+                </p>
+              )}
+            </>
+          ) : <p className="packed-sub" style={sub}>This order isn't in the CRM.</p>}
+          {d.other_orders?.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span className="packed-sub" style={{ ...sub, fontWeight: 600 }}>Their other orders ({d.phone})</span>
+              {d.other_orders.map(o => (
+                <span key={o.order_number} className="packed-sub" style={sub}>
+                  <b>{o.order_number}</b> · {dateOf(o.created)} · {money(o.total_price)} · {cap(o.financial_status)} · {o.cancelled ? 'cancelled' : cap(o.fulfillment_status)}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
 
       {tab === 'cancel' && (
         d.cancel.allowed ? (
@@ -260,7 +328,11 @@ export default function TicketDesk({ ticket, onSaved }) {
       {tab === 'reship' && (
         d.reship.allowed ? (
           <>
-            <p className="packed-sub" style={sub}>AWB <b className="ship-mono">{d.reship.from.awb}</b> is back with us. Reship makes a new AWB for the same order, updates Shopify's tracking and sends the customer the new number.</p>
+            <p className="packed-sub" style={sub}>
+              AWB <b className="ship-mono">{d.reship.from.awb}</b> {d.reship.early ? 'is still on its way back to us' : 'is back with us'}
+              {d.reship.from.rto_reason ? ` (why: ${d.reship.from.rto_reason})` : ''}. Reship makes a new AWB for the same order, updates Shopify's tracking and sends the customer the new number.
+            </p>
+            {d.reship.early && <p className="packed-sub" style={{ ...sub, color: 'var(--warning)' }}>Reshipping before the RTO arrives sends a second piece from stock; the returning one goes back on the shelf when it lands.</p>}
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <select className="input" style={{ width: 130 }} value={pay} disabled={ro} onChange={e => setPay(e.target.value)}>
                 <option value="Prepaid">Prepaid</option><option value="COD">COD</option>
@@ -268,7 +340,7 @@ export default function TicketDesk({ ticket, onSaved }) {
               {pay === 'COD' && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>Collect ₹
                 <input className="input" type="number" min="0" style={{ width: 110 }} value={cod} disabled={ro} onChange={e => setCod(e.target.value)} /></label>}
               <button type="button" className="btn btn-primary btn-sm" disabled={ro || (pay === 'COD' && !(Number(cod) > 0))}
-                onClick={() => act('reship', { payment_mode: pay, cod_amount: Number(cod) || 0 }, `Make a new AWB for ${num} (${pay}${pay === 'COD' ? ` ${money(cod)}` : ''})?`, (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
+                onClick={() => act('reship', { payment_mode: pay, cod_amount: Number(cod) || 0 }, `${d.reship.early ? 'The parcel is not back yet. ' : ''}Make a new AWB for ${num} (${pay}${pay === 'COD' ? ` ${money(cod)}` : ''})?`, (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
                 {busy ? 'Working…' : 'Reship'}</button>
             </div>
           </>
@@ -278,7 +350,7 @@ export default function TicketDesk({ ticket, onSaved }) {
       {tab === 'track' && (
         <>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <p className="packed-sub" style={{ ...sub, flex: 1 }}>Every parcel for {num || 'this ticket'}, by order number and by the ticket's AWBs.{track?.live_error ? ` Delhivery didn't answer (${track.live_error}); showing the last sync.` : ''}</p>
+            <p className="packed-sub" style={{ ...sub, flex: 1 }}>Every parcel we sent or collected for this customer: this order, the ticket's AWBs and anything to the same phone.{track?.live_error ? ` Delhivery didn't answer (${track.live_error}); showing the last sync.` : ''}</p>
             <button type="button" className="mini-btn" disabled={track?.loading} onClick={() => loadTrack(true)}>{track?.loading ? 'Asking Delhivery…' : 'Refresh'}</button>
           </div>
           {track?.error && <p className="packed-sub" style={sub}>{track.error}</p>}

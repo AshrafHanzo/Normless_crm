@@ -48,21 +48,59 @@ async function update(t, fields, message) {
 
 const addNote = (t, line) => [clean(t.ops_note), line].filter(Boolean).join('\n');
 
-/** Every parcel for the ticket's order and its own AWBs, newest first. */
+const phone10 = (v) => { const d = String(v || '').replace(/\D/g, ''); return d.length >= 10 ? d.slice(-10) : null; };
+
+/** The customer's phone: the ticket's, else the order's. */
+async function phoneOf(t) {
+    const own = phone10(t.customer_phone);
+    if (own) return own;
+    const num = orderKey(t.order_number);
+    const o = num ? (await db.query('SELECT phones FROM orders WHERE order_number = $1', [num])).rows[0] : null;
+    return (o?.phones || []).map(phone10).find(Boolean) || null;
+}
+
+/**
+ * Every parcel we have sent or collected for this customer, newest first: the ticket's order and
+ * AWBs, and anything to or from the same phone number (their other orders, support parcels).
+ */
 async function parcelsOf(t) {
     const num = orderKey(t.order_number);
     const awbs = [t.forward_awb, t.return_awb].map(clean).filter(Boolean);
+    const phone = await phoneOf(t);
     const rows = (await db.query(
         `SELECT id, awb, order_number, delhivery_order, COALESCE(direction, 'forward') AS direction, bucket, status, instructions, status_location,
                 status_at, expected_delivery, delivered_at, picked_up_at, payment_mode, cod_amount, products_desc, scans, source_ref,
+                consignee_name, consignee_city, consignee_pincode, recreated_from, recreated_as,
                 COALESCE(manifested_at, created_at) AS made_at
-           FROM shipments WHERE ($1::text IS NOT NULL AND order_number = $1) OR awb = ANY($2) ORDER BY COALESCE(manifested_at, created_at) DESC NULLS LAST`,
-        [num, awbs])).rows;
+           FROM shipments
+          WHERE ($1::text IS NOT NULL AND order_number = $1) OR awb = ANY($2)
+             OR ($3::text IS NOT NULL AND (RIGHT(regexp_replace(COALESCE(consignee_phone, ''), '\\D', '', 'g'), 10) = $3
+                  OR order_number IN (SELECT order_number FROM orders WHERE $3 = ANY(phones))))
+          ORDER BY COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 60`,
+        [num, awbs, phone])).rows;
     const shipping = require('./shipping');
     return rows.map(r => ({
         ...r, label: LABEL[r.bucket] || r.status || r.bucket, tracking_url: shipping.trackingUrl(r.awb),
+        this_order: !!num && r.order_number === num, rto_reason: rtoReason(r.scans)?.text || null,
         scans: (Array.isArray(r.scans) ? r.scans : []).slice().reverse(),
     }));
+}
+
+/**
+ * Why a parcel came back, from its scans: the last delivery-failure scan before the return.
+ * `customer` is true when it was the customer's side (not available, refused, rescheduled), which
+ * makes a reship cost ₹198 (owner's rule, 7 Dec 2026); courier-side reasons are reshipped free.
+ */
+const CUSTOMER_SIDE = /^(EOD-11|EOD-148|EOD-6|EOD-6O|ST-6W|EOD-3|DLYDC-107)$/i;
+const CUSTOMER_TEXT = /unavailable|not available|refus|verified cancellation|order cancelled|rescheduled by customer|establishment closed|office\/institute closed|door ?lock|not reachable/i;
+function rtoReason(scans) {
+    const list = Array.isArray(scans) ? scans : [];
+    const fails = list.filter(x => /^(EOD|DLYDC|DLYRG|RT-113)/i.test(String(x.code || '')));
+    const last = fails[fails.length - 1];
+    if (!last) return null;
+    const customer = CUSTOMER_SIDE.test(String(last.code || '')) || CUSTOMER_TEXT.test(String(last.text || ''));
+    const tries = list.filter(x => /^EOD-/i.test(String(x.code || ''))).length;
+    return { code: last.code, text: clean(last.text), at: last.at, customer, attempts: tries };
 }
 
 /** What has already gone back to the customer on this order through tickets. */
@@ -78,12 +116,14 @@ async function state(id, { light = false } = {}) {
     const t = await ticketOf(id);
     const num = orderKey(t.order_number);
     const order = num ? (await db.query(
-        `SELECT order_number, shopify_id, total_price, cancelled_at, COALESCE(on_hold, false) AS on_hold, hold_reason, line_items_json
+        `SELECT order_number, shopify_id, total_price, cancelled_at, COALESCE(on_hold, false) AS on_hold, hold_reason, line_items_json,
+                created_at, financial_status, fulfillment_status, tags
            FROM orders WHERE order_number = $1`, [num])).rows[0] : null;
     const parcels = await parcelsOf(t);
     const forward = parcels.filter(p => p.direction !== 'return');
-    const live = forward.find(p => p.bucket !== 'cancelled');
-    const back = forward.find(p => p.bucket === 'rto_returned');
+    const live = forward.filter(p => p.this_order).find(p => p.bucket !== 'cancelled');
+    const mine = forward.filter(p => p.this_order);
+    const back = mine.find(p => p.bucket === 'rto_returned') || mine.find(p => p.bucket === 'rto_transit');
     const returnParcel = parcels.find(p => p.direction === 'return' && (!t.return_awb || p.awb === clean(t.return_awb))) || null;
 
     let pay = null, payError = null;
@@ -127,20 +167,41 @@ async function state(id, { light = false } = {}) {
                 };
     if (cancel.allowed && pay?.partial_cod) cancel.amount = 0;
 
+    // Reship once the parcel is back, or (by choice) while it is still on its way back.
     const reship = back
-        ? { allowed: !live || live.id === back.id, from: { id: back.id, awb: back.awb, payment_mode: back.payment_mode, cod_amount: Number(back.cod_amount) || 0 },
+        ? { allowed: !live || live.id === back.id, early: back.bucket === 'rto_transit',
+            from: { id: back.id, awb: back.awb, bucket: back.bucket, label: back.label, payment_mode: back.payment_mode, cod_amount: Number(back.cod_amount) || 0, rto_reason: back.rto_reason },
             why: live && live.id !== back.id ? `A newer AWB ${live.awb} is already ${live.label.toLowerCase()}` : null }
-        : { allowed: false, why: live ? `The parcel (AWB ${live.awb}) is ${live.label.toLowerCase()}, not back with us` : 'No parcel has come back to us for this order' };
+        : { allowed: false, why: live ? `The parcel (AWB ${live.awb}) is ${live.label.toLowerCase()}, not coming back to us` : 'No parcel is coming back to us for this order' };
+
+    // Other tickets for the same order or the same phone.
+    const phone = await phoneOf(t);
+    const related = (await db.query(
+        `SELECT id, ref_no, order_number, reason, nature, status, progress, action, TO_CHAR(raised_on, 'YYYY-MM-DD') AS raised_on, assigned_to
+           FROM support_tickets
+          WHERE id <> $1 AND (($2::text IS NOT NULL AND order_number = $2)
+                OR ($3::text IS NOT NULL AND RIGHT(regexp_replace(COALESCE(customer_phone, ''), '\\D', '', 'g'), 10) = $3))
+          ORDER BY raised_on DESC, id DESC LIMIT 20`, [t.id, num, phone])).rows
+        .map(r => ({ ...r, ref: ref(r.ref_no), same_order: r.order_number === num }));
+
+    // The customer's other orders, by phone.
+    const others = phone ? (await db.query(
+        `SELECT order_number, TO_CHAR(created_at, 'YYYY-MM-DD') AS created, total_price, financial_status, fulfillment_status, cancelled_at IS NOT NULL AS cancelled
+           FROM orders WHERE $1 = ANY(phones) AND order_number <> COALESCE($2, '') ORDER BY created_at DESC LIMIT 10`, [phone, num])).rows : [];
 
     return {
         ticket: { id: t.id, ref: ref(t.ref_no), nature: t.nature, reason: t.reason, status: t.status },
+        related, other_orders: others, phone,
         order: order && { number: order.order_number, total: money(order.total_price), cancelled: !!order.cancelled_at || !!t.order_cancelled_at, on_hold: order.on_hold, hold_reason: order.hold_reason,
+            created: order.created_at, financial_status: order.financial_status, fulfillment_status: order.fulfillment_status, tags: order.tags,
+            shopify_url: order.shopify_id ? `https://admin.shopify.com/store/${String(process.env.SHOPIFY_STORE_DOMAIN || '').replace('.myshopify.com', '')}/orders/${String(order.shopify_id).match(/(\d+)$/)?.[1]}` : null,
             items: items.map(li => ({ title: li.title, variant: li.variant || li.variant_title, quantity: li.quantity, price: li.price })) },
         money: pay && { paid_online: pay.paid_online, refunded_in_shopify: pay.refunded, refunded_on_tickets: viaTickets, refundable, due_on_delivery: pay.due_on_delivery,
             partial_cod: pay.partial_cod, has_payment: !!pay.payment_id },
         money_error: payError,
         refund_done: t.refund_status === 'done' ? { amount: Number(t.refund_amount), at: t.refund_at, by: t.refund_by, id: t.refund_id } : null,
         cancel, reship, address, qc_at: t.qc_at,
+        stage: { waiting_for: t.waiting_for, ready_at: t.ready_at },
         return_parcel: returnParcel && { awb: returnParcel.awb, bucket: returnParcel.bucket, label: returnParcel.label, back: returnParcel.bucket === 'return_done' },
         replacement: t.replacement_status ? { status: t.replacement_status, plan: t.replacement_json, qc_at: t.qc_at, qc_by: t.qc_by } : null,
         parcels,
@@ -190,7 +251,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         : `₹${value} is refunded to your original payment method for order ${t.order_number}.`;
     const fresh = await ticketOf(t.id);
     const after = await update(fresh, {
-        action: cancel_order ? 'Cancelled' : 'Refunded', status: 'Closed', progress: 'Completed',
+        action: cancel_order ? 'Cancelled' : 'Refunded', status: 'Closed', progress: 'Completed', ready_at: null,
         resolved_on: today(),
         ops_note: addNote(fresh, `${today()}: ${cancel_order ? 'Cancelled' : 'Refunded'}${value > 0 ? ` ₹${value} (Razorpay ${refunded.id})` : ''} by ${String(actor || '').split('@')[0]}.`),
     }, `${what}${value > 0 ? ' It reaches the account in 5 to 7 business days.' : ''}`);
@@ -237,7 +298,7 @@ async function qcPassed(id, actor) {
     await db.query(`UPDATE support_tickets SET qc_at = CURRENT_TIMESTAMP, qc_by = $2 WHERE id = $1`, [t.id, actor]);
     if (t.replacement_status !== 'waiting_qc') {
         await note(t, 'Return QC passed.', actor);
-        const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed.`) },
+        const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed.`), ready_at: null },
             'Your returned item reached us and passed our quality check. We are processing your request now.');
         return { sent: false, ticket: after };
     }
@@ -249,7 +310,7 @@ async function qcPassed(id, actor) {
     }, { actor });
     await note(t, `QC passed. Replacement AWB ${made.awb} created (${plan.items}).`, actor);
     const after = await update(t, {
-        forward_awb: made.awb, replacement_status: 'sent', action: 'Replacement Initiated', progress: 'In Progress',
+        forward_awb: made.awb, replacement_status: 'sent', action: 'Replacement Initiated', progress: 'In Progress', ready_at: null,
         ops_note: addNote(t, `${today()}: QC passed; replacement AWB ${made.awb}.`),
     }, `Your returned item passed our quality check, and your replacement (${plan.items}) is booked with Delhivery: AWB ${made.awb}. Track it here: ${made.tracking_url}`);
     return { sent: true, awb: made.awb, label_url: made.label_url, warnings: made.warnings, ticket: after };
@@ -260,7 +321,7 @@ async function dropReplacement(id, why, actor) {
     const t = await ticketOf(id);
     if (t.replacement_status !== 'waiting_qc') throw fail('No replacement is waiting on this ticket', 409);
     await note(t, `Held replacement dropped${why ? `: ${clean(why)}` : ''}.`, actor);
-    return { ticket: await update(t, { replacement_status: 'dropped' }) };
+    return { ticket: await update(t, { replacement_status: 'dropped', ready_at: null }) };
 }
 
 /* ── Reship once the parcel is back ─────────────────────────────────────────────────────── */
@@ -277,7 +338,7 @@ async function reship(id, { payment_mode, cod_amount } = {}, actor) {
     const awb = r.created[0].awb;
     await note(t, `Reshipped: new AWB ${awb} (the parcel ${s.reship.from.awb} came back to us).`, actor);
     const after = await update(t, {
-        forward_awb: awb, action: 'Reshipped', progress: 'In Progress',
+        forward_awb: awb, action: 'Reshipped', progress: 'In Progress', ready_at: null, waiting_for: null,
         ops_note: addNote(t, `${today()}: reshipped on AWB ${awb}.`),
     }, `We've shipped your order ${t.order_number} again with Delhivery: AWB ${awb}. Track it here: ${shipping.trackingUrl(awb)}`);
     return { awb, warnings: r.warnings, label: r.labels?.[0]?.url || null, ticket: after };
@@ -293,7 +354,10 @@ async function track(id, { live = true } = {}) {
         const shipping = require('./shipping');
         const dlv = require('./delhivery');
         try {
-            const known = (await parcelsOf(t)).map(p => p.awb);
+            // Only this order's parcels and the ticket's own are asked about live; the rest of the
+            // customer's history shows as of the last sync.
+            const mine = [t.forward_awb, t.return_awb].map(clean).filter(Boolean);
+            const known = (await parcelsOf(t)).filter(p => p.this_order || mine.includes(p.awb)).map(p => p.awb);
             const num = orderKey(t.order_number);
             const found = [...(known.length ? await dlv.track(known) : []), ...(num ? await dlv.trackByOrder([num]) : [])];
             for (const S of found) await shipping.applyTracking(S);
@@ -302,4 +366,81 @@ async function track(id, { live = true } = {}) {
     return { parcels: await parcelsOf(t), live_error: error };
 }
 
-module.exports = { state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track };
+/* ── Where a ticket stands, from tracking ───────────────────────────────────────────────────
+   A ticket waiting for a parcel to come back (a return pickup, or an RTO) moves to In progress by
+   itself; when the parcel reaches us it is marked ready to act and shows under "Approve & refund"
+   until someone refunds, sends the replacement or reships. */
+const RTO_TICKETS = { natures: ['Reship', 'Return & Replacement', 'Return & Refund', 'Refund', 'Cancel & Refund'], reasons: ['Failed Shipment', 'Cancel & Refund', 'Return QC'] };
+const STAGE_EVERY_MS = 10 * 60_000;
+let staging = false;
+
+async function stageSweep() {
+    if (staging) return { busy: true };
+    staging = true;
+    const moved = [];
+    try {
+        const tickets = (await db.query(
+            `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled') AND (order_number IS NOT NULL OR return_awb IS NOT NULL) ORDER BY id`)).rows;
+        for (const t of tickets) {
+            const num = orderKey(t.order_number);
+            const ret = clean(t.return_awb) ? (await db.query(`SELECT awb, bucket FROM shipments WHERE awb = $1`, [clean(t.return_awb)])).rows[0] : null;
+            const fwd = num ? (await db.query(
+                `SELECT awb, bucket FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
+                  ORDER BY COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [num])).rows[0] : null;
+            const rtoTicket = RTO_TICKETS.natures.includes(t.nature) || RTO_TICKETS.reasons.includes(t.reason);
+            let waiting = null, received = null, awb = null;
+            if (ret && ['return_pickup', 'return_transit'].includes(ret.bucket)) waiting = 'return';
+            else if (ret && ret.bucket === 'return_done') { received = 'return'; awb = ret.awb; }
+            if (!waiting && !received && rtoTicket && fwd?.bucket === 'rto_transit') waiting = 'rto';
+            if (!waiting && !received && rtoTicket && fwd?.bucket === 'rto_returned') { received = 'rto'; awb = fwd.awb; }
+
+            if (received && t.ready_awb !== awb) {
+                const what = received === 'return' ? `Return ${awb} reached us` : `RTO ${awb} is back with us`;
+                await db.query(`UPDATE support_tickets SET ready_at = now(), ready_awb = $2, waiting_for = $3, progress = 'In Progress', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+                    [t.id, awb, received]);
+                await note(t, `${what}: ready to act (QC, then refund, replacement or reship). Listed under Approve & refund.`, 'ai-agent');
+                if (t.assigned_to) {
+                    await require('./notify').notify({ usernames: [t.assigned_to], kind: 'mention', actor: 'ai-agent', link: `/support?focus=${t.id}`,
+                        title: `${ref(t.ref_no)}: ${what}`, body: `${t.order_number || ''} · ready to act` }).catch(() => {});
+                }
+                moved.push(`${ref(t.ref_no)} ready (${what})`);
+            } else if (waiting && t.waiting_for !== waiting && !t.ready_at) {
+                await db.query(`UPDATE support_tickets SET waiting_for = $2, progress = 'In Progress', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, waiting]);
+                await note(t, waiting === 'return' ? `Return pickup ${ret.awb} is on its way: moved to In progress until it reaches us.` : `Parcel ${fwd.awb} is coming back to us (RTO): moved to In progress until it arrives.`, 'ai-agent');
+                moved.push(`${ref(t.ref_no)} in progress (${waiting})`);
+            }
+        }
+        if (moved.length) console.log(`🎫 Ticket stages: ${moved.join('; ')}`);
+        return { moved };
+    } finally { staging = false; }
+}
+
+/* ── Moving a ticket to someone else ────────────────────────────────────────────────────── */
+
+async function team() {
+    return (await db.query(
+        `SELECT username, split_part(username, '@', 1) AS name, role
+           FROM admin_users WHERE COALESCE(is_active, true) AND (role IN ('owner', 'admin') OR can_view_support) ORDER BY 2`)).rows;
+}
+
+async function assign(id, to, why, actor) {
+    const t = await ticketOf(id);
+    const who = clean(to) || null;
+    if (who && !(await team()).some(u => u.username === who)) throw fail('That person can\'t see support tickets');
+    if ((t.assigned_to || null) === who) return { ticket: t };
+    await db.query(`UPDATE support_tickets SET assigned_to = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, who]);
+    const name = (u) => String(u || '').split('@')[0];
+    await note(t, who ? `Moved to ${name(who)}${t.assigned_to ? ` from ${name(t.assigned_to)}` : ''} by ${name(actor)}${why ? `: ${clean(why)}` : ''}.` : `Unassigned by ${name(actor)}.`, actor);
+    if (who) {
+        await require('./notify').notify({ usernames: [who], kind: 'mention', actor, link: `/support?focus=${t.id}`,
+            title: `${ref(t.ref_no)} moved to you`, body: `${t.order_number || ''} · ${t.reason || t.nature || ''}${why ? ` · ${clean(why)}` : ''}` }).catch(() => {});
+    }
+    return { ticket: await ticketOf(t.id) };
+}
+
+function start() {
+    setTimeout(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), 3 * 60_000);
+    setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
+}
+
+module.exports = { state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

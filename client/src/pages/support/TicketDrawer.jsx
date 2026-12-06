@@ -12,6 +12,7 @@ import DetailsForm from '../shipping/DetailsForm'
 import ProofForCustomer from './ProofForCustomer'
 import RefundApproval from './RefundApproval'
 import TicketDesk from './TicketDesk'
+import AssignTicket from './AssignTicket'
 import { BUCKET_BADGE } from '../shipping/common'
 
 const today = () => new Date().toLocaleDateString('en-CA')
@@ -540,6 +541,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                 onChange={e => setF({ priority: e.target.checked ? 'Top' : '' })} />
               <span><b>Top priority</b> <span className="packed-sub" style={{ margin: 0, maxWidth: "none" }}>an angry customer, or a delay on our side: listed first and done first</span></span>
             </label>
+            {!isNew && <AssignTicket ticket={ticket} canEdit={canEdit} onSaved={onSaved} />}
             <div className="form-row">
               <div className="input-group">
                 <label>Ticket</label>
