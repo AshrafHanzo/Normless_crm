@@ -160,6 +160,7 @@ async function ensureShippingSchema() {
             );
             -- Surface or Express chosen for one order by the team, over the Express rules.
             ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS shipping_mode TEXT;
+            ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS quantity INTEGER;
 
             -- Delhivery order ids for manual shipments: M1001, M1002…
             CREATE SEQUENCE IF NOT EXISTS shipments_manual_seq START 1001;

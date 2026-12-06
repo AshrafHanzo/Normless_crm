@@ -53,6 +53,7 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
       payment_mode: s.payment_mode === 'COD' ? 'COD' : 'Prepaid', cod_amount: s.payment_mode === 'COD' ? String(Number(s.cod_amount) || '') : '',
       box: '', weight_g: s.weight_g ? String(s.weight_g) : '', l: s.length_cm ? String(Number(s.length_cm)) : '',
       b: s.width_cm ? String(Number(s.width_cm)) : '', h: s.height_cm ? String(Number(s.height_cm)) : '', products_desc: s.products_desc || '',
+      pieces: String(s.pieces || 1),
     }
     setEditBase(base); setEditing(base)
   }
@@ -61,6 +62,23 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
     const changed = Object.fromEntries(Object.entries(editing).filter(([k, v]) => String(v ?? '') !== String(editBase[k] ?? '') && String(v ?? '').trim() !== ''))
     if (editing.payment_mode !== editBase.payment_mode) changed.payment_mode = editing.payment_mode
     if (!Object.keys(changed).length) { setEditing(null); return }
+    // Delhivery can't change the items on an AWB (no quantity, and the label keeps the old
+    // products), so new items mean a new AWB for a parcel that hasn't been picked up.
+    if (s.bucket === 'waiting_pickup' && (changed.products_desc !== undefined || changed.pieces !== undefined)) {
+      if (!(await toast.confirm({
+        title: 'Make a new AWB with these items?',
+        message: `Delhivery can't change the items or number of pieces on AWB ${s.awb}. It is cancelled and a new AWB is made with ${editing.products_desc} (${editing.pieces} piece${Number(editing.pieces) === 1 ? '' : 's'}). Shopify gets the new tracking, the customer is sent it, and the new label opens to print.`,
+        confirmLabel: 'Cancel & make new AWB', danger: true,
+      }))) return
+      const r = await apiFetch(`/api/shipping/shipments/${s.id}/remake`, { method: 'POST', body: JSON.stringify({ products_desc: editing.products_desc, quantity: Number(editing.pieces) || undefined, name: changed.name, phone: changed.phone, add: changed.add }) })
+      if (!r || r.error) return toast.error(r?.error || 'Could not make the new AWB')
+      toast.success(`New AWB ${r.awb} made (replaces ${r.old_awb}). Swap the label on the parcel.`)
+      for (const w of r.warnings || []) toast.warning(w)
+      if (r.label_url) window.open(r.label_url, '_blank', 'noreferrer')
+      setEditing(null); onChanged(); onClose?.()
+      return
+    }
+    delete changed.pieces
     const r = await apiFetch(`/api/shipping/shipments/${s.id}/edit`, { method: 'POST', body: JSON.stringify(changed) })
     if (!r || r.error) return toast.error(r?.error || 'Delhivery refused')
     toast.success('Updated with Delhivery'); setEditing(null); onChanged(); load()
@@ -134,7 +152,13 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
                       <div className="input-group" key={k}><label htmlFor={`ed-${k}`}>{label} cm</label><input id={`ed-${k}`} type="number" min="1" value={editing[k]} onChange={e => setEditing({ ...editing, [k]: e.target.value })} /></div>
                     ))}
                   </div>
-                  <div className="input-group"><label htmlFor="ed-prod">Products</label><input id="ed-prod" value={editing.products_desc} onChange={e => setEditing({ ...editing, products_desc: e.target.value })} /></div>
+                  <div className="form-row">
+                    <div className="input-group" style={{ flex: 3 }}><label htmlFor="ed-prod">Products <span className="label-hint">product - size x qty</span></label><input id="ed-prod" value={editing.products_desc} onChange={e => setEditing({ ...editing, products_desc: e.target.value })} /></div>
+                    <div className="input-group" style={{ flex: 1 }}><label htmlFor="ed-pcs">Pieces</label><input id="ed-pcs" type="number" min="1" value={editing.pieces} onChange={e => setEditing({ ...editing, pieces: e.target.value })} /></div>
+                  </div>
+                  {(editing.products_desc !== editBase.products_desc || editing.pieces !== editBase.pieces) && (
+                    <p className="packed-sub" style={{ maxWidth: 'none', margin: 0, color: 'var(--warning)' }}>New items need a new AWB: Delhivery can't change the items on this one. Saving cancels AWB {s.awb} and makes a new one with a new label.</p>
+                  )}
                 </>
               ) : <p className="packed-sub" style={{ maxWidth: 'none', margin: 0 }}>Picked up already: only the name, phone and address can change now.</p>}
               <div style={{ display: 'flex', gap: 8 }}>

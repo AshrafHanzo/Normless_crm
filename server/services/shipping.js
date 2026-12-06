@@ -666,10 +666,19 @@ function factsFromShipment(old, o) {
 async function overrideFor(orderNumber) {
     return (await db.query('SELECT * FROM shipping_overrides WHERE order_number = $1', [orderOf(orderNumber)])).rows[0] || null;
 }
+/** Pieces in a product line like "Doom Tee - S x2, Mask x1" (no "x" means one). */
+function piecesIn(desc) {
+    const parts = String(desc || '').split(',').map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return null;
+    return parts.reduce((n, p) => n + (Number(p.match(/\bx\s*(\d+)\s*$/i)?.[1]) || 1), 0);
+}
+
 function withOverride(facts, ov) {
     if (!ov) return facts;
+    const qty = Number(ov.quantity) > 0 ? Number(ov.quantity) : ov.products_desc ? piecesIn(ov.products_desc) : null;
     return {
         ...facts,
+        quantity: qty || facts.quantity,
         name: ov.name || facts.name, phone: ov.phone || facts.phone, add: ov.address || facts.add,
         city: ov.city || facts.city, state: ov.state || facts.state, pin: ov.pincode || facts.pin,
         products_desc: ov.products_desc || facts.products_desc,
@@ -739,7 +748,13 @@ async function changeForCustomer(orderNumber, fields = {}, actor) {
     if (fields.phone) body.phone = fields.phone;
     const add = [clean(fields.address ?? fields.add), clean(fields.city), clean(fields.state)].filter(Boolean).join(', ');
     if (clean(fields.address ?? fields.add)) body.add = add;
-    if (fields.products_desc) body.products_desc = fields.products_desc;
+    // New products can't be edited onto an AWB (Delhivery accepts the edit but the label and the
+    // piece count keep the old items, checked 7 Dec 2026): the AWB is made again with them.
+    if (clean(fields.products_desc) && clean(fields.products_desc) !== clean(live.products_desc)) {
+        const r = await remakeWithItems(live.id, { products_desc: fields.products_desc, name: body.name, phone: body.phone, add: body.add }, actor);
+        return { applied: 'delhivery', awb: r.awb, old_awb: r.old_awb, remade: true, message: `New AWB ${r.awb} made with the new items (AWB ${r.old_awb} cancelled). Swap the label if the parcel is packed.` };
+    }
+    if (!Object.keys(body).length) return { applied: 'delhivery', awb: live.awb, message: 'Nothing to change.' };
     await editOne(live.id, body, actor);
     return { applied: 'delhivery', awb: live.awb, message: `Changed with Delhivery on AWB ${live.awb}.` };
 }
@@ -1634,7 +1649,9 @@ async function editOne(id, fields, actor) {
         if (fields[k]) { const v = Number(fields[k]); if (!(v > 0)) throw bad('Sizes must be more than 0'); body[dk] = v; local[col] = v; }
     }
     if (fields.weight_g) { const g = Math.round(Number(fields.weight_g)); if (!(g >= 50)) throw bad('Weight must be at least 50 g'); body.gm = g; local.weight_g = g; }
-    if (fields.products_desc) { body.products_desc = clean(fields.products_desc).slice(0, 480); local.products_desc = body.products_desc; }
+    // Delhivery answers "status: true" to a products edit but keeps the old items on the label,
+    // so new items go through remakeWithItems (a new AWB) instead.
+    if (fields.products_desc && clean(fields.products_desc) !== clean(row.products_desc)) throw bad('New items need a new AWB: use "Cancel & make new AWB"');
     if (!Object.keys(body).length) throw bad('Nothing to change');
     const jobId = await startJob('edit', `Edit ${row.order_number || row.awb}`, actor, 1);
     try {
@@ -1649,6 +1666,38 @@ async function editOne(id, fields, actor) {
     const said = { name: 'name', phone: 'phone', add: 'address', pt: 'payment', cod: 'COD amount', gm: 'weight', shipment_length: 'size', shipment_width: 'size', shipment_height: 'size', products_desc: 'products' };
     await finishJob(jobId, { ok: 1, summary: `Changed ${[...new Set(Object.keys(body).map(k => said[k] || k))].join(', ')} on AWB ${row.awb}` });
     return { ok: true };
+}
+
+/**
+ * New items on a parcel Delhivery hasn't picked up: their edit API can't change the number of
+ * pieces, and the label keeps what the AWB was made with, so the AWB is cancelled and made again
+ * with the new products and quantity (Shopify's tracking moves to the new AWB, the customer is
+ * sent it). Returns the new AWB and its label.
+ */
+async function remakeWithItems(id, { products_desc, quantity, name, phone, add } = {}, actor) {
+    const row = (await db.query('SELECT * FROM shipments WHERE id = $1', [id])).rows[0];
+    if (!row) throw Object.assign(new Error('Shipment not found'), { status: 404 });
+    if (row.bucket !== 'waiting_pickup') throw Object.assign(new Error(`Delhivery has already picked up AWB ${row.awb}: its items can't change now`), { status: 409 });
+    if (!row.order_number) throw Object.assign(new Error('This parcel has no order, so it can\'t be re-made from here'), { status: 400 });
+    const desc = clean(products_desc).slice(0, 480);
+    if (!desc) throw Object.assign(new Error('Write the products, e.g. "Doom Tee - Black / M x1"'), { status: 400 });
+    const pieces = Number(quantity) > 0 ? Math.round(Number(quantity)) : piecesIn(desc);
+    // Keep the new items on the order, so the new AWB (and any later one) is made with them.
+    await db.query(
+        `INSERT INTO shipping_overrides (order_number, products_desc, quantity, name, phone, address, updated_by, updated_at) VALUES ($1,$2,$3,$5,$6,$7,$4,CURRENT_TIMESTAMP)
+         ON CONFLICT (order_number) DO UPDATE SET products_desc = $2, quantity = $3, updated_by = $4, updated_at = CURRENT_TIMESTAMP,
+                name = COALESCE($5, shipping_overrides.name), phone = COALESCE($6, shipping_overrides.phone), address = COALESCE($7, shipping_overrides.address)`,
+        [row.order_number, desc, pieces, actor || null, clean(name) || null, phone ? digits(phone).slice(-10) || null : null, clean(add) || null]);
+    await cancelOne(id, actor);
+    const r = await createMany([{ order_number: row.order_number, recreate_of: id }], { actor, kind: 'recreate' });
+    if (!r.created?.length) {
+        const why = r.failed?.[0]?.error || 'Delhivery made no AWB';
+        throw Object.assign(new Error(`AWB ${row.awb} was cancelled but the new one failed: ${why}. Re-create it from Shipping → Cancelled.`), { status: 502 });
+    }
+    const awb = r.created[0].awb;
+    await alert({ title: `${row.order_number}: new AWB ${awb}, swap the label`,
+        body: `The items changed (${desc}), so AWB ${row.awb} was cancelled and ${awb} made by ${String(actor || '').split('@')[0] || 'the CRM'}. If the parcel is packed, print the new label and replace the old one.` }).catch(() => {});
+    return { old_awb: row.awb, awb, id: r.created[0].id, label_url: r.labels?.[0]?.url || null, pieces, warnings: r.warnings || [] };
 }
 
 /** Book a pickup for everything at our location still waiting. */
@@ -1731,5 +1780,5 @@ module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
     getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
-    shopifyOrder, orderFacts, orderOf, applyTracking,
+    shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn,
 };

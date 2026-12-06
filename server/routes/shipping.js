@@ -588,6 +588,12 @@ router.post('/shipments/:id/edit', manage, async (req, res) => {
     catch (err) { fail(res, err, 'update the shipment'); }
 });
 
+/** POST /shipments/:id/remake { products_desc, quantity } — new items on an unpicked AWB: cancel and make it again. */
+router.post('/shipments/:id/remake', manage, async (req, res) => {
+    try { res.json(await shipping.remakeWithItems(Number(req.params.id), req.body || {}, me(req))); }
+    catch (err) { fail(res, err, 'make the new AWB'); }
+});
+
 router.post('/reattempt', manage, async (req, res) => {
     try { res.json(await shipping.reattempt(ids(req.body?.ids || []), me(req))); }
     catch (err) { fail(res, err, 'ask for a re-attempt'); }
