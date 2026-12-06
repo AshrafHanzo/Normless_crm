@@ -1533,17 +1533,29 @@ async function unserviceableList({ done = false } = {}) {
                       FROM orders o WHERE u.resolved_at IS NULL AND o.order_number = u.order_number AND o.cancelled_at IS NOT NULL`);
     const rows = (await db.query(
         `SELECT u.*, s.awb AS old_awb, s.bucket AS old_bucket, s.cancel_handled,
-                COALESCE(s.consignee_name, NULLIF(TRIM(CONCAT(c.first_name, ' ', c.last_name)), '')) AS name,
-                COALESCE(s.consignee_city, '') AS city, COALESCE(s.consignee_state, '') AS state,
-                COALESCE(s.consignee_phone, c.phone) AS phone, s.payment_mode, s.cod_amount,
-                COALESCE(s.products_desc, '') AS products, o.total_price, o.created_at AS ordered_at
+                COALESCE(ov.name, s.consignee_name, o.ship_name, NULLIF(TRIM(CONCAT(c.first_name, ' ', c.last_name)), '')) AS name,
+                COALESCE(ov.address, s.consignee_address, o.ship_address, '') AS address,
+                COALESCE(ov.city, s.consignee_city, o.ship_city, '') AS city, COALESCE(ov.state, s.consignee_state, o.ship_state, '') AS state,
+                COALESCE(ov.phone, s.consignee_phone, o.ship_phone, c.phone) AS phone,
+                COALESCE(s.payment_mode, CASE WHEN LOWER(o.financial_status) = 'pending' THEN 'COD' WHEN o.order_number IS NOT NULL THEN 'Prepaid' END) AS payment_mode,
+                COALESCE(s.cod_amount, CASE WHEN LOWER(o.financial_status) = 'pending' THEN o.total_price END) AS cod_amount,
+                COALESCE(ov.products_desc, s.products_desc, '') AS products, o.line_items_json, o.total_price, o.created_at AS ordered_at
            FROM shipping_unserviceable u
            LEFT JOIN shipments s ON s.id = u.shipment_id
            LEFT JOIN orders o ON o.order_number = u.order_number
+           LEFT JOIN shipping_overrides ov ON ov.order_number = u.order_number
            LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
           WHERE ${done ? 'u.resolved_at IS NOT NULL' : UNSERVICEABLE_OPEN}
           ORDER BY ${done ? 'u.resolved_at DESC LIMIT 100' : 'u.first_at'}`)).rows;
-    return rows;
+    // Items from the order when the parcel never had any ("Doom Hoodie - Green / L x1").
+    return rows.map(({ line_items_json: j, ...r }) => {
+        if (!r.products) {
+            let li = [];
+            try { li = typeof j === 'string' ? JSON.parse(j || '[]') : (j || []); } catch { li = []; }
+            r.products = li.filter(x => Number(x.quantity) > 0).map(x => `${x.title}${x.variant ? ` - ${x.variant}` : ''} x${x.quantity}`).join(', ');
+        }
+        return r;
+    });
 }
 
 async function unserviceableCount() {
@@ -1570,6 +1582,56 @@ async function recheckUnserviceable(orderNumber) {
     const row = (await db.query('SELECT pincode FROM shipping_unserviceable WHERE order_number = $1', [orderNumber])).rows[0];
     if (!row?.pincode) throw Object.assign(new Error('No pincode recorded for that order'), { status: 400 });
     return { pincode: row.pincode, ...(await dlv.pincode(row.pincode)) };
+}
+
+/**
+ * Ask Delhivery about every Pending AWB order's pincode before anyone tries to ship it, and put
+ * the ones it refuses (or, for COD, where it has no COD) on the Non-serviceable list, to go with
+ * another courier. Each pincode is asked once. Runs on the Jobs page.
+ */
+let checking = false;
+async function checkPendingPincodes({ by = 'Automatic' } = {}) {
+    if (checking) return { busy: true };
+    checking = true;
+    try {
+        const orders = (await db.query(
+            `SELECT o.order_number, LOWER(COALESCE(o.financial_status, '')) = 'pending' AS cod,
+                    regexp_replace(COALESCE(ov.pincode, o.ship_pincode, ''), '\\D', '', 'g') AS pin
+               FROM orders o LEFT JOIN shipping_overrides ov ON ov.order_number = o.order_number
+              WHERE o.cancelled_at IS NULL AND COALESCE(o.on_hold, false) = false
+                AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
+                AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = o.order_number AND COALESCE(s.direction, 'forward') = 'forward'
+                                  AND (s.bucket <> 'cancelled' OR s.cancel_handled = 'not_shipping' OR s.cancel_handled IS NULL))
+                AND NOT EXISTS (SELECT 1 FROM shipping_unserviceable u WHERE u.order_number = o.order_number AND u.resolved_at IS NULL)`)).rows;
+        const pins = [...new Set(orders.map(o => o.pin).filter(p => /^[1-9]\d{5}$/.test(p)))];
+        const job = await require('./jobs').start('pincode_check', 'Check Pending AWB pincodes with Delhivery', { actor: by, total: pins.length });
+        const answer = new Map();
+        for (const pin of pins) {
+            job.now(`Asking Delhivery about ${pin}`);
+            try { answer.set(pin, await dlv.pincode(pin)); job.step(null, 'checked'); }
+            catch (err) { job.step(`${pin}: Delhivery didn't answer (${String(err.message).slice(0, 80)})`, 'errors'); }
+        }
+        let refused = 0, noCod = 0;
+        const noPin = orders.filter(o => !/^[1-9]\d{5}$/.test(o.pin)).length;
+        for (const o of orders) {
+            const a = answer.get(o.pin);
+            if (!a) continue;
+            const why = !a.serviceable ? `${o.pin} is non serviceable pincode (checked before the AWB)`
+                : o.cod && a.cod === false ? `Delhivery has no COD at ${o.pin} (checked before the AWB)` : null;
+            if (!why) continue;
+            if (a.serviceable) noCod++; else refused++;
+            await db.query(
+                `INSERT INTO shipping_unserviceable (order_number, pincode, error, last_by) VALUES ($1,$2,$3,$4)
+                 ON CONFLICT (order_number) DO UPDATE SET pincode = EXCLUDED.pincode, error = EXCLUDED.error, last_at = CURRENT_TIMESTAMP,
+                        last_by = EXCLUDED.last_by, resolved_at = NULL, resolved_by = NULL, resolution = NULL`,
+                [o.order_number, o.pin, why, 'pincode check']);
+            job.log(`${o.order_number}: ${why}`);
+        }
+        const summary = `${orders.length} Pending AWB orders, ${pins.length} pincodes asked: ${refused} not served${noCod ? `, ${noCod} COD orders where Delhivery has no COD` : ''}${noPin ? `, ${noPin} without a pincode yet` : ''}`;
+        await job.finish(summary);
+        if (refused || noCod) console.log(`📍 ${summary}`);
+        return { orders: orders.length, pincodes: pins.length, refused, no_cod: noCod, no_pincode: noPin };
+    } finally { checking = false; }
 }
 
 async function markNotShipping(ids, actor) {
@@ -1756,6 +1818,10 @@ async function bookPickup({ date, time, count, awbs: picked } = {}, actor) {
 let timer = null;
 function start() {
     if (timer) return;
+    if (dlv.configured()) {
+        setTimeout(() => checkPendingPincodes().catch(e => console.error('pincode check:', e.message)), 10 * 60_000);
+        setInterval(() => checkPendingPincodes().catch(e => console.error('pincode check:', e.message)), 6 * 3600_000);
+    }
     const tick = async () => {
         try {
             if (!dlv.configured()) return;
@@ -1779,7 +1845,7 @@ function start() {
 }
 
 module.exports = {
-    unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
+    unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
     getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn,

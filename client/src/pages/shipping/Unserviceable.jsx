@@ -53,6 +53,13 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
         Delhivery doesn't deliver to these pincodes, so no AWB could be made. Send them with another courier (or by hand) and note it here,
         or check again — Delhivery adds pincodes now and then, and once it serves one you can re-create the shipment.
       </p>
+      {canManage && (
+        <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12 }} onClick={async () => {
+          const r = await apiFetch('/api/shipping/unserviceable/check-pending', { method: 'POST' })
+          if (!r || r.error) return toast.error(r?.error || 'Could not start the check')
+          toast.success('Checking every Pending AWB pincode with Delhivery. Follow it on the Jobs page; refresh this list when it finishes.')
+        }}>Check all Pending AWB pincodes</button>
+      )}
       <div className="scan-tabs" style={{ marginBottom: 14 }}>
         <button className={view === 'open' ? 'active' : ''} onClick={() => setView('open')}>Need sending</button>
         <button className={view === 'done' ? 'active' : ''} onClick={() => setView('done')}>Sorted</button>
@@ -73,6 +80,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
                 {[u.city, u.state].filter(Boolean).join(', ') || 'Address in the order'}
                 {u.payment_mode ? ` · ${u.payment_mode === 'COD' ? `COD ${money(u.cod_amount)}` : u.payment_mode}` : ''}
               </span>
+              {u.address && <span className="packed-sub" style={{ margin: 0 }}>{u.address}</span>}
               {u.products && <span className="packed-sub" style={{ margin: 0 }}>{u.products}</span>}
             </div>
             <div>

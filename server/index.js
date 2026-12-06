@@ -1502,6 +1502,14 @@ async function ensureInventorySchema() {
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS shopify_hold BOOLEAN;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS held_at TIMESTAMPTZ;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS held_by TEXT;
+            -- Where the order goes (Shopify's shipping address), so Shipping can check the pincode with
+            -- Delhivery and show the address for another courier without asking Shopify each time.
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_name TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_phone TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_address TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_city TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_state TEXT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS ship_pincode TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS hold_reason TEXT;
             UPDATE orders SET shopify_hold = COALESCE(on_hold, false) WHERE shopify_hold IS NULL;
             -- Every phone on an order (the order's own, shipping, billing, the customer's), last ten

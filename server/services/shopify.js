@@ -191,6 +191,16 @@ async function fetchAllOrders(updatedSince = null) {
             // Shopify's order tags ("magic, upi"), for the Shipping filters.
             tags: String(o.tags || '').split(',').map(t => t.trim()).filter(Boolean).join(', '),
             phones: orderPhones(o),
+            ship: (() => {
+                const a = o.shipping_address || o.billing_address || null;
+                if (!a) return null;
+                const t = (v) => String(v ?? '').replace(/\s+/g, ' ').trim() || null;
+                return {
+                    name: t(a.name || [a.first_name, a.last_name].filter(Boolean).join(' ')), phone: t(a.phone),
+                    address: t([a.address1, a.address2].filter(Boolean).join(', ')), city: t(a.city), state: t(a.province),
+                    pincode: String(a.zip || '').replace(/\D/g, '').slice(0, 6) || null,
+                };
+            })(),
             email: String(o.email || o.customer?.email || '').trim().toLowerCase() || null,
             line_items_json: JSON.stringify((o.line_items || []).map(li => ({
                 title: li.title,

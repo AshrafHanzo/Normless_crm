@@ -150,8 +150,9 @@ async function syncAll() {
         for (const item of orders) {
             item.line_items_json = mergeLineItems(item.line_items_json, storedItems.get(item.shopify_id));
             await db.query(`
-                INSERT INTO orders (shopify_id, order_number, customer_shopify_id, total_price, currency, financial_status, fulfillment_status, cancelled_at, line_items_json, created_at, phones, email, tags)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                INSERT INTO orders (shopify_id, order_number, customer_shopify_id, total_price, currency, financial_status, fulfillment_status, cancelled_at, line_items_json, created_at, phones, email, tags,
+                                    ship_name, ship_phone, ship_address, ship_city, ship_state, ship_pincode)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
                 ON CONFLICT(shopify_id) DO UPDATE SET
                     order_number = excluded.order_number,
                     customer_shopify_id = excluded.customer_shopify_id,
@@ -163,11 +164,18 @@ async function syncAll() {
                     line_items_json = excluded.line_items_json,
                     phones = COALESCE(excluded.phones, orders.phones),
                     email = COALESCE(excluded.email, orders.email),
-                    tags = excluded.tags
+                    tags = excluded.tags,
+                    ship_name = COALESCE(excluded.ship_name, orders.ship_name),
+                    ship_phone = COALESCE(excluded.ship_phone, orders.ship_phone),
+                    ship_address = COALESCE(excluded.ship_address, orders.ship_address),
+                    ship_city = COALESCE(excluded.ship_city, orders.ship_city),
+                    ship_state = COALESCE(excluded.ship_state, orders.ship_state),
+                    ship_pincode = COALESCE(excluded.ship_pincode, orders.ship_pincode)
             `, [
                 item.shopify_id, item.order_number, item.customer_shopify_id, item.total_price, item.currency,
                 item.financial_status, item.fulfillment_status, item.cancelled_at, item.line_items_json, item.created_at,
-                item.phones?.length ? item.phones : null, item.email || null, item.tags ?? null
+                item.phones?.length ? item.phones : null, item.email || null, item.tags ?? null,
+                item.ship?.name || null, item.ship?.phone || null, item.ship?.address || null, item.ship?.city || null, item.ship?.state || null, item.ship?.pincode || null
             ]);
         }
 

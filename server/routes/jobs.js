@@ -32,6 +32,7 @@ const RUNNERS = {
     ticket_review: { label: 'Run AI ticket review', run: (by) => require('../services/ticket-review').review({ by }) },
     chat_cleanup: { label: 'Close quiet WhatsApp chats', run: (by) => require('../services/nl-agent').closeQuiet({ limit: 100000, by }) },
     ticket_resolver: { label: 'Close shipped tickets now', run: (by) => require('../services/ticket-resolver').sweep({ by }) },
+    pincode_check: { label: 'Check Pending AWB pincodes', run: (by) => require('../services/shipping').checkPendingPincodes({ by }) },
 };
 
 router.get('/runnable', canView, (req, res) => res.json({ runnable: Object.entries(RUNNERS).map(([kind, r]) => ({ kind, label: r.label })) }));

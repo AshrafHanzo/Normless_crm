@@ -367,7 +367,8 @@ router.get('/pending', async (req, res) => {
             `SELECT o.order_number, o.shopify_id, o.total_price, o.financial_status, o.created_at, o.line_items_json, COALESCE(o.on_hold, false) AS on_hold, o.tags,
                     o.held_at, o.held_by, o.hold_reason, COALESCE(o.shopify_hold, false) AS shopify_hold,
                     COALESCE(NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer_name,
-                    COALESCE(ov.city, p.ship_city) AS ship_city, COALESCE(ov.pincode, p.ship_pincode) AS ship_pincode, p.packed_at, p.packed_by,
+                    COALESCE(ov.city, o.ship_city, p.ship_city) AS ship_city, COALESCE(ov.pincode, o.ship_pincode, p.ship_pincode) AS ship_pincode, p.packed_at, p.packed_by,
+                    (SELECT u.error FROM shipping_unserviceable u WHERE u.order_number = o.order_number AND u.resolved_at IS NULL) AS unserviceable,
                     ov.products_desc AS edited_products,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_at END AS edited_at,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_by END AS edited_by,
@@ -388,7 +389,7 @@ router.get('/pending', async (req, res) => {
                     held_at: r.held_at, held_by: r.held_by, hold_reason: r.hold_reason, shopify_hold: r.shopify_hold,
                     cod: String(r.financial_status || '').toLowerCase() === 'pending',
                     customer_name: r.customer_name || '', city: r.ship_city || '', pincode: r.ship_pincode || '',
-                    packed_at: r.packed_at, packed_by: r.packed_by, cancelled_awb: r.cancelled_awb,
+                    packed_at: r.packed_at, packed_by: r.packed_by, cancelled_awb: r.cancelled_awb, unserviceable: r.unserviceable || null,
                     edited_at: r.edited_at, edited_by: r.edited_by,
                     // Products changed in the shipment details (a new size) are what ships, so they show instead.
                     items: r.edited_products ? r.edited_products.split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(x => x.trim().replace(/\s+-\s+/, ' / ').replace(/\s+x1$/, '').replace(/\s+x(\d+)$/, ' ×$1')) : items.map(lineText).filter(Boolean),
@@ -611,6 +612,12 @@ router.post('/unserviceable/:num/resolve', manage, async (req, res) => {
     try { res.json({ ok: await shipping.resolveUnserviceable(req.params.num, req.body?.note, me(req)) }); }
     catch (err) { fail(res, err, 'update the order'); }
 });
+/** POST /unserviceable/check-pending — ask Delhivery about every Pending AWB pincode now (follow it on Jobs). */
+router.post('/unserviceable/check-pending', manage, async (req, res) => {
+    shipping.checkPendingPincodes({ by: me(req) }).catch(err => console.error('pincode check:', err.message));
+    res.json({ started: true });
+});
+
 router.get('/unserviceable/:num/check', async (req, res) => {
     try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
     catch (err) { fail(res, err, 'check the pincode'); }
