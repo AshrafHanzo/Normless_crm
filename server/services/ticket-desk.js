@@ -213,7 +213,10 @@ async function state(id, { light = false } = {}) {
         cancel, reship, address, qc_at: t.qc_at,
         stage: { waiting_for: t.waiting_for, ready_at: t.ready_at },
         return_parcel: returnParcel && { awb: returnParcel.awb, bucket: returnParcel.bucket, label: returnParcel.label, back: returnParcel.bucket === 'return_done' },
-        replacement: t.replacement_status ? { status: t.replacement_status, plan: t.replacement_json, qc_at: t.qc_at, qc_by: t.qc_by } : null,
+        replacement: t.replacement_status ? { status: t.replacement_status, plan: t.replacement_json, order: t.replacement_order, qc_at: t.qc_at, qc_by: t.qc_by } : null,
+        return_mode: t.return_mode || null,
+        return_refund: refundable != null || order ? { pct: RETURN_REFUND_PCT, amount: money(Math.min(money((Number(order?.total_price) || 0) * RETURN_REFUND_PCT / 100), refundable ?? Infinity)) } : null,
+        replacement_lines: light || !order ? null : await require('./replacement-order').replacementLines(order, [t.request, t.ops_note].filter(Boolean).join(' ')).catch(() => null),
         parcels,
     };
 }
@@ -268,13 +271,21 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
     return { refunded: value || 0, refund_id: refunded?.id || null, cancel: cancelled, ticket: after };
 }
 
-/* ── Return pickup, replacement held for QC ─────────────────────────────────────────────── */
+/* ── Return pickup: a replacement held until QC, or a 50% refund after QC ─────────────────── */
 
 const addressOf = (a = {}) => ({
     name: clean(a.name), phone: clean(a.phone), address: clean(a.address), city: clean(a.city), state: clean(a.state), pincode: clean(a.pincode),
 });
+// A return for a refund (the customer doesn't like it) refunds half the order value after QC.
+const RETURN_REFUND_PCT = 50;
 
-async function arrangeReturn(id, { pickup = {}, return_items = '', quantity = 1, value = 0, replacement = null } = {}, actor) {
+/**
+ * Book the return pickup. `mode` 'replace': the replacement is created at once as a Shopify order
+ * held until QC (`replacement.lines` = [{ variant_id, quantity, title, variant_title }]); if
+ * Shopify refuses, the replacement is kept on the ticket instead and made as a CRM parcel at QC.
+ * `mode` 'refund': nothing is sent; QC passed refunds RETURN_REFUND_PCT% of the order value.
+ */
+async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items = '', quantity = 1, value = 0, replacement = null } = {}, actor) {
     const t = await ticketOf(id);
     if (t.return_awb && !/^\s*$/.test(t.return_awb)) {
         const existing = (await db.query(`SELECT bucket FROM shipments WHERE awb = $1`, [clean(t.return_awb)])).rows[0];
@@ -282,55 +293,120 @@ async function arrangeReturn(id, { pickup = {}, return_items = '', quantity = 1,
     }
     const from = addressOf(pickup);
     if (!from.pincode || !from.address || !from.phone) throw fail('The pickup address needs a name, phone, address and pincode');
+    const refundMode = mode === 'refund';
+    const lines = refundMode ? [] : (replacement?.lines || []).filter(l => l?.variant_id && Number(l.quantity) > 0);
+    if (!refundMode && !lines.length && !clean(replacement?.items)) throw fail('Pick the replacement size');
+
     const shipping = require('./shipping');
     const made = await shipping.createManual({
         ...from, products: clean(return_items) || 'Apparel (return)', quantity: Math.max(1, parseInt(quantity, 10) || 1),
         value: Math.max(1, Number(value) || 1), payment_mode: 'Pickup', order_number: t.order_number, source_ref: `support:${t.id}`,
     }, { actor });
 
-    let plan = null;
-    if (replacement && clean(replacement.items)) {
-        const to = replacement.same_address === false ? addressOf(replacement) : from;
-        plan = { ...to, items: clean(replacement.items), quantity: Math.max(1, parseInt(replacement.quantity, 10) || 1), value: Math.max(1, Number(replacement.value) || Number(value) || 1) };
+    const warnings = [...(made.warnings || [])];
+    const fields = { return_awb: made.awb, return_mode: refundMode ? 'refund' : 'replace', action: 'Return Initiated', progress: 'In Progress', status: 'Open', changed_by: actor };
+    let what = '';
+    if (!refundMode) {
+        const to = replacement?.same_address === false ? addressOf(replacement) : from;
+        const words = lines.length ? lines.map(l => `${l.title}${l.variant_title ? ` - ${l.variant_title}` : ''} x${l.quantity}`).join(', ') : clean(replacement.items);
+        const original = (await db.query('SELECT order_number, customer_shopify_id, email FROM orders WHERE order_number = $1', [orderKey(t.order_number)])).rows[0];
+        let held = null;
+        if (lines.length) {
+            try {
+                held = await require('./replacement-order').createHeld({ ticketRef: ref(t.ref_no), returnAwb: made.awb, original, lines, address: to, actor });
+                if (held.hold_error) warnings.push(`Replacement order ${held.order_number} was made but Shopify didn't hold it (${held.hold_error}); it is held in the CRM instead`);
+            } catch (err) {
+                warnings.push(`${err.message}. The replacement is kept on the ticket and made as a parcel at QC instead.`);
+            }
+        }
+        if (held) {
+            Object.assign(fields, { replacement_order: held.order_number, replacement_order_id: held.shopify_id, replacement_status: 'waiting_qc',
+                replacement_json: JSON.stringify({ ...to, items: words, lines }) });
+            what = `; replacement order ${held.order_number} (${words}) on hold until QC`;
+        } else {
+            Object.assign(fields, { replacement_status: 'waiting_qc',
+                replacement_json: JSON.stringify({ ...to, items: words, quantity: lines.reduce((n, l) => n + Number(l.quantity), 0) || 1, value: Math.max(1, Number(value) || 1) }) });
+            what = `; replacement ${words} waits for QC`;
+        }
+    } else {
+        what = `; ${RETURN_REFUND_PCT}% refund after QC`;
     }
-    await note(t, `Return pickup booked with Delhivery: AWB ${made.awb} from ${from.city || from.pincode}.${plan ? ` Replacement (${plan.items}) is held until QC passes.` : ''}`, actor);
-    const after = await update(t, {
-        return_awb: made.awb, action: 'Return Initiated', progress: 'In Progress', status: 'Open', changed_by: actor,
-        ...(plan ? { replacement_json: JSON.stringify(plan), replacement_status: 'waiting_qc' } : {}),
-        ops_note: addNote(t, `${today()}: return pickup AWB ${made.awb}${plan ? `; replacement ${plan.items} waits for QC` : ''}.`),
-    }, `We've booked a pickup for your return (AWB ${made.awb}). Delhivery will collect it from you in the next few days.${plan ? ' Once it reaches us and passes our quality check (about 48 hours), we send your replacement.' : ' Once it reaches us and passes our quality check, we process your request.'}`);
-    return { awb: made.awb, label_url: made.label_url, tracking_url: made.tracking_url, warnings: made.warnings, held: !!plan, ticket: after };
+    await note(t, `Return pickup booked with Delhivery: AWB ${made.awb} from ${from.city || from.pincode}${what}.`, actor);
+    fields.ops_note = addNote(t, `${today()}: return pickup AWB ${made.awb}${what}.`);
+    const after = await update(t, fields,
+        `We've booked a pickup for your return (AWB ${made.awb}). Delhivery will collect it from you in the next few days. ${refundMode
+            ? `Once it reaches us and passes our quality check, we refund ${RETURN_REFUND_PCT}% of the order value to your original payment method.`
+            : 'Once it reaches us and passes our quality check (about 48 hours), we send your replacement.'}`, actor);
+    return { awb: made.awb, label_url: made.label_url, tracking_url: made.tracking_url, warnings, held: !refundMode, replacement_order: fields.replacement_order || null, ticket: after };
 }
 
-/** The returned piece passed QC: send the held replacement (or just record it for a refund). */
+/** What a return-for-refund pays back: half the order value, never more than is left to refund. */
+async function returnRefundAmount(t) {
+    const s = await state(t.id, { light: true });
+    const total = Number(s.order?.total) || 0;
+    const want = money(total * RETURN_REFUND_PCT / 100);
+    const left = s.money?.refundable;
+    return { amount: left != null ? Math.min(want, left) : want, basis: `${RETURN_REFUND_PCT}% of the order value ₹${total} (return after QC)`, has_payment: !!s.money?.has_payment, money_error: s.money_error };
+}
+
+/**
+ * The returned piece passed QC. A held replacement order is released to Pending AWB (or, for one
+ * kept on the ticket, its parcel is made); a return for a refund is refunded 50%.
+ */
 async function qcPassed(id, actor) {
     const t = await ticketOf(id);
     await db.query(`UPDATE support_tickets SET qc_at = CURRENT_TIMESTAMP, qc_by = $2 WHERE id = $1`, [t.id, actor]);
+
+    if (t.return_mode === 'refund') {
+        const r = await returnRefundAmount(t);
+        if (!r.has_payment || !(r.amount > 0)) {
+            await note(t, `Return QC passed. ${r.money_error ? `Couldn't read the payment (${r.money_error})` : 'No Razorpay payment on this order'}: refund ₹${r.amount} by hand.`, actor);
+            const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed; refund ₹${r.amount} by hand.`), ready_at: null, changed_by: actor },
+                'Your returned item reached us and passed our quality check. We are processing your refund now.', actor);
+            return { refunded: 0, by_hand: r.amount, ticket: after };
+        }
+        await note(t, 'Return QC passed.', actor);
+        const out = await refund(t.id, { amount: r.amount, kind: 'return', note: r.basis }, actor);
+        return { ...out, qc: true };
+    }
+
+    if (t.replacement_status === 'waiting_qc' && t.replacement_order_id) {
+        const rel = await require('./replacement-order').release(t.replacement_order_id);
+        await note(t, `QC passed. Replacement order ${t.replacement_order} released to Pending AWB${rel.still_held ? ' (it still has another hold in Shopify)' : ''}.`, actor);
+        const after = await update(t, {
+            replacement_status: 'released', action: 'Replacement Initiated', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, changed_by: actor,
+            ops_note: addNote(t, `${today()}: QC passed; replacement order ${t.replacement_order} released.`),
+        }, `Your returned item passed our quality check, and your replacement (order ${t.replacement_order}) is now being packed. You'll get the tracking link as soon as it ships.`, actor);
+        return { released: t.replacement_order, still_held: rel.still_held, ticket: after };
+    }
+
     if (t.replacement_status !== 'waiting_qc') {
         await note(t, 'Return QC passed.', actor);
         const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed.`), ready_at: null, changed_by: actor },
-            'Your returned item reached us and passed our quality check. We are processing your request now.');
+            'Your returned item reached us and passed our quality check. We are processing your request now.', actor);
         return { sent: false, ticket: after };
     }
+    // A replacement kept on the ticket (Shopify refused the order): make its parcel now.
     const plan = typeof t.replacement_json === 'string' ? JSON.parse(t.replacement_json) : t.replacement_json;
     const made = await require('./shipping').createManual({
         name: plan.name, phone: plan.phone, address: plan.address, city: plan.city, state: plan.state, pincode: plan.pincode,
-        products: plan.items, quantity: plan.quantity, value: plan.value, payment_mode: 'Prepaid',
+        products: plan.items, quantity: plan.quantity || 1, value: plan.value || 1, payment_mode: 'Prepaid',
         order_number: t.order_number, source_ref: `support:${t.id}`,
     }, { actor });
     await note(t, `QC passed. Replacement AWB ${made.awb} created (${plan.items}).`, actor);
     const after = await update(t, {
         forward_awb: made.awb, replacement_status: 'sent', action: 'Shipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, changed_by: actor,
         ops_note: addNote(t, `${today()}: QC passed; replacement AWB ${made.awb}.`),
-    }, `Your returned item passed our quality check, and your replacement (${plan.items}) is booked with Delhivery: AWB ${made.awb}. Track it here: ${made.tracking_url}`);
+    }, `Your returned item passed our quality check, and your replacement (${plan.items}) is booked with Delhivery: AWB ${made.awb}. Track it here: ${made.tracking_url}`, actor);
     return { sent: true, awb: made.awb, label_url: made.label_url, warnings: made.warnings, ticket: after };
 }
 
-/** Drop the held replacement (QC failed, or the customer changed their mind). */
+/** Drop the held replacement (QC failed, or the customer changed their mind); its order is cancelled. */
 async function dropReplacement(id, why, actor) {
     const t = await ticketOf(id);
     if (t.replacement_status !== 'waiting_qc') throw fail('No replacement is waiting on this ticket', 409);
-    await note(t, `Held replacement dropped${why ? `: ${clean(why)}` : ''}.`, actor);
+    if (t.replacement_order_id) await require('./replacement-order').cancel(t.replacement_order_id, `${ref(t.ref_no)}: ${clean(why) || 'replacement not needed'}`);
+    await note(t, `Held replacement dropped${t.replacement_order ? ` and order ${t.replacement_order} cancelled` : ''}${why ? `: ${clean(why)}` : ''}.`, actor);
     return { ticket: await update(t, { replacement_status: 'dropped', ready_at: null, changed_by: actor }) };
 }
 

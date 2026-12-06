@@ -8,7 +8,7 @@ const ACTIONS = [
   { key: 'order', label: 'Order' },
   { key: 'cancel', label: 'Cancel & refund' },
   { key: 'refund', label: 'Refund' },
-  { key: 'return', label: 'Return & replace' },
+  { key: 'return', label: 'Return' },
   { key: 'reship', label: 'Reship' },
   { key: 'track', label: 'Shipments' },
 ]
@@ -104,7 +104,8 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [items, setItems] = useState('')
   const [qty, setQty] = useState(1)
   const [value, setValue] = useState('')
-  const [replace, setReplace] = useState(true)
+  const [returnMode, setReturnMode] = useState(() => (/return & refund|refund/i.test(`${ticket?.nature || ''}`) && !/replacement/i.test(`${ticket?.nature || ''}`) ? 'refund' : 'replace'))
+  const [repLines, setRepLines] = useState([])
   const [repItems, setRepItems] = useState('')
   const [elsewhere, setElsewhere] = useState(false)
   const [repTo, setRepTo] = useState({})
@@ -123,6 +124,9 @@ export default function TicketDesk({ ticket, onSaved }) {
       setItems(x => x || r.address.products || '')
       setRepItems(x => x || r.address.products || '')
       setValue(x => x || String(r.address.value || ''))
+    }
+    if (r.replacement_lines?.lines) {
+      setRepLines(ls => ls.length ? ls : r.replacement_lines.lines.map(l => ({ ...l, include: true, variant_id: l.suggested_variant_id || l.current_variant_id || '' })))
     }
     if (r.reship?.from) { setPay(p => p || r.reship.from.payment_mode || 'Prepaid'); setCod(c => c || String(r.reship.from.cod_amount || '')) }
     else if (r.reship?.anyway) setPay(p => p || 'Prepaid')
@@ -278,26 +282,45 @@ export default function TicketDesk({ ticket, onSaved }) {
           <>
             <p className="packed-sub" style={sub}>
               Return pickup AWB <b className="ship-mono">{d.return_parcel.awb}</b>: <span className={`status-badge ${BUCKET_BADGE[d.return_parcel.bucket] || 'pending'}`}>{d.return_parcel.label}</span>
-              {d.replacement?.status === 'waiting_qc' && <> · replacement held: <b>{d.replacement.plan?.items}</b></>}
+              {d.return_mode === 'refund' && <> · refund {d.return_refund?.pct || 50}% after QC{d.return_refund ? ` (${money(d.return_refund.amount)})` : ''}</>}
+              {d.replacement?.status === 'waiting_qc' && <> · replacement {d.replacement.order ? <>order <b>{d.replacement.order}</b> on hold in Shipping</> : 'held on this ticket'}: <b>{d.replacement.plan?.items}</b></>}
+              {d.replacement?.status === 'released' && <> · replacement order <b>{d.replacement.order}</b> released to Pending AWB</>}
               {d.replacement?.status === 'sent' && ' · replacement sent'}
               {d.replacement?.status === 'dropped' && ' · replacement dropped'}
             </p>
-            {d.replacement?.status === 'waiting_qc' ? (
+            {d.return_mode === 'refund' && !d.refund_done && !d.qc_at && (
+              <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={ro}
+                onClick={() => act('qc-passed', {}, `${d.return_parcel.back ? '' : 'The return has not reached us yet by Delhivery\'s tracking. '}QC passed: refund ${money(d.return_refund?.amount)} (${d.return_refund?.pct || 50}% of the order value) through Razorpay and close the ticket?`,
+                  (r) => r.refunded ? `Refunded ${money(r.refunded)}. The customer is told.` : `QC recorded. Refund ${money(r.by_hand)} by hand: no Razorpay payment on this order.`)}>
+                {busy ? 'Working…' : `QC passed: refund ${money(d.return_refund?.amount)}`}</button>
+            )}
+            {d.replacement?.status === 'waiting_qc' && (
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                 <button type="button" className="btn btn-primary btn-sm" disabled={ro}
-                  onClick={() => act('qc-passed', {}, `${d.return_parcel.back ? '' : 'The return has not reached us yet by Delhivery\'s tracking. '}QC passed: create the replacement AWB for ${d.replacement.plan?.items} and tell the customer?`,
-                    (r) => `Replacement AWB ${r.awb} created. The customer is told.`)}>{busy ? 'Working…' : 'QC passed: send replacement'}</button>
+                  onClick={() => act('qc-passed', {}, `${d.return_parcel.back ? '' : 'The return has not reached us yet by Delhivery\'s tracking. '}QC passed: ${d.replacement.order ? `release replacement order ${d.replacement.order} to Pending AWB` : `create the replacement parcel for ${d.replacement.plan?.items}`} and tell the customer?`,
+                    (r) => r.released ? `Order ${r.released} released to Pending AWB. The customer is told.` : `Replacement AWB ${r.awb} created. The customer is told.`)}>
+                  {busy ? 'Working…' : d.replacement.order ? 'QC passed: release replacement' : 'QC passed: send replacement'}</button>
                 <button type="button" className="btn btn-secondary btn-sm" disabled={ro}
-                  onClick={() => act('drop-replacement', { note: window.prompt('Why? (QC failed, customer changed their mind…)') || '' }, null, () => 'Replacement dropped')}>Drop replacement</button>
+                  onClick={() => act('drop-replacement', { note: window.prompt('Why? (QC failed, customer changed their mind…)') || '' },
+                    d.replacement.order ? `Cancel replacement order ${d.replacement.order} in Shopify? Its stock goes back.` : null, () => 'Replacement dropped')}>Drop replacement</button>
               </div>
-            ) : !d.qc_at && (
+            )}
+            {d.return_mode !== 'refund' && d.replacement?.status !== 'waiting_qc' && !d.qc_at && (
               <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={ro}
                 onClick={() => act('qc-passed', {}, null, () => 'QC passed recorded. The customer is told.')}>QC passed</button>
             )}
           </>
         ) : (
           <>
-            <p className="packed-sub" style={sub}>Books a Delhivery pickup from the customer. A replacement is saved here and sent automatically when you press QC passed, because an AWB made now would be cancelled by Delhivery before the return arrives.</p>
+            <div className="chip-picker">
+              <button type="button" className={`chip ${returnMode === 'replace' ? 'chip-on' : ''}`} onClick={() => setReturnMode('replace')}>Return &amp; replace</button>
+              <button type="button" className={`chip ${returnMode === 'refund' ? 'chip-on' : ''}`} onClick={() => setReturnMode('refund')}>Return &amp; refund {d.return_refund?.pct || 50}%</button>
+            </div>
+            <p className="packed-sub" style={sub}>
+              {returnMode === 'replace'
+                ? 'Books a Delhivery pickup from the customer and creates the replacement as a Shopify order on hold, like the returns centre does. It sits under On hold in Shipping until you press QC passed, then goes to Pending AWB.'
+                : `Books a Delhivery pickup. Once the piece is back and passes QC, the customer is refunded ${d.return_refund?.pct || 50}% of the order value${d.return_refund ? ` (${money(d.return_refund.amount)})` : ''} through Razorpay.`}
+            </p>
             <div className="form-section" style={{ margin: 0 }}>Pick up from</div>
             <AddressFields v={pickup} set={setPickup} disabled={ro} />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px 120px', gap: 10 }}>
@@ -305,24 +328,46 @@ export default function TicketDesk({ ticket, onSaved }) {
               <Field label="Pieces" type="number" value={qty} onChange={setQty} disabled={ro} />
               <Field label="Value ₹" type="number" value={value} onChange={setValue} disabled={ro} />
             </div>
-            <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <input type="checkbox" checked={replace} disabled={ro} onChange={e => setReplace(e.target.checked)} /> Send a replacement after QC
-            </label>
-            {replace && (
+            {returnMode === 'replace' && (
               <>
-                <Field label="Replacement (product and size)" value={repItems} onChange={setRepItems} disabled={ro} />
+                <div className="form-section" style={{ margin: 0 }}>Replacement</div>
+                {d.replacement_lines?.wanted?.to && <p className="packed-sub" style={sub}>The customer asked for size <b>{d.replacement_lines.wanted.to}</b>{d.replacement_lines.wanted.from ? ` instead of ${d.replacement_lines.wanted.from}` : ''}; it is picked below. Check it.</p>}
+                {repLines.length ? repLines.map((l, k) => (
+                  <div key={k} style={{ display: 'grid', gridTemplateColumns: 'auto 1fr 220px 80px', gap: 10, alignItems: 'center' }}>
+                    <input type="checkbox" checked={l.include} disabled={ro} onChange={e => setRepLines(ls => ls.map((x, i) => i === k ? { ...x, include: e.target.checked } : x))} />
+                    <span style={{ fontSize: 13 }}><b>{l.title}</b> <span className="packed-sub" style={{ ...sub, display: 'inline' }}>ordered {l.variant || '—'}</span></span>
+                    <select className="input" value={l.variant_id || ''} disabled={ro || !l.include} onChange={e => setRepLines(ls => ls.map((x, i) => i === k ? { ...x, variant_id: e.target.value } : x))}>
+                      <option value="">Pick size</option>
+                      {(l.variants || []).map(v => <option key={v.id} value={v.id}>{v.title}{v.stock != null ? ` · ${v.stock} in stock` : ''}</option>)}
+                    </select>
+                    <input className="input" type="number" min="1" value={l.quantity} disabled={ro || !l.include} onChange={e => setRepLines(ls => ls.map((x, i) => i === k ? { ...x, quantity: e.target.value } : x))} />
+                  </div>
+                )) : <Field label="Replacement (product and size)" value={repItems} onChange={setRepItems} disabled={ro} />}
                 <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                   <input type="checkbox" checked={elsewhere} disabled={ro} onChange={e => setElsewhere(e.target.checked)} /> Send it to a different address
                 </label>
                 {elsewhere && <AddressFields v={repTo} set={setRepTo} disabled={ro} />}
               </>
             )}
-            <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={ro || !pickup.pincode || (replace && !repItems.trim())}
-              onClick={() => act('return', {
-                pickup, return_items: items, quantity: qty, value: Number(value) || 0,
-                replacement: replace ? { items: repItems, quantity: qty, value: Number(value) || 0, same_address: !elsewhere, ...(elsewhere ? repTo : {}) } : null,
-              }, `Book a Delhivery pickup from ${pickup.city || pickup.pincode}${replace ? ` and hold ${repItems} until QC` : ''}?`, (r) => `Pickup booked: AWB ${r.awb}${r.held ? '. Replacement held for QC' : ''}. The customer is told.`)}>
-              {busy ? 'Working…' : replace ? 'Book pickup & hold replacement' : 'Book return pickup'}</button>
+            {(() => {
+              const chosen = repLines.filter(l => l.include && l.variant_id && Number(l.quantity) > 0)
+              const words = chosen.map(l => `${l.title} - ${(l.variants || []).find(v => v.id === l.variant_id)?.title || ''} x${l.quantity}`).join(', ')
+              const ok = returnMode === 'refund' || (repLines.length ? chosen.length > 0 : repItems.trim())
+              return (
+                <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={ro || !pickup.pincode || !ok}
+                  onClick={() => act('return', {
+                    mode: returnMode, pickup, return_items: items, quantity: qty, value: Number(value) || 0,
+                    replacement: returnMode === 'replace' ? {
+                      lines: chosen.map(l => ({ variant_id: l.variant_id, quantity: Number(l.quantity), title: l.title, product_id: l.product_id, variant_title: (l.variants || []).find(v => v.id === l.variant_id)?.title || '' })),
+                      items: repLines.length ? words : repItems, same_address: !elsewhere, ...(elsewhere ? repTo : {}),
+                    } : null,
+                  }, returnMode === 'replace'
+                    ? `Book a Delhivery pickup from ${pickup.city || pickup.pincode} and create replacement order ${words || repItems} on hold until QC?`
+                    : `Book a Delhivery pickup from ${pickup.city || pickup.pincode}? After QC the customer gets ${money(d.return_refund?.amount)} back.`,
+                  (r) => r.replacement_order ? `Pickup ${r.awb} booked; replacement order ${r.replacement_order} on hold in Shipping. The customer is told.` : `Pickup booked: AWB ${r.awb}. The customer is told.`)}>
+                  {busy ? 'Working…' : returnMode === 'replace' ? 'Book pickup & create replacement order' : 'Book return pickup'}</button>
+              )
+            })()}
           </>
         )
       )}

@@ -2266,6 +2266,10 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_raised_by TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_reply TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_reply_at TIMESTAMPTZ;
+            -- Return & replace: the replacement as a Shopify order held until QC; return & refund: 50% after QC.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS return_mode TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS replacement_order TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS replacement_order_id TEXT;
             CREATE TABLE IF NOT EXISTS support_ticket_history (
                 id SERIAL PRIMARY KEY,
                 ticket_id INTEGER NOT NULL,
