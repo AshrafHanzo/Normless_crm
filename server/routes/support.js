@@ -130,7 +130,7 @@ const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, custo
                 customer_email, source, nature, reason, payment_status, request, status, progress, priority,
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
                 customer_message, customer_message_at, customer_message_by,
-                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify,
+                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify, replacement_status, qc_at,
                 TO_CHAR(raised_on,'YYYY-MM-DD') AS raised_on,
                 TO_CHAR(resolved_on,'YYYY-MM-DD') AS resolved_on,
                 created_by, created_at, updated_at, ${AGING} AS aging`;
@@ -464,6 +464,48 @@ router.post('/tickets/:id/cancel-order', canEdit, async (req, res) => {
         console.error('support cancel-order error:', err);
         res.status(500).json({ error: 'Could not cancel that order' });
     }
+});
+
+/* ── The ticket desk: act on the order from the ticket ─────────────────────────────────────── */
+const desk = () => require('../services/ticket-desk');
+const ownerOnly = (req, res, next) => (['owner', 'admin'].includes(req.user?.role) ? next()
+    : res.status(403).json({ error: 'Only owners and admins can do this from a ticket' }));
+const deskReply = (res, err, what) => {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error(`support desk ${what} error:`, err);
+    res.status(500).json({ error: `Could not ${what}` });
+};
+const withTicket = async (out) => {
+    if (out?.ticket) out.ticket = hydrate((await db.query(`SELECT ${FIELDS} FROM support_tickets WHERE id = $1`, [out.ticket.id])).rows[0]);
+    return out;
+};
+const actor = (req) => req.user?.username || null;
+const tid = (req) => parseInt(req.params.id, 10) || 0;
+
+/** GET /tickets/:id/desk — the order, its money and parcels, and which actions fit now. */
+router.get('/tickets/:id/desk', async (req, res) => {
+    try { res.json(await desk().state(tid(req))); } catch (err) { deskReply(res, err, 'read the order'); }
+});
+/** GET /tickets/:id/track?live=1 — the ticket's parcels with their scans. */
+router.get('/tickets/:id/track', async (req, res) => {
+    try { res.json(await desk().track(tid(req), { live: req.query.live === '1' })); } catch (err) { deskReply(res, err, 'track the parcels'); }
+});
+/** POST /tickets/:id/desk/refund { amount, kind, cancel_order, note } */
+router.post('/tickets/:id/desk/refund', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().refund(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'refund'); }
+});
+/** POST /tickets/:id/desk/return { pickup, return_items, quantity, value, replacement } */
+router.post('/tickets/:id/desk/return', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().arrangeReturn(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'book the return'); }
+});
+router.post('/tickets/:id/desk/qc-passed', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().qcPassed(tid(req), actor(req)))); } catch (err) { deskReply(res, err, 'send the replacement'); }
+});
+router.post('/tickets/:id/desk/drop-replacement', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().dropReplacement(tid(req), req.body?.note, actor(req)))); } catch (err) { deskReply(res, err, 'drop the replacement'); }
+});
+router.post('/tickets/:id/desk/reship', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().reship(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'reship'); }
 });
 
 /**

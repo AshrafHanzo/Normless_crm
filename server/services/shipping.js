@@ -946,7 +946,7 @@ async function packFor(facts, s) {
 function payloadFor(facts, choice, s, delhiveryOrder, pack) {
     const box = s.boxes.find(b => b.key === choice.box) || s.boxes.find(b => b.key === pack?.box) || s.boxes[0];
     const grams = Math.round(Number(choice.weight_g) || ((Number(box.pack_g) || 0) + (pack?.items_g ?? s.default_item_g)));
-    const mode = choice.payment_mode === 'Prepaid' || choice.payment_mode === 'COD' ? choice.payment_mode : facts.payment_mode;
+    const mode = ['Prepaid', 'COD', 'Pickup'].includes(choice.payment_mode) ? choice.payment_mode : facts.payment_mode;
     const cod = mode === 'COD' ? Number(choice.cod_amount ?? facts.cod_amount) || 0 : 0;
     const r = s.return_address || {};
     return {
@@ -1043,7 +1043,7 @@ async function releaseOrders(orderNumbers) {
 async function activeAwb(orderNumber, exceptId = null) {
     return (await db.query(
         `SELECT awb, created_via FROM shipments
-          WHERE order_number = $1 AND bucket <> 'cancelled' AND COALESCE(direction, 'forward') = 'forward'
+          WHERE order_number = $1 AND bucket NOT IN ('cancelled', 'rto_returned') AND COALESCE(direction, 'forward') = 'forward'
             AND ($2::int IS NULL OR id <> $2) ORDER BY id DESC LIMIT 1`, [orderNumber, exceptId])).rows[0] || null;
 }
 const alreadyHas = (a) => `already has AWB ${a.awb}${a.created_via === 'portal' ? ' (made in the Delhivery portal)' : ''}`;
@@ -1073,7 +1073,7 @@ async function refreshFromDelhivery(orderNumbers) {
 async function createMany(items, { actor, kind = 'create' } = {}) {
     const s = await getSettings();
     if (!s.pickup_location) throw Object.assign(new Error('Set the pickup location in Shipping settings first'), { status: 400 });
-    const jobId = await startJob(kind, kind === 'recreate' ? `Re-create auto-cancelled · ${items.length}` : `Get AWB · ${items.length} order${items.length > 1 ? 's' : ''}`, actor, items.length);
+    const jobId = await startJob(kind, kind === 'recreate' ? `Re-create auto-cancelled · ${items.length}` : kind === 'reship' ? `Reship ${items.map(i => i.order_number).join(', ')}` : `Get AWB · ${items.length} order${items.length > 1 ? 's' : ''}`, actor, items.length);
     const errors = [];
     const ready = [];
     try {
@@ -1236,7 +1236,8 @@ async function createManual(input = {}, { actor } = {}) {
         products_desc: clean(input.products).slice(0, 480) || 'Apparel',
         quantity: Math.max(1, parseInt(input.quantity, 10) || 1),
         total_amount: Math.max(0, Number(input.value) || 0),
-        payment_mode: input.payment_mode === 'COD' ? 'COD' : 'Prepaid',
+        // 'Pickup' is a return: Delhivery collects from this address and brings it to our pickup location.
+        payment_mode: ['COD', 'Pickup'].includes(input.payment_mode) ? input.payment_mode : 'Prepaid',
         lines: [],
     };
     facts.cod_amount = facts.payment_mode === 'COD' ? Math.max(0, Number(input.cod_amount) || 0) : 0;
@@ -1249,6 +1250,7 @@ async function createManual(input = {}, { actor } = {}) {
     try { pin = await dlv.pincode(facts.pin); } catch (err) { throw Object.assign(new Error(`Couldn't check the pincode with Delhivery (${err.message})`), { status: 502 }); }
     if (pin && !pin.serviceable) throw bad(`Delhivery doesn't deliver to ${facts.pin}`);
     if (pin && facts.payment_mode === 'COD' && !pin.cod) throw bad(`Delhivery has no COD at ${facts.pin}`);
+    if (pin && facts.payment_mode === 'Pickup' && pin.pickup === false) throw bad(`Delhivery doesn't do return pickups at ${facts.pin}`);
 
     // A parcel sent from a support ticket for an order is "<order>S" (13584S, then 13584S2…), so it
     // reads as that order's support parcel; anything else typed in is M1001, M1002…
@@ -1293,12 +1295,13 @@ async function createManual(input = {}, { actor } = {}) {
         `INSERT INTO shipments (awb, order_number, delhivery_order, created_via, source, source_ref, bucket, status_type, status,
                 payment_mode, cod_amount, total_amount, box, weight_g, length_cm, width_cm, height_cm, shipping_mode, products_desc,
                 consignee_name, consignee_phone, consignee_address, consignee_city, consignee_state, consignee_pincode,
-                pickup_location, manifested_at, created_by)
-         VALUES ($1,$2,$3,'crm','manual',$4,'waiting_pickup','UD','Manifested',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,CURRENT_TIMESTAMP,$22)
+                pickup_location, manifested_at, created_by, direction)
+         VALUES ($1,$2,$3,'crm','manual',$4,$23,'UD','Manifested',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,CURRENT_TIMESTAMP,$22,$24)
          RETURNING *`,
-        [awb, orderNumber, ref, sourceRef, p.mode, p.cod, facts.total_amount, p.box.key, p.grams,
+        [awb, orderNumber, ref, sourceRef, p.mode === 'Pickup' ? 'Return' : p.mode, p.cod, facts.total_amount, p.box.key, p.grams,
             p.payload.shipment_length, p.payload.shipment_width, p.payload.shipment_height, p.payload.shipping_mode, facts.products_desc,
-            facts.name, facts.phone, facts.add, facts.city, facts.state, facts.pin, s.pickup_location, actor || null])).rows[0];
+            facts.name, facts.phone, facts.add, facts.city, facts.state, facts.pin, s.pickup_location, actor || null,
+            p.mode === 'Pickup' ? 'return_pickup' : 'waiting_pickup', p.mode === 'Pickup' ? 'return' : 'forward'])).rows[0];
 
     let label = null;
     const warnings = [];
@@ -1315,7 +1318,8 @@ async function createManual(input = {}, { actor } = {}) {
 async function linkSource(row) {
     const [kind, id] = String(row.source_ref || '').split(':');
     if (kind === 'support') {
-        await db.query(`UPDATE support_tickets SET forward_awb = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [Number(id), row.awb]);
+        const col = row.direction === 'return' ? 'return_awb' : 'forward_awb';
+        await db.query(`UPDATE support_tickets SET ${col} = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [Number(id), row.awb]);
     } else if (kind === 'marketing') {
         await db.query(
             `UPDATE marketing_orders SET shipping_partner = 'Delhivery', awb = $2, tracking_link = $3,
@@ -1727,5 +1731,5 @@ module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable,
     getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
-    shopifyOrder, orderFacts, orderOf,
+    shopifyOrder, orderFacts, orderOf, applyTracking,
 };

@@ -17,7 +17,7 @@ export default function RefundApproval({ ticket, onSaved }) {
   const [busy, setBusy] = useState(false)
   if (!ticket?.refund_status) return null
   const canApprove = ['owner', 'admin'].includes(user?.role)
-  const what = ticket.refund_kind === 'exchange_fee' ? 'Exchange fee refund' : 'Cancellation refund'
+  const what = { exchange_fee: 'Exchange fee refund', cancel: 'Cancellation refund', return: 'Return refund', refund: 'Refund' }[ticket.refund_kind] || 'Refund'
 
   const decide = async (approve) => {
     if (approve && !window.confirm(`Send ${rs(amount)} back to the customer through Razorpay? This can't be undone.`)) return
@@ -53,7 +53,7 @@ export default function RefundApproval({ ticket, onSaved }) {
           {ticket.refund_status === 'withdrawn' && <span className="status-badge cancelled" title="The parcel shipped before anyone approved it, so it can no longer be cancelled">Withdrawn: order shipped</span>}
         </h3>
         <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
-          Worked out by the AI agent: {rs(ticket.refund_amount)} — {ticket.refund_basis || 'by our refund policy'}.
+          {ticket.refund_proposed_at ? 'Worked out by the AI agent' : 'Refunded from the ticket'}: {rs(ticket.refund_amount)} — {ticket.refund_basis || 'by our refund policy'}.
           {ticket.refund_payment_id ? ` Razorpay payment ${ticket.refund_payment_id}.` : ' No Razorpay payment found: refund it by hand.'}
         </p>
         {ticket.refund_status === 'done' && (
