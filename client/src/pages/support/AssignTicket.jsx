@@ -34,8 +34,8 @@ export default function AssignTicket({ ticket, canEdit, onSaved }) {
 
   const changed = who !== (ticket?.assigned_to || '')
   return (
-    <div className="form-row" style={{ alignItems: 'flex-end' }}>
-      <div className="input-group">
+    <div style={{ display: 'flex', alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
+      <div className="input-group" style={{ flex: '1 1 220px', maxWidth: 320, marginBottom: 0 }}>
         <label>With <span className="label-hint">who handles it</span></label>
         <select value={who} disabled={!canEdit || busy} onChange={e => setWho(e.target.value)}>
           <option value="">Nobody yet</option>
@@ -43,19 +43,19 @@ export default function AssignTicket({ ticket, canEdit, onSaved }) {
         </select>
       </div>
       {changed && (
-        <div className="input-group">
+        <div className="input-group" style={{ flex: '1 1 220px', marginBottom: 0 }}>
           <label>Note for them <span className="label-hint">optional</span></label>
           <input value={why} disabled={busy} placeholder="e.g. customer wants a call back" onChange={e => setWhy(e.target.value)} />
         </div>
       )}
       {canEdit && changed && (
-        <div className="input-group" style={{ flex: '0 0 auto' }}>
+        <div style={{ flex: '0 0 auto', paddingBottom: 2 }}>
           <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => move(who)}>
             {busy ? 'Moving…' : who ? `Move to ${short(who)}` : 'Unassign'}</button>
         </div>
       )}
       {canEdit && !changed && who !== user?.username && (
-        <div className="input-group" style={{ flex: '0 0 auto' }}>
+        <div style={{ flex: '0 0 auto', paddingBottom: 2 }}>
           <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => move(user?.username)}>Take it</button>
         </div>
       )}

@@ -4930,3 +4930,49 @@ p.wdb-sub { margin: 0; }
 .ship-mode-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
 .ship-mode-chip { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, var(--primary) 18%, transparent); color: var(--primary); }
 .ship-mode-pick { width: auto; font-size: 12px; padding: 3px 6px; height: auto; }
+
+/* ── Support ticket drawer: header with where it stands, then grouped cards ── */
+.tk-drawer .drawer-body { background: var(--bg-primary); gap: 16px; }
+.tk-header { align-items: flex-start; gap: 16px; }
+.tk-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.tk-title h2 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+.tk-title .tk-order { font-size: 15px; color: var(--text-secondary); font-weight: 600; }
+.tk-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.tk-meta { margin-top: 6px; font-size: 12.5px; color: var(--text-muted); }
+.tk-meta a { color: var(--primary); }
+.tk-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: var(--surface); border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; }
+.tk-pill::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .85; }
+.tk-pill.plain::before { display: none; }
+.tk-pill.open { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, var(--border)); }
+.tk-pill.progress { color: var(--primary); border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); }
+.tk-pill.done { color: var(--success); border-color: color-mix(in srgb, var(--success) 40%, var(--border)); }
+.tk-pill.cancelled, .tk-pill.top { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+.tk-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 18px 20px;
+  display: flex; flex-direction: column; gap: 14px; }
+.tk-card-head { display: flex; align-items: center; gap: 10px; }
+.tk-card-head h3 { margin: 0; font-size: 14px; font-weight: 700; }
+.tk-card-head .tk-card-sub { font-size: 12.5px; color: var(--text-muted); }
+.tk-card-head .tk-spacer { flex: 1; }
+.tk-card .form-row { margin: 0; }
+.tk-card .input-group { margin-bottom: 0; }
+.tk-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px 14px; }
+.tk-order-sum { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.tk-order-sum-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 14px; background: var(--bg-tertiary); font-size: 13px; }
+.tk-order-sum-head .tk-spacer { flex: 1; }
+.tk-line { display: flex; align-items: baseline; gap: 10px; padding: 9px 14px; font-size: 13px; border-top: 1px solid var(--border); }
+.tk-line .tk-line-name { flex: 1; min-width: 0; }
+.tk-line .tk-line-var { color: var(--text-muted); }
+.tk-line .tk-line-qty { color: var(--text-muted); }
+.tk-line .tk-line-price { min-width: 80px; text-align: right; font-variant-numeric: tabular-nums; }
+.tk-order-foot { display: flex; flex-direction: column; gap: 4px; padding: 10px 14px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--text-secondary); }
+.tk-timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.tk-timeline li { position: relative; padding: 0 0 14px 22px; font-size: 13px; }
+.tk-timeline li::before { content: ''; position: absolute; left: 5px; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--primary); }
+.tk-timeline li::after { content: ''; position: absolute; left: 8.5px; top: 16px; bottom: 0; width: 1px; background: var(--border); }
+.tk-timeline li:last-child::after { display: none; }
+.tk-timeline .tk-when { font-size: 12px; color: var(--text-muted); }
+.tk-timeline .tk-change { color: var(--text-secondary); }
+.tk-timeline .tk-old { color: var(--text-muted); text-decoration: line-through; }
+.tk-check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+.tk-check input { margin-top: 3px; }

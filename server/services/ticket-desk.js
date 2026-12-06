@@ -37,7 +37,8 @@ async function note(t, body, actor) {
 }
 
 /** Save fields on the ticket and tell the customer, the same way a team edit does. */
-async function update(t, fields, message) {
+async function update(t, fields, message, actor = null) {
+    if (actor && fields.changed_by === undefined) fields = { ...fields, changed_by: actor };
     const keys = Object.keys(fields);
     const sets = keys.map((k, i) => `${k} = $${i + 2}`);
     await db.query(`UPDATE support_tickets SET ${sets.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, ...keys.map(k => fields[k])]);
@@ -254,7 +255,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         action: cancel_order ? 'Cancelled' : 'Refunded', status: 'Closed', progress: 'Completed', ready_at: null,
         resolved_on: today(),
         ops_note: addNote(fresh, `${today()}: ${cancel_order ? 'Cancelled' : 'Refunded'}${value > 0 ? ` ₹${value} (Razorpay ${refunded.id})` : ''} by ${String(actor || '').split('@')[0]}.`),
-    }, `${what}${value > 0 ? ' It reaches the account in 5 to 7 business days.' : ''}`);
+    }, `${what}${value > 0 ? ' It reaches the account in 5 to 7 business days.' : ''}`, actor);
     return { refunded: value || 0, refund_id: refunded?.id || null, cancel: cancelled, ticket: after };
 }
 
@@ -285,7 +286,7 @@ async function arrangeReturn(id, { pickup = {}, return_items = '', quantity = 1,
     }
     await note(t, `Return pickup booked with Delhivery: AWB ${made.awb} from ${from.city || from.pincode}.${plan ? ` Replacement (${plan.items}) is held until QC passes.` : ''}`, actor);
     const after = await update(t, {
-        return_awb: made.awb, action: 'Return Initiated', progress: 'In Progress',
+        return_awb: made.awb, action: 'Return Initiated', progress: 'In Progress', status: 'Open', changed_by: actor,
         ...(plan ? { replacement_json: JSON.stringify(plan), replacement_status: 'waiting_qc' } : {}),
         ops_note: addNote(t, `${today()}: return pickup AWB ${made.awb}${plan ? `; replacement ${plan.items} waits for QC` : ''}.`),
     }, `We've booked a pickup for your return (AWB ${made.awb}). Delhivery will collect it from you in the next few days.${plan ? ' Once it reaches us and passes our quality check (about 48 hours), we send your replacement.' : ' Once it reaches us and passes our quality check, we process your request.'}`);
@@ -298,7 +299,7 @@ async function qcPassed(id, actor) {
     await db.query(`UPDATE support_tickets SET qc_at = CURRENT_TIMESTAMP, qc_by = $2 WHERE id = $1`, [t.id, actor]);
     if (t.replacement_status !== 'waiting_qc') {
         await note(t, 'Return QC passed.', actor);
-        const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed.`), ready_at: null },
+        const after = await update(t, { ops_note: addNote(t, `${today()}: QC passed.`), ready_at: null, changed_by: actor },
             'Your returned item reached us and passed our quality check. We are processing your request now.');
         return { sent: false, ticket: after };
     }
@@ -310,7 +311,7 @@ async function qcPassed(id, actor) {
     }, { actor });
     await note(t, `QC passed. Replacement AWB ${made.awb} created (${plan.items}).`, actor);
     const after = await update(t, {
-        forward_awb: made.awb, replacement_status: 'sent', action: 'Replacement Initiated', progress: 'In Progress', ready_at: null,
+        forward_awb: made.awb, replacement_status: 'sent', action: 'Shipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, changed_by: actor,
         ops_note: addNote(t, `${today()}: QC passed; replacement AWB ${made.awb}.`),
     }, `Your returned item passed our quality check, and your replacement (${plan.items}) is booked with Delhivery: AWB ${made.awb}. Track it here: ${made.tracking_url}`);
     return { sent: true, awb: made.awb, label_url: made.label_url, warnings: made.warnings, ticket: after };
@@ -321,7 +322,7 @@ async function dropReplacement(id, why, actor) {
     const t = await ticketOf(id);
     if (t.replacement_status !== 'waiting_qc') throw fail('No replacement is waiting on this ticket', 409);
     await note(t, `Held replacement dropped${why ? `: ${clean(why)}` : ''}.`, actor);
-    return { ticket: await update(t, { replacement_status: 'dropped', ready_at: null }) };
+    return { ticket: await update(t, { replacement_status: 'dropped', ready_at: null, changed_by: actor }) };
 }
 
 /* ── Reship once the parcel is back ─────────────────────────────────────────────────────── */
@@ -338,7 +339,7 @@ async function reship(id, { payment_mode, cod_amount } = {}, actor) {
     const awb = r.created[0].awb;
     await note(t, `Reshipped: new AWB ${awb} (the parcel ${s.reship.from.awb} came back to us).`, actor);
     const after = await update(t, {
-        forward_awb: awb, action: 'Reshipped', progress: 'In Progress', ready_at: null, waiting_for: null,
+        forward_awb: awb, action: 'Reshipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, waiting_for: null, changed_by: actor,
         ops_note: addNote(t, `${today()}: reshipped on AWB ${awb}.`),
     }, `We've shipped your order ${t.order_number} again with Delhivery: AWB ${awb}. Track it here: ${shipping.trackingUrl(awb)}`);
     return { awb, warnings: r.warnings, label: r.labels?.[0]?.url || null, ticket: after };
@@ -428,7 +429,7 @@ async function assign(id, to, why, actor) {
     const who = clean(to) || null;
     if (who && !(await team()).some(u => u.username === who)) throw fail('That person can\'t see support tickets');
     if ((t.assigned_to || null) === who) return { ticket: t };
-    await db.query(`UPDATE support_tickets SET assigned_to = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, who]);
+    await db.query(`UPDATE support_tickets SET assigned_to = $2, changed_by = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, who, actor]);
     const name = (u) => String(u || '').split('@')[0];
     await note(t, who ? `Moved to ${name(who)}${t.assigned_to ? ` from ${name(t.assigned_to)}` : ''} by ${name(actor)}${why ? `: ${clean(why)}` : ''}.` : `Unassigned by ${name(actor)}.`, actor);
     if (who) {

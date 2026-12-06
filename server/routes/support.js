@@ -47,6 +47,14 @@ const ACTIONS = [
     'Return Initiated', 'Replacement Initiated', 'Reshipped', 'Size Updated', 'Address Changed',
     'Shipped', 'Refunded', 'Manual return required', 'Cancelled',
 ];
+// What an action means for where the ticket stands, so nobody has to set the status by hand:
+// starting a return or replacement is work in progress; a refund, a reship or a shipped
+// replacement finishes it (owner's rule, 7 Dec 2026).
+const ACTION_STAGE = {
+    'Return Initiated': 'In Progress', 'Replacement Initiated': 'In Progress', 'Manual return required': 'In Progress',
+    'Reshipped': 'Completed', 'Shipped': 'Completed', 'Refunded': 'Completed', 'Size Updated': 'Completed',
+    'Address Changed': 'Completed', 'Cancelled': 'Completed',
+};
 
 /** Everyone who can open the page; the write gate is separate. */
 router.use(async (req, res, next) => {
@@ -263,13 +271,20 @@ router.get('/order/:number', async (req, res) => {
                 fulfillment_status: o.cancelled_at ? 'CANCELLED' : o.on_hold ? 'ON HOLD' : o.fulfillment_status,
                 hold: o.on_hold ? { by_team: !!o.held_at, held_at: o.held_at, held_by: o.held_by, reason: o.hold_reason, shopify: o.shopify_hold } : null,
                 created_at: o.created_at,
-                items: safeJson(o.line_items_json, []).map(i => ({ title: i.title, variant: i.variant, quantity: i.quantity })),
+                items: safeJson(o.line_items_json, []).map(i => ({ title: i.title, variant: i.variant, quantity: i.quantity, price: Number(i.price) || 0 })),
+                cancelled: !!o.cancelled_at,
             } : {
                 order_number: orderNumber,
                 customer_name: packed.customer_name, customer_phone: packed.customer_phone,
                 customer_email: packed.customer_email, items: [],
             },
             dispatch: packed,
+            // The order's latest parcel to the customer, from the CRM's Delhivery tracking.
+            parcel: (await db.query(
+                `SELECT awb, bucket, status, payment_mode, cod_amount, consignee_name, consignee_phone, consignee_address, consignee_city,
+                        consignee_state, consignee_pincode, delivered_at, COALESCE(manifested_at, created_at) AS made_at
+                   FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
+                  ORDER BY (bucket = 'cancelled'), COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [orderNumber])).rows[0] || null,
             // Everything this customer has asked for before — the context that makes a third
             // replacement request read differently from a first.
             history: (await db.query(
@@ -279,6 +294,33 @@ router.get('/order/:number', async (req, res) => {
     } catch (err) {
         console.error('support order lookup error:', err);
         res.status(500).json({ error: 'Could not read that order' });
+    }
+});
+
+/**
+ * GET /tickets/:id/history — what happened to the ticket, newest first: raised, every change of
+ * stage, action, owner or parcel (from support_ticket_history, written by a trigger whoever made
+ * the change), and the customer messages sent.
+ */
+router.get('/tickets/:id/history', async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10) || 0;
+        const t = (await db.query('SELECT id, ref_no, created_at, created_by, source, nature, reason FROM support_tickets WHERE id = $1', [id])).rows[0];
+        if (!t) return res.status(404).json({ error: 'That ticket is gone' });
+        const changes = (await db.query(
+            `SELECT field, old_value, new_value, changed_by, changed_at FROM support_ticket_history WHERE ticket_id = $1 ORDER BY changed_at, id`, [id])).rows;
+        // One entry per save: the changes made together by the same person.
+        const events = [];
+        for (const c of changes) {
+            const last = events[events.length - 1];
+            if (last && last.by === (c.changed_by || null) && Math.abs(new Date(c.changed_at) - new Date(last.at)) < 5000) last.changes.push(c);
+            else events.push({ kind: 'change', at: c.changed_at, by: c.changed_by || null, changes: [c] });
+        }
+        events.push({ kind: 'raised', at: t.created_at, by: t.created_by, text: [t.source, t.nature, t.reason].filter(Boolean).join(' · ') });
+        res.json({ events: events.sort((a, b) => new Date(b.at) - new Date(a.at)) });
+    } catch (err) {
+        console.error('support history error:', err);
+        res.status(500).json({ error: 'Could not read the history' });
     }
 });
 
@@ -402,9 +444,16 @@ router.patch('/tickets/:id', canEdit, async (req, res) => {
         for (const [col, clean] of Object.entries(WRITABLE)) {
             if (req.body[col] !== undefined) patch[col] = clean(req.body[col]);
         }
+        // A new action sets the stage (unless the same save also changed the stage by hand).
+        if (patch.action && patch.action !== before.action && ACTION_STAGE[patch.action]
+            && (patch.progress === undefined || patch.progress === before.progress)
+            && (patch.status === undefined || patch.status === before.status)) {
+            patch.progress = ACTION_STAGE[patch.action];
+            patch.status = patch.progress === 'Completed' ? 'Closed' : 'Open';
+        }
         // Marking the work Completed closes the ticket — that is what finishing it means, and
         // the Closed tab is where anyone then looks for it.
-        if (patch.progress === 'Completed' && before.progress !== 'Completed' && patch.status === undefined) {
+        if (patch.progress === 'Completed' && before.progress !== 'Completed' && (patch.status === undefined || patch.status === before.status)) {
             patch.status = 'Closed';
         }
         if (['Closed', 'Cancelled'].includes(patch.status) && !['Closed', 'Cancelled'].includes(before.status) && patch.resolved_on === undefined && !before.resolved_on) {
@@ -415,6 +464,7 @@ router.patch('/tickets/:id', canEdit, async (req, res) => {
         }
         if (!Object.keys(patch).length) return res.status(400).json({ error: 'Nothing to change' });
 
+        patch.changed_by = req.user?.username || null;   // for the ticket's history
         const cols = Object.keys(patch);
         await db.query(
             `UPDATE support_tickets SET ${cols.map((c, i) => `${c} = $${i + 2}`).join(', ')}, updated_at = CURRENT_TIMESTAMP

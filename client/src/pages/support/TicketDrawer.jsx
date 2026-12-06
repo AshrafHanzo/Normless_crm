@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { Link } from 'react-router-dom'
 import { useApi, useAuth } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
@@ -13,9 +14,22 @@ import ProofForCustomer from './ProofForCustomer'
 import RefundApproval from './RefundApproval'
 import TicketDesk from './TicketDesk'
 import AssignTicket from './AssignTicket'
+import TicketHistory from './TicketHistory'
 import { BUCKET_BADGE } from '../shipping/common'
 
 const today = () => new Date().toLocaleDateString('en-CA')
+const cap = (v) => String(v || '').toLowerCase().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase())
+const rupees = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+const BUCKET_LABEL = {
+  waiting_pickup: 'Waiting for pickup', in_transit: 'In transit', out_for_delivery: 'Out for delivery', ndr: 'Delivery failed',
+  delivered: 'Delivered', rto_transit: 'Coming back to us', rto_returned: 'Back with us', cancelled: 'Cancelled', lost: 'Lost',
+}
+// What an action means for where the ticket stands (the server applies the same rule).
+const ACTION_STAGE = {
+  'Return Initiated': 'In Progress', 'Replacement Initiated': 'In Progress', 'Manual return required': 'In Progress',
+  'Reshipped': 'Completed', 'Shipped': 'Completed', 'Refunded': 'Completed', 'Size Updated': 'Completed',
+  'Address Changed': 'Completed', 'Cancelled': 'Completed',
+}
 const day = (v) => (v ? new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' }) : '—')
 
 /**
@@ -301,6 +315,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
     if (isNew && res.notified?.status === 'sent') toast.success('The customer was sent the ticket number on WhatsApp')
     else if (isNew && ['failed', 'skipped'].includes(res.notified?.status)) toast.error(`The customer wasn’t messaged: ${res.notified.error}`)
     guard.reset(asForm(res.ticket))
+    setVersion(v => v + 1)
     // A new ticket is finished with: it goes back to the list, where it can now be seen. An edit
     // stays open, because the next thing anyone does with it is usually the next field.
     onSaved(res.ticket, isNew)
@@ -311,20 +326,59 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
     ...(list || []).map(v => <option key={v} value={v}>{v}</option>),
   ]
   const ro = !canEdit
+  const [version, setVersion] = useState(0)
+  // An action taken from a panel (refund, reship, return, assign) saves on the server; the form
+  // takes the new stage and AWBs so a later Save can't put the old ones back.
+  const saved = (t) => {
+    setVersion(v => v + 1)
+    if (t) {
+      const fresh = asForm(t)
+      const picked = Object.fromEntries(['status', 'progress', 'action', 'forward_awb', 'return_awb', 'resolved_on', 'payment_status'].map(k => [k, fresh[k]]))
+      const next = { ...form, ...picked }
+      setForm(next)
+      if (!guard.dirty) guard.reset(next)
+    }
+    onSaved?.(t)
+  }
+  const finished = ['Closed', 'Cancelled'].includes(form.status)
+  const stagePill = form.status === 'Cancelled' ? { cls: 'cancelled', label: 'Cancelled' }
+    : form.status === 'Closed' ? { cls: 'done', label: 'Closed' }
+      : form.progress === 'In Progress' ? { cls: 'progress', label: 'In progress' }
+        : { cls: 'open', label: 'Pending' }
+  const stageFor = (action) => {
+    const stage = ACTION_STAGE[action]
+    if (!stage) return { action }
+    return stage === 'Completed'
+      ? { action, progress: 'Completed', status: 'Closed', resolved_on: form.resolved_on || today() }
+      : { action, progress: stage, status: 'Open', resolved_on: '' }
+  }
 
   return (
     <div className="drawer-overlay" onClick={guard.requestClose}>
-      <div className="drawer drawer-wide" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">
-        <div className="drawer-header">
-          <div>
-            <h2>{isNew ? 'New support ticket' : `${refOf(ticket)}${ticket.order_number ? ` · ${ticket.order_number}` : ''}`}</h2>
+      <div className="drawer drawer-wide tk-drawer" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true">
+        <div className="drawer-header tk-header">
+          <div style={{ minWidth: 0 }}>
+            <div className="tk-title">
+              <h2>{isNew ? 'New support ticket' : refOf(ticket)}</h2>
+              {!isNew && ticket.order_number && <span className="tk-order">{ticket.order_number}</span>}
+            </div>
             {!isNew && (
-              <div className="packed-sub">
-                Raised {day(ticket.raised_on)} · {ticket.aging} day{ticket.aging === 1 ? '' : 's'}
-                {ticket.status === 'Closed' ? ` · closed ${day(ticket.resolved_on)}` : ticket.status === 'Cancelled' ? ` · cancelled ${day(ticket.resolved_on)}` : ' open'}
-                {ticket.created_by ? ` · by ${String(ticket.created_by).split('@')[0]}` : ''}
-                {ticket.wa_conversation_id && <> · <a href={`/whatsapp?c=${ticket.wa_conversation_id}`}>Open the WhatsApp chat</a></>}
-              </div>
+              <>
+                <div className="tk-badges">
+                  <span className={`tk-pill ${stagePill.cls}`}>{stagePill.label}</span>
+                  {form.priority === 'Top' && !finished && <span className="tk-pill top">Top priority</span>}
+                  {!finished && ticket.ready_at && <span className="tk-pill done">{ticket.waiting_for === 'rto' ? 'RTO back: act now' : 'Return received: act now'}</span>}
+                  {!finished && !ticket.ready_at && ticket.waiting_for && <span className="tk-pill progress">{ticket.waiting_for === 'rto' ? 'Waiting for the RTO' : 'Waiting for the return'}</span>}
+                  {form.action && <span className="tk-pill plain">{form.action}</span>}
+                  {ticket.assigned_to && <span className="tk-pill plain">With {String(ticket.assigned_to).split('@')[0]}</span>}
+                </div>
+                <div className="tk-meta">
+                  {[form.source, form.nature, form.reason].filter(Boolean).join(' · ')}
+                  {' · '}Raised {day(ticket.raised_on)}{ticket.created_by ? ` by ${String(ticket.created_by) === 'ai-agent' ? 'the AI agent' : String(ticket.created_by).split('@')[0]}` : ''}
+                  {' · '}{finished ? `${ticket.status === 'Cancelled' ? 'cancelled' : 'closed'} ${day(ticket.resolved_on)}` : `${ticket.aging} day${ticket.aging === 1 ? '' : 's'} open`}
+                  {ticket.wa_conversation_id && <> · <a href={`/whatsapp?c=${ticket.wa_conversation_id}`}>WhatsApp chat</a></>}
+                </div>
+              </>
             )}
           </div>
           <button type="button" className="btn-icon" onClick={guard.requestClose}><Icon name="close" size={16} /></button>
@@ -332,189 +386,228 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
 
         <div className="drawer-body">
           <form id="support-ticket-form" className="support-form" onSubmit={save}>
-            <div className="form-section" style={{ marginTop: 0 }}>The order</div>
-            <div className="form-row">
-              <div className="input-group">
-                <label>Order number</label>
-                <div className="manual-lookup-form">
-                  <input className="input" value={form.order_number} disabled={ro} placeholder="#11484"
-                    onChange={e => setF({ order_number: e.target.value })}
-                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); pull() } }} />
-                  <button type="button" className="mini-btn" disabled={looking} onClick={() => pull()}>
-                    {looking ? 'Looking…' : 'Pull details'}
-                  </button>
-                </div>
-              </div>
-              <div className="input-group">
-                <label>Raised on</label>
-                <input type="date" value={form.raised_on} disabled={ro} onChange={e => setF({ raised_on: e.target.value })} />
-              </div>
-            </div>
-
-            {lookup?.order && (
-              <div className="support-order-card">
-                <div className="support-order-head">
-                  <b>{lookup.order.order_number}</b>
-                  {lookup.order.fulfillment_status && <span className="status-badge pending">{lookup.order.fulfillment_status}</span>}
-                  {lookup.dispatch?.awb && <span className="packed-awb">AWB {lookup.dispatch.awb}</span>}
-                </div>
-                <div className="packed-sub">
-                  {(lookup.order.items || []).map(i => `${i.title}${i.variant ? ` (${i.variant})` : ''} ×${i.quantity}`).join(', ') || 'No items recorded'}
-                </div>
-                {lookup.order.hold ? (
-                  <div className="support-hold">
-                    <span className="status-badge on-hold">{lookup.order.hold.by_team ? 'On hold' : 'On hold in Shopify'}</span>
-                    <span className="packed-sub" style={{ margin: 0 }}>{lookup.order.hold.reason || ''}{lookup.order.hold.held_by ? ` · ${String(lookup.order.hold.held_by).split('@')[0]}` : ''}</span>
-                    {canHold && lookup.order.hold.by_team && <button type="button" className="mini-btn" disabled={holdBusy} onClick={() => holdOrder(false)}>Release</button>}
+            {/* ── Customer and order ── */}
+            <section className="tk-card">
+              <div className="tk-card-head"><h3>Customer &amp; order</h3></div>
+              <div className="tk-grid">
+                <div className="input-group">
+                  <label>Order number</label>
+                  <div className="manual-lookup-form">
+                    <input className="input" value={form.order_number} disabled={ro} placeholder="#11484"
+                      onChange={e => setF({ order_number: e.target.value })}
+                      onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); pull() } }} />
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={looking} onClick={() => pull()}>
+                      {looking ? 'Looking…' : 'Pull details'}
+                    </button>
                   </div>
-                ) : canHold && !isNew && !['CANCELLED', 'FULFILLED'].includes(String(lookup.order.fulfillment_status || '').toUpperCase()) && (
-                  <div className="support-hold">
-                    <button type="button" className="mini-btn" disabled={holdBusy} onClick={() => holdOrder(true)}><Icon name="clock" size={13} /> Hold this order</button>
-                    <span className="packed-sub" style={{ margin: 0 }}>Stops it getting an AWB or being packed until released.</span>
-                  </div>
-                )}
-                {lookup.history?.filter(h => h.id !== ticket?.id).length > 0 && (
-                  <div className="support-order-prior">
-                    {lookup.history.filter(h => h.id !== ticket?.id).length} earlier ticket(s) on this order:{' '}
-                    {lookup.history.filter(h => h.id !== ticket?.id)
-                      .map(h => [refOf(h), h.nature, `(${h.status})`].filter(Boolean).join(' ')).join(' · ')}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="form-row">
-              <div className="input-group">
-                <label>Customer</label>
-                <input value={form.customer_name} disabled={ro} placeholder="Name"
-                  onChange={e => setF({ customer_name: e.target.value })} />
-              </div>
-              <div className="input-group">
-                <label>Phone</label>
-                <input value={form.customer_phone} disabled={ro} onChange={e => setF({ customer_phone: e.target.value })} />
-              </div>
-              <div className="input-group">
-                <label>Email</label>
-                <input value={form.customer_email} disabled={ro} onChange={e => setF({ customer_email: e.target.value })} />
-              </div>
-            </div>
-
-            <div className="form-section">The request</div>
-            <div className="form-row">
-              <div className="input-group">
-                <label>Came in on</label>
-                <select value={form.source} disabled={ro} onChange={e => setF({ source: e.target.value })}>
-                  {opt(options.sources, 'Where from?')}
-                </select>
-              </div>
-              <div className="input-group">
-                <label>What they want *</label>
-                <select value={form.nature} disabled={ro} onChange={e => setF({ nature: e.target.value })}>
-                  {opt(options.natures, 'Pick one')}
-                </select>
-              </div>
-              <div className="input-group">
-                <label>Why</label>
-                <select value={form.reason} disabled={ro} onChange={e => setF({ reason: e.target.value })}>
-                  {opt(options.reasons, 'Pick one')}
-                </select>
-              </div>
-            </div>
-            <div className="input-group">
-              <label>In their words <span className="label-hint">what was asked for</span></label>
-              <AutoTextarea value={form.request} disabled={ro} minRows={2}
-                placeholder="Needs L instead of M — wrong size delivered"
-                onChange={e => setF({ request: e.target.value })} />
-            </div>
-
-            {/* The proof. Most of these requests are an argument about a physical thing, and the
-                photograph the customer sent is the thing itself — it belongs on the ticket, not in
-                somebody's phone. */}
-            {(canEdit || thumbs.length > 0) && (
-              <ImageUploadGrid
-                icon="📷" label="Proof photos" max={MAX_IMAGES} thumbs={thumbs} busy={uploading}
-                onUpload={canEdit ? pickImages : undefined}
-                onView={(i) => setViewing(i)}
-              />
-            )}
-
-            {/* Whatever the page that opened this adds — the WhatsApp inbox puts the chat's photos here. */}
-            {children}
-
-            <div className="form-section">What we did</div>
-            <div className="form-row">
-              <div className="input-group">
-                <label>Action taken</label>
-                <select value={form.action} disabled={ro} onChange={e => setF({ action: e.target.value })}>
-                  {opt(options.actions, 'Nothing yet')}
-                </select>
-              </div>
-              <div className="input-group">
-                {/* Replacements and reships are often charged for. Whether that money arrived is
-                    the thing that decides if the parcel may leave. */}
-                <label>Replacement paid <span className="label-hint">if charged</span></label>
-                <select value={form.payment_status} disabled={ro} onChange={e => setF({ payment_status: e.target.value })}>
-                  {opt(options.payments, 'Not applicable')}
-                </select>
-              </div>
-            </div>
-            <div className="form-row">
-              <AwbField label="Forward AWB" hint="parcel going out" value={form.forward_awb} disabled={ro}
-                link={trackingFor(form.forward_awb, lookup?.dispatch)} status={shipping?.forward}
-                onUseNew={(awb) => setF({ forward_awb: awb })}
-                onChange={e => setF({ forward_awb: e.target.value })} />
-              <AwbField label="Return AWB" hint="parcel coming back" value={form.return_awb} disabled={ro}
-                link={trackingFor(form.return_awb, null)} status={shipping?.return}
-                onChange={e => setF({ return_awb: e.target.value })} />
-            </div>
-            {canEdit && !isNew && (
-              <section className="ship-card" style={{ margin: 0 }}>
-                <div><h3 style={{ fontSize: 14, margin: 0 }}>Message to customer</h3>
-                  <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
-                    Write the update in plain words. It reaches the customer professionally worded, with the ticket number:
-                    on WhatsApp{ticket?.email_thread_id ? ' and by email' : ''}.
-                  </p></div>
-                <textarea className="input" rows={3} value={msg} maxLength={1000} disabled={msgBusy}
-                  placeholder="e.g. replacement hoodie packed, goes out with tomorrow's pickup"
-                  onChange={e => setMsg(e.target.value)} />
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-primary btn-sm" disabled={msgBusy || msg.trim().length < 3} onClick={sendMsg}>
-                    {msgBusy ? 'Sending…' : 'Send to customer'}</button>
-                  {lastMsg && <span className="packed-sub" style={{ margin: 0 }}>Last sent {new Date(lastMsg.at).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit' })}{lastMsg.by ? ` by ${String(lastMsg.by).split('@')[0]}` : ''}: “{lastMsg.text}”</span>}
                 </div>
-              </section>
-            )}
-            {!isNew && form.order_number && <TicketDesk key={ticket.id} ticket={ticket} onSaved={onSaved} />}
-            {canEdit && !isNew && <RefundApproval ticket={ticket} onSaved={onSaved} />}
-            {canEdit && !isNew && <ProofForCustomer ticket={ticket} />}
-            {(canShip || canEdit) && !isNew && form.order_number && (
-              <section className="ship-card" style={{ margin: 0 }}>
-                <div className="ship-card-head">
-                  <div><h3 style={{ fontSize: 14 }}>Customer wants to change the delivery</h3>
+                <div className="input-group">
+                  <label>Customer</label>
+                  <input value={form.customer_name} disabled={ro} placeholder="Name" onChange={e => setF({ customer_name: e.target.value })} />
+                </div>
+                <div className="input-group">
+                  <label>Phone</label>
+                  <input value={form.customer_phone} disabled={ro} onChange={e => setF({ customer_phone: e.target.value })} />
+                </div>
+                <div className="input-group">
+                  <label>Email</label>
+                  <input value={form.customer_email} disabled={ro} onChange={e => setF({ customer_email: e.target.value })} />
+                </div>
+              </div>
+
+              {lookup?.order && (
+                <div className="tk-order-sum">
+                  <div className="tk-order-sum-head">
+                    <b>{lookup.order.order_number}</b>
+                    {lookup.order.created_at && <span className="packed-sub" style={{ margin: 0 }}>placed {day(lookup.order.created_at)}</span>}
+                    {lookup.order.financial_status && <span className={`status-badge ${/PAID/i.test(lookup.order.financial_status) ? 'fulfilled' : 'pending'}`}>{cap(lookup.order.financial_status)}</span>}
+                    {lookup.order.fulfillment_status && <span className={`status-badge ${/CANCEL/i.test(lookup.order.fulfillment_status) ? 'cancelled' : /HOLD/i.test(lookup.order.fulfillment_status) ? 'on-hold' : /^FULFILLED/i.test(lookup.order.fulfillment_status) ? 'fulfilled' : 'pending'}`}>{cap(lookup.order.fulfillment_status)}</span>}
+                    <span className="tk-spacer" />
+                    {lookup.order.total_price != null && <b>{rupees(lookup.order.total_price)}</b>}
+                  </div>
+                  {(lookup.order.items || []).length ? lookup.order.items.map((i, k) => (
+                    <div className="tk-line" key={k}>
+                      <span className="tk-line-name"><b>{i.title}</b>{i.variant ? <span className="tk-line-var"> · {i.variant}</span> : null}</span>
+                      <span className="tk-line-qty">× {i.quantity}</span>
+                      {i.price ? <span className="tk-line-price">{rupees(i.price)}</span> : null}
+                    </div>
+                  )) : <div className="tk-line"><span className="packed-sub" style={{ margin: 0 }}>No items recorded</span></div>}
+                  <div className="tk-order-foot">
+                    {lookup.parcel ? (
+                      <span>
+                        Parcel <b className="ship-mono">{lookup.parcel.awb}</b>{' '}
+                        <span className={`status-badge ${BUCKET_BADGE[lookup.parcel.bucket] || 'pending'}`}>{BUCKET_LABEL[lookup.parcel.bucket] || lookup.parcel.status || lookup.parcel.bucket}</span>
+                        {lookup.parcel.payment_mode ? ` · ${lookup.parcel.payment_mode}${Number(lookup.parcel.cod_amount) > 0 ? ` ${rupees(lookup.parcel.cod_amount)}` : ''}` : ''}
+                        {' · '}<a href={trackingFor(lookup.parcel.awb)} target="_blank" rel="noreferrer">Track ↗</a>
+                      </span>
+                    ) : lookup.dispatch?.awb ? <span>Parcel <b className="ship-mono">{lookup.dispatch.awb}</b></span> : <span>No AWB yet</span>}
+                    {lookup.parcel?.consignee_address && (
+                      <span>Deliver to <b>{lookup.parcel.consignee_name}</b>{lookup.parcel.consignee_phone ? `, ${lookup.parcel.consignee_phone}` : ''} · {[lookup.parcel.consignee_address, lookup.parcel.consignee_city, lookup.parcel.consignee_state, lookup.parcel.consignee_pincode].filter(Boolean).join(', ')}</span>
+                    )}
+                    {!lookup.parcel?.consignee_address && (lookup.parcel?.consignee_city || lookup.dispatch?.ship_city) && (
+                      <span>Deliver to {[lookup.parcel?.consignee_city || lookup.dispatch?.ship_city, lookup.parcel?.consignee_state || lookup.dispatch?.ship_state, lookup.parcel?.consignee_pincode].filter(Boolean).join(', ')}</span>
+                    )}
+                    {lookup.order.hold ? (
+                      <div className="support-hold" style={{ marginTop: 2 }}>
+                        <span className="status-badge on-hold">{lookup.order.hold.by_team ? 'On hold' : 'On hold in Shopify'}</span>
+                        <span className="packed-sub" style={{ margin: 0 }}>{lookup.order.hold.reason || ''}{lookup.order.hold.held_by ? ` · ${String(lookup.order.hold.held_by).split('@')[0]}` : ''}</span>
+                        {canHold && lookup.order.hold.by_team && <button type="button" className="mini-btn" disabled={holdBusy} onClick={() => holdOrder(false)}>Release</button>}
+                      </div>
+                    ) : canHold && !isNew && !['CANCELLED', 'FULFILLED'].includes(String(lookup.order.fulfillment_status || '').toUpperCase()) && (
+                      <div className="support-hold" style={{ marginTop: 2 }}>
+                        <button type="button" className="mini-btn" disabled={holdBusy} onClick={() => holdOrder(true)}><Icon name="clock" size={13} /> Hold this order</button>
+                        <span className="packed-sub" style={{ margin: 0 }}>Stops it getting an AWB or being packed until released.</span>
+                      </div>
+                    )}
+                    {lookup.history?.filter(h => h.id !== ticket?.id).length > 0 && (
+                      <span style={{ color: 'var(--warning)' }}>
+                        Earlier tickets on this order:{' '}
+                        {lookup.history.filter(h => h.id !== ticket?.id).map((h, k) => (
+                          <span key={h.id}>{k ? ' · ' : ''}<Link to={`/support?focus=${h.id}`}>{refOf(h)}</Link> {h.reason || h.nature} ({h.status})</span>
+                        ))}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* ── The request ── */}
+            <section className="tk-card">
+              <div className="tk-card-head"><h3>The request</h3></div>
+              <div className="tk-grid">
+                <div className="input-group">
+                  <label>Came in on</label>
+                  <select value={form.source} disabled={ro} onChange={e => setF({ source: e.target.value })}>{opt(options.sources, 'Where from?')}</select>
+                </div>
+                <div className="input-group">
+                  <label>What they want *</label>
+                  <select value={form.nature} disabled={ro} onChange={e => setF({ nature: e.target.value })}>{opt(options.natures, 'Pick one')}</select>
+                </div>
+                <div className="input-group">
+                  <label>Why</label>
+                  <select value={form.reason} disabled={ro} onChange={e => setF({ reason: e.target.value })}>{opt(options.reasons, 'Pick one')}</select>
+                </div>
+              </div>
+              <div className="input-group">
+                <label>In their words</label>
+                <AutoTextarea value={form.request} disabled={ro} minRows={2}
+                  placeholder="Needs L instead of M — wrong size delivered"
+                  onChange={e => setF({ request: e.target.value })} />
+              </div>
+              {(canEdit || thumbs.length > 0) && (
+                <ImageUploadGrid
+                  icon="📷" label="Proof photos" max={MAX_IMAGES} thumbs={thumbs} busy={uploading}
+                  onUpload={canEdit ? pickImages : undefined}
+                  onView={(i) => setViewing(i)}
+                />
+              )}
+              {/* Whatever the page that opened this adds — the WhatsApp inbox puts the chat's photos here. */}
+              {children}
+            </section>
+
+            {/* ── Act on it ── */}
+            {!isNew && form.order_number && <TicketDesk key={ticket.id} ticket={ticket} onSaved={saved} />}
+            {canEdit && !isNew && <RefundApproval ticket={ticket} onSaved={saved} />}
+
+            {/* ── Where it stands ── */}
+            <section className="tk-card">
+              <div className="tk-card-head">
+                <h3>Where it stands</h3>
+                <span className="tk-card-sub">Picking an action moves the ticket on by itself</span>
+              </div>
+              <div className="tk-grid">
+                <div className="input-group">
+                  <label>Action taken</label>
+                  <select value={form.action} disabled={ro} onChange={e => setF(stageFor(e.target.value))}>{opt(options.actions, 'Nothing yet')}</select>
+                </div>
+                <div className="input-group">
+                  <label>Ticket</label>
+                  <select value={form.status} disabled={ro}
+                    onChange={e => setF({
+                      status: e.target.value,
+                      resolved_on: ['Closed', 'Cancelled'].includes(e.target.value) ? (form.resolved_on || today()) : '',
+                      progress: e.target.value === 'Closed' && form.progress === 'Pending' ? 'Completed' : form.progress,
+                    })}>
+                    {(options.statuses || []).map(v => <option key={v} value={v}>{v}</option>)}
+                  </select>
+                </div>
+                <div className="input-group">
+                  <label>Work</label>
+                  <select value={form.progress} disabled={ro}
+                    onChange={e => setF({
+                      progress: e.target.value,
+                      ...(e.target.value === 'Completed' ? { status: 'Closed', resolved_on: form.resolved_on || today() } : {}),
+                    })}>
+                    {(options.progress || []).map(v => <option key={v} value={v}>{v}</option>)}
+                  </select>
+                </div>
+                <div className="input-group">
+                  <label>Replacement paid <span className="label-hint">if charged</span></label>
+                  <select value={form.payment_status} disabled={ro} onChange={e => setF({ payment_status: e.target.value })}>{opt(options.payments, 'Not applicable')}</select>
+                </div>
+                <div className="input-group">
+                  <label>Raised on</label>
+                  <input type="date" value={form.raised_on} disabled={ro} onChange={e => setF({ raised_on: e.target.value })} />
+                </div>
+                <div className="input-group">
+                  <label>Resolved on</label>
+                  <input type="date" value={form.resolved_on || ''} disabled={ro} onChange={e => setF({ resolved_on: e.target.value })} />
+                </div>
+              </div>
+              <label className="tk-check">
+                <input type="checkbox" checked={form.priority === 'Top'} disabled={ro}
+                  onChange={e => setF({ priority: e.target.checked ? 'Top' : '' })} />
+                <span><b>Top priority</b> <span className="packed-sub" style={{ margin: 0, maxWidth: 'none', display: 'inline' }}>an angry customer, or a delay on our side: listed first and done first</span></span>
+              </label>
+              {!isNew && <AssignTicket ticket={ticket} canEdit={canEdit} onSaved={saved} />}
+            </section>
+
+            {/* ── Parcels ── */}
+            <section className="tk-card">
+              <div className="tk-card-head">
+                <h3>Parcels</h3>
+                <span className="tk-spacer" />
+                {canShip && !isNew && <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShipOpen(true)}><Icon name="truck" size={14} /> Create Delhivery shipment</button>}
+              </div>
+              <div className="form-row">
+                <AwbField label="Forward AWB" hint="parcel going out" value={form.forward_awb} disabled={ro}
+                  link={trackingFor(form.forward_awb, lookup?.dispatch)} status={shipping?.forward}
+                  onUseNew={(awb) => setF({ forward_awb: awb })}
+                  onChange={e => setF({ forward_awb: e.target.value })} />
+                <AwbField label="Return AWB" hint="parcel coming back" value={form.return_awb} disabled={ro}
+                  link={trackingFor(form.return_awb, null)} status={shipping?.return}
+                  onChange={e => setF({ return_awb: e.target.value })} />
+              </div>
+              <div className="input-group">
+                <label>Operations note <span className="label-hint">optional</span></label>
+                <AutoTextarea value={form.ops_note} disabled={ro} minRows={2}
+                  placeholder="Replacement dispatched with the XL, return picked up by Delhivery"
+                  onChange={e => setF({ ops_note: e.target.value })} />
+              </div>
+              {(canShip || canEdit) && !isNew && form.order_number && (
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap', paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <b style={{ fontSize: 13 }}>Customer wants to change the delivery</b>
                     <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
                       {orderShip === undefined ? 'Checking the parcel…'
                         : !orderShip ? 'No AWB yet: any detail can change, and the new details are used when it ships.'
                           : orderShip.bucket === 'waiting_pickup' ? `AWB ${orderShip.awb} is waiting for pickup: name, phone, address and products can still change with Delhivery. A new pincode needs a new AWB.`
                             : orderShip.bucket === 'cancelled' ? `AWB ${orderShip.awb} was cancelled: the new details are used when it is re-created.`
                               : `Already picked up by Delhivery (AWB ${orderShip.awb}, ${orderShip.label}). It can't be changed from here now.`}
-                    </p></div>
+                    </p>
+                  </div>
                   {!changing && <button type="button" className="btn btn-secondary btn-sm" disabled={ro || orderShip === undefined || pickedUp} onClick={() => setChanging(true)}><Icon name="edit" size={14} /> Change details</button>}
                 </div>
-                {changing && (
-                  <DetailsForm initial={{ name: form.customer_name, phone: form.customer_phone }} busy={changeBusy}
-                    lock={orderShip?.bucket === 'waiting_pickup' ? ['pincode', 'city', 'state'] : []}
-                    submitLabel={orderShip?.bucket === 'waiting_pickup' ? 'Send to Delhivery' : 'Save for the shipment'}
-                    note="Leave a field blank to keep what the order has. Sizes: write the new product and size, e.g. Dr Doom Hoodie - Green / L."
-                    onSubmit={submitChange} onCancel={() => setChanging(false)} />
-                )}
-              </section>
-            )}
-            {canShip && !isNew && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: -4 }}>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShipOpen(true)}><Icon name="truck" size={14} /> Create Delhivery shipment</button>
-                <span className="packed-sub" style={{ margin: 0 }}>A replacement or re-send; its AWB lands in Forward AWB.</span>
-              </div>
-            )}
+              )}
+              {changing && (
+                <DetailsForm initial={{ name: form.customer_name, phone: form.customer_phone }} busy={changeBusy}
+                  lock={orderShip?.bucket === 'waiting_pickup' ? ['pincode', 'city', 'state'] : []}
+                  submitLabel={orderShip?.bucket === 'waiting_pickup' ? 'Send to Delhivery' : 'Save for the shipment'}
+                  note="Leave a field blank to keep what the order has. Sizes: write the new product and size, e.g. Dr Doom Hoodie - Green / L."
+                  onSubmit={submitChange} onCancel={() => setChanging(false)} />
+              )}
+            </section>
             {shipOpen && (
               <ManualShipDrawer
                 prefill={{
@@ -528,63 +621,39 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                 onClose={() => setShipOpen(false)}
                 onDone={(r) => setF({ forward_awb: r.awb })} />
             )}
-            <div className="input-group">
-              <label>Operations note <span className="label-hint">optional</span></label>
-              <AutoTextarea value={form.ops_note} disabled={ro} minRows={2}
-                placeholder="Replacement dispatched with the XL, return picked up by Delhivery"
-                onChange={e => setF({ ops_note: e.target.value })} />
-            </div>
 
-            <div className="form-section">Where it stands</div>
-            <label className="support-priority">
-              <input type="checkbox" checked={form.priority === 'Top'} disabled={ro}
-                onChange={e => setF({ priority: e.target.checked ? 'Top' : '' })} />
-              <span><b>Top priority</b> <span className="packed-sub" style={{ margin: 0, maxWidth: "none" }}>an angry customer, or a delay on our side: listed first and done first</span></span>
-            </label>
-            {!isNew && <AssignTicket ticket={ticket} canEdit={canEdit} onSaved={onSaved} />}
-            <div className="form-row">
-              <div className="input-group">
-                <label>Ticket</label>
-                <select value={form.status} disabled={ro}
-                  onChange={e => setF({
-                    status: e.target.value,
-                    // Closing stamps today unless a date is already set; reopening clears it, so
-                    // the clock starts again rather than staying frozen.
-                    resolved_on: ['Closed', 'Cancelled'].includes(e.target.value) ? (form.resolved_on || today()) : '',
-                    progress: e.target.value === 'Closed' && form.progress === 'Pending' ? 'Completed' : form.progress,
-                  })}>
-                  {(options.statuses || []).map(v => <option key={v} value={v}>{v}</option>)}
-                </select>
-              </div>
-              <div className="input-group">
-                <label>Work</label>
-                {/* Finishing the work finishes the ticket: it closes here rather than waiting for
-                    somebody to remember the other dropdown. */}
-                <select value={form.progress} disabled={ro}
-                  onChange={e => setF({
-                    progress: e.target.value,
-                    ...(e.target.value === 'Completed'
-                      ? { status: 'Closed', resolved_on: form.resolved_on || today() }
-                      : {}),
-                  })}>
-                  {(options.progress || []).map(v => <option key={v} value={v}>{v}</option>)}
-                </select>
-              </div>
-              <div className="input-group">
-                <label>Resolved on</label>
-                <input type="date" value={form.resolved_on || ''} disabled={ro}
-                  onChange={e => setF({ resolved_on: e.target.value })} />
-              </div>
-            </div>
+            {/* ── Talking to the customer ── */}
+            {canEdit && !isNew && (
+              <section className="tk-card">
+                <div className="tk-card-head">
+                  <h3>Message the customer</h3>
+                  <span className="tk-card-sub">Worded professionally, with the ticket number: on WhatsApp{ticket?.email_thread_id ? ' and by email' : ''}</span>
+                </div>
+                <textarea className="input" rows={3} value={msg} maxLength={1000} disabled={msgBusy}
+                  placeholder="e.g. replacement hoodie packed, goes out with tomorrow's pickup"
+                  onChange={e => setMsg(e.target.value)} />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={msgBusy || msg.trim().length < 3} onClick={sendMsg}>
+                    {msgBusy ? 'Sending…' : 'Send to customer'}</button>
+                  {lastMsg && <span className="packed-sub" style={{ margin: 0 }}>Last sent {new Date(lastMsg.at).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit' })}{lastMsg.by ? ` by ${String(lastMsg.by).split('@')[0]}` : ''}: “{lastMsg.text}”</span>}
+                </div>
+              </section>
+            )}
+            {canEdit && !isNew && <ProofForCustomer ticket={ticket} />}
           </form>
 
-          {/* The conversation about this ticket, with the same @mentions and replies as everywhere
-              else. Only on a saved one — a comment needs something to hang off. */}
+          {/* ── History and comments ── */}
           {!isNew && (
-            <>
-              <div className="form-section">Comments</div>
+            <section className="tk-card">
+              <div className="tk-card-head"><h3>History</h3><span className="tk-card-sub">every change, who made it and when</span></div>
+              <TicketHistory ticketId={ticket.id} version={version} />
+            </section>
+          )}
+          {!isNew && (
+            <section className="tk-card">
+              <div className="tk-card-head"><h3>Notes &amp; comments</h3></div>
               <OrderComments entity="support_ticket" orderId={ticket.id} />
-            </>
+            </section>
           )}
         </div>
 

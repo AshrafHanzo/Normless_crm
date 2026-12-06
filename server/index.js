@@ -2251,6 +2251,42 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS waiting_for TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ready_at TIMESTAMP;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS ready_awb TEXT;
+            -- The ticket's history: a trigger records every change of the columns that say where it
+            -- stands, whoever makes it (the team, the AI agent, the automatic stages). changed_by
+            -- is set by a save that knows who it is, and cleared again so it never sticks.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS changed_by TEXT;
+            CREATE TABLE IF NOT EXISTS support_ticket_history (
+                id SERIAL PRIMARY KEY,
+                ticket_id INTEGER NOT NULL,
+                field TEXT NOT NULL,
+                old_value TEXT,
+                new_value TEXT,
+                changed_by TEXT,
+                changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+            CREATE INDEX IF NOT EXISTS support_ticket_history_ticket_idx ON support_ticket_history (ticket_id, changed_at);
+            CREATE OR REPLACE FUNCTION support_ticket_track() RETURNS trigger AS $fn$
+            DECLARE who TEXT := NEW.changed_by;
+            BEGIN
+                NEW.changed_by := NULL;
+                IF NEW.status IS DISTINCT FROM OLD.status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'status', OLD.status, NEW.status, who); END IF;
+                IF NEW.progress IS DISTINCT FROM OLD.progress THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'progress', OLD.progress, NEW.progress, who); END IF;
+                IF NEW.action IS DISTINCT FROM OLD.action THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'action', OLD.action, NEW.action, who); END IF;
+                IF NEW.assigned_to IS DISTINCT FROM OLD.assigned_to THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'assigned_to', OLD.assigned_to, NEW.assigned_to, who); END IF;
+                IF NEW.priority IS DISTINCT FROM OLD.priority THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'priority', OLD.priority, NEW.priority, who); END IF;
+                IF NEW.nature IS DISTINCT FROM OLD.nature THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'nature', OLD.nature, NEW.nature, who); END IF;
+                IF NEW.reason IS DISTINCT FROM OLD.reason THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'reason', OLD.reason, NEW.reason, who); END IF;
+                IF NEW.forward_awb IS DISTINCT FROM OLD.forward_awb THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'forward_awb', OLD.forward_awb, NEW.forward_awb, who); END IF;
+                IF NEW.return_awb IS DISTINCT FROM OLD.return_awb THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'return_awb', OLD.return_awb, NEW.return_awb, who); END IF;
+                IF NEW.payment_status IS DISTINCT FROM OLD.payment_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'payment_status', OLD.payment_status, NEW.payment_status, who); END IF;
+                IF NEW.refund_status IS DISTINCT FROM OLD.refund_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'refund_status', OLD.refund_status, NEW.refund_status || COALESCE(' ₹' || NEW.refund_amount::text, ''), who); END IF;
+                IF NEW.replacement_status IS DISTINCT FROM OLD.replacement_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'replacement_status', OLD.replacement_status, NEW.replacement_status, who); END IF;
+                IF NEW.customer_message_at IS DISTINCT FROM OLD.customer_message_at AND NEW.customer_message IS NOT NULL THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'customer_message', NULL, LEFT(NEW.customer_message, 500), COALESCE(who, NEW.customer_message_by)); END IF;
+                IF (NEW.ready_at IS NOT NULL) AND (OLD.ready_at IS NULL) THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'ready', NULL, COALESCE(NEW.waiting_for, ''), who); END IF;
+                RETURN NEW;
+            END $fn$ LANGUAGE plpgsql;
+            DROP TRIGGER IF EXISTS support_ticket_track ON support_tickets;
+            CREATE TRIGGER support_ticket_track BEFORE UPDATE ON support_tickets FOR EACH ROW EXECUTE FUNCTION support_ticket_track();
             -- The ₹198 manual-exchange fee: a Razorpay link the AI agent sends; once it is paid the
             -- exchange ticket is raised with the payment on it.
             CREATE TABLE IF NOT EXISTS nl_exchange_fees (
