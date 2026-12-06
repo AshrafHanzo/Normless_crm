@@ -2255,6 +2255,17 @@ async function ensureSupportSchema() {
             -- stands, whoever makes it (the team, the AI agent, the automatic stages). changed_by
             -- is set by a save that knows who it is, and cleared again so it never sticks.
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS changed_by TEXT;
+            -- A case raised with Delhivery's support for this ticket (lost, marked delivered, damaged…):
+            -- open while we wait for them, resolved once they answered and the customer was told.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_status TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_issue TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_awb TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_ref TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_details TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_raised_at TIMESTAMPTZ;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_raised_by TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_reply TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_reply_at TIMESTAMPTZ;
             CREATE TABLE IF NOT EXISTS support_ticket_history (
                 id SERIAL PRIMARY KEY,
                 ticket_id INTEGER NOT NULL,
@@ -2280,6 +2291,9 @@ async function ensureSupportSchema() {
                 IF NEW.return_awb IS DISTINCT FROM OLD.return_awb THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'return_awb', OLD.return_awb, NEW.return_awb, who); END IF;
                 IF NEW.payment_status IS DISTINCT FROM OLD.payment_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'payment_status', OLD.payment_status, NEW.payment_status, who); END IF;
                 IF NEW.refund_status IS DISTINCT FROM OLD.refund_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'refund_status', OLD.refund_status, NEW.refund_status || COALESCE(' ₹' || NEW.refund_amount::text, ''), who); END IF;
+                IF NEW.courier_status IS DISTINCT FROM OLD.courier_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'courier_status', OLD.courier_status, NEW.courier_status || COALESCE(': ' || NEW.courier_issue, ''), who); END IF;
+                IF NEW.courier_ref IS DISTINCT FROM OLD.courier_ref THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'courier_ref', OLD.courier_ref, NEW.courier_ref, who); END IF;
+                IF NEW.courier_reply_at IS DISTINCT FROM OLD.courier_reply_at AND NEW.courier_reply IS NOT NULL THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'courier_reply', NULL, LEFT(NEW.courier_reply, 500), who); END IF;
                 IF NEW.replacement_status IS DISTINCT FROM OLD.replacement_status THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'replacement_status', OLD.replacement_status, NEW.replacement_status, who); END IF;
                 IF NEW.customer_message_at IS DISTINCT FROM OLD.customer_message_at AND NEW.customer_message IS NOT NULL THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'customer_message', NULL, LEFT(NEW.customer_message, 500), COALESCE(who, NEW.customer_message_by)); END IF;
                 IF (NEW.ready_at IS NOT NULL) AND (OLD.ready_at IS NULL) THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'ready', NULL, COALESCE(NEW.waiting_for, ''), who); END IF;

@@ -104,7 +104,7 @@ async function sweep({ dry = false, by = null } = {}) {
         const tickets = (await db.query(
             `SELECT * FROM support_tickets
               WHERE status NOT IN ('Closed','Cancelled') AND order_number IS NOT NULL
-                AND reason = ANY($1)
+                AND reason = ANY($1) AND COALESCE(courier_status, '') <> 'open'
               ORDER BY id`, [[...new Set([...ON_DELIVERY, ...ON_PICKUP])]])).rows;
         // On the Jobs page only when it closes something, or someone started it by hand.
         let job = (!dry && by) ? await require('./jobs').start('ticket_resolver', 'Close delivered / shipped tickets', { actor: by, total: tickets.length }) : null;

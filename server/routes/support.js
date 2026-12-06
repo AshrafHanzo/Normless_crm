@@ -139,6 +139,7 @@ const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, custo
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
                 customer_message, customer_message_at, customer_message_by,
                 refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify, replacement_status, qc_at, waiting_for, ready_at,
+                courier_status, courier_issue, courier_awb, courier_ref, courier_details, courier_raised_at, courier_raised_by, courier_reply, courier_reply_at,
                 TO_CHAR(raised_on,'YYYY-MM-DD') AS raised_on,
                 TO_CHAR(resolved_on,'YYYY-MM-DD') AS resolved_on,
                 created_by, created_at, updated_at, ${AGING} AS aging`;
@@ -150,6 +151,7 @@ router.get('/options', (req, res) => {
     res.json({
         sources: SOURCES, natures: NATURES, reasons: REASONS, payments: PAYMENTS,
         statuses: STATUSES, progress: PROGRESS, actions: ACTIONS,
+        courier_issues: require('../services/ticket-desk').COURIER_ISSUES,
     });
 });
 
@@ -169,6 +171,7 @@ router.get('/tickets', async (req, res) => {
         else if (view === 'in_progress') where.push(`NOT ${FINISHED} AND progress = 'In Progress'`);
         else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top'`);
         else if (view === 'refunds') where.push(`(refund_status = 'proposed' OR (NOT ${FINISHED} AND ready_at IS NOT NULL))`);
+        else if (view === 'courier') where.push(`NOT ${FINISHED} AND courier_status = 'open'`);
         else if (view === 'mine') { vals.push(req.user?.username || ''); where.push(`NOT ${FINISHED} AND assigned_to = $${vals.length}`); }
 
         for (const [col, q] of [['nature', req.query.nature], ['source', req.query.source], ['action', req.query.action]]) {
@@ -205,6 +208,7 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top')::int AS top,
                     COUNT(*) FILTER (WHERE refund_status = 'proposed' OR (NOT ${FINISHED} AND ready_at IS NOT NULL))::int AS refunds,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND assigned_to = $1)::int AS mine,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND courier_status = 'open')::int AS courier,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND progress = 'In Progress')::int AS in_progress,
                     COUNT(*)::int AS total
@@ -541,6 +545,15 @@ router.get('/team', async (req, res) => {
 /** POST /tickets/:id/assign { to, note } — move the ticket to someone (they are notified). */
 router.post('/tickets/:id/assign', canEdit, async (req, res) => {
     try { res.json(await withTicket(await desk().assign(tid(req), req.body?.to, req.body?.note, actor(req)))); } catch (err) { deskReply(res, err, 'move the ticket'); }
+});
+
+/** POST /tickets/:id/courier { awb, issue, details, ref, tell_customer } — raise it with Delhivery. */
+router.post('/tickets/:id/courier', canEdit, async (req, res) => {
+    try { res.json(await withTicket(await desk().courierRaise(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'raise it with Delhivery'); }
+});
+/** POST /tickets/:id/courier/update { ref, reply, send_to_customer, resolve, reopen } — Delhivery's answer. */
+router.post('/tickets/:id/courier/update', canEdit, async (req, res) => {
+    try { res.json(await withTicket(await desk().courierUpdate(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'save Delhivery\'s reply'); }
 });
 
 /** GET /tickets/:id/desk — the order, its money and parcels, and which actions fit now. */

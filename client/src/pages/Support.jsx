@@ -16,6 +16,7 @@ const TABS = [
   { key: 'in_progress', label: 'In progress' },
   { key: 'top', label: 'Top priority' },
   { key: 'refunds', label: 'Approve & refund' },
+  { key: 'courier', label: 'With Delhivery' },
   { key: 'mine', label: 'Assigned to me' },
   { key: 'closed', label: 'Closed & cancelled' },
   { key: 'all', label: 'All' },
@@ -149,6 +150,7 @@ export default function Support() {
             {tab.key === 'top' && summary?.top > 0 && <span className="tab-badge">{summary.top}</span>}
             {tab.key === 'refunds' && summary?.refunds > 0 && <span className="tab-badge">{summary.refunds}</span>}
             {tab.key === 'mine' && summary?.mine > 0 && <span className="tab-badge">{summary.mine}</span>}
+            {tab.key === 'courier' && summary?.courier > 0 && <span className="tab-badge">{summary.courier}</span>}
           </button>
         ))}
       </div>
@@ -244,6 +246,7 @@ export default function Support() {
                         {!done && x.ready_at && <div className="packed-sub" style={{ color: 'var(--success, #2e9e5b)' }}>{x.waiting_for === 'rto' ? 'RTO back: act now' : 'Return received: act now'}</div>}
                         {!done && !x.ready_at && x.waiting_for && <div className="packed-sub">{x.waiting_for === 'rto' ? 'Waiting for the RTO' : 'Waiting for the return'}</div>}
                         {x.assigned_to && <div className="packed-sub">With {String(x.assigned_to).split('@')[0]}</div>}
+                        {!done && x.courier_status === 'open' && <div className="packed-sub" style={{ color: 'var(--primary)' }}>With Delhivery{x.courier_reply ? ' · replied' : ''}{x.courier_ref ? ` · ${x.courier_ref}` : ''}</div>}
                       </td>
                       <td data-label="Raised" className="support-nowrap">{day(x.raised_on)}</td>
                       <td data-label="Aging" style={stale ? { color: 'var(--warning)', fontWeight: 700 } : undefined}>

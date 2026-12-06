@@ -15,6 +15,7 @@ import RefundApproval from './RefundApproval'
 import TicketDesk from './TicketDesk'
 import AssignTicket from './AssignTicket'
 import TicketHistory from './TicketHistory'
+import DelhiveryCase from './DelhiveryCase'
 import { BUCKET_BADGE } from '../shipping/common'
 
 const today = () => new Date().toLocaleDateString('en-CA')
@@ -371,6 +372,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                   {!finished && !ticket.ready_at && ticket.waiting_for && <span className="tk-pill progress">{ticket.waiting_for === 'rto' ? 'Waiting for the RTO' : 'Waiting for the return'}</span>}
                   {form.action && <span className="tk-pill plain">{form.action}</span>}
                   {ticket.assigned_to && <span className="tk-pill plain">With {String(ticket.assigned_to).split('@')[0]}</span>}
+                  {ticket.courier_status === 'open' && <span className="tk-pill progress">With Delhivery{ticket.courier_reply ? ': replied' : ''}</span>}
                 </div>
                 <div className="tk-meta">
                   {[form.source, form.nature, form.reason].filter(Boolean).join(' · ')}
@@ -509,6 +511,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
             {/* ── Act on it ── */}
             {!isNew && form.order_number && <TicketDesk key={ticket.id} ticket={ticket} onSaved={saved} />}
             {canEdit && !isNew && <RefundApproval ticket={ticket} onSaved={saved} />}
+            {!isNew && (canEdit || ticket.courier_status) && <DelhiveryCase key={`${ticket.id}-${ticket.courier_status}-${ticket.courier_reply_at}`} ticket={ticket} issues={options.courier_issues} canEdit={canEdit} onSaved={saved} />}
 
             {/* ── Where it stands ── */}
             <section className="tk-card">

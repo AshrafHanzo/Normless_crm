@@ -416,6 +416,44 @@ async function stageSweep() {
     } finally { staging = false; }
 }
 
+/* ── A case raised with Delhivery's support ──────────────────────────────────────────────────
+   Some problems only Delhivery can answer: a parcel marked delivered that never arrived, one lost
+   or stuck, one damaged on the way, a return they never collected. The team raises it in the
+   Delhivery portal (their API has no complaints), records it here, and passes on the answer. */
+const COURIER_ISSUES = ['Marked delivered, not received', 'Lost or stuck in transit', 'Damaged in transit', 'Delivery delayed',
+    'Not attempted / fake attempt', 'Wrong RTO', 'Return pickup not done', 'COD amount issue', 'Other'];
+
+async function courierRaise(id, { awb, issue, details, ref: theirRef, tell_customer = true } = {}, actor) {
+    const t = await ticketOf(id);
+    if (t.courier_status === 'open') throw fail('This ticket is already with Delhivery', 409);
+    const what = COURIER_ISSUES.includes(issue) ? issue : 'Other';
+    const parcel = clean(awb) || clean(t.forward_awb) || clean(t.return_awb) || null;
+    if (!parcel) throw fail('Which AWB is it about?');
+    await note(t, `Raised with Delhivery: ${what} (AWB ${parcel})${clean(theirRef) ? `, their ref ${clean(theirRef)}` : ''}${clean(details) ? `. ${clean(details)}` : ''}.`, actor);
+    const after = await update(t, {
+        courier_status: 'open', courier_issue: what, courier_awb: parcel, courier_ref: clean(theirRef) || null, courier_details: clean(details) || null,
+        courier_raised_at: new Date(), courier_raised_by: actor, courier_reply: null, courier_reply_at: null,
+        progress: 'In Progress', status: 'Open', resolved_on: null, changed_by: actor,
+    }, tell_customer ? `We've raised your issue with our courier partner Delhivery${clean(theirRef) ? ` (their reference ${clean(theirRef)})` : ''} for AWB ${parcel}. We'll update you as soon as they reply.` : null, actor);
+    return { ticket: after };
+}
+
+async function courierUpdate(id, { ref: theirRef, reply, send_to_customer = false, resolve = false, reopen = false } = {}, actor) {
+    const t = await ticketOf(id);
+    if (!t.courier_status) throw fail('This ticket was never raised with Delhivery', 409);
+    const fields = { changed_by: actor };
+    if (theirRef !== undefined && clean(theirRef) !== (t.courier_ref || '')) fields.courier_ref = clean(theirRef) || null;
+    const said = clean(reply);
+    if (said) { fields.courier_reply = said.slice(0, 2000); fields.courier_reply_at = new Date(); }
+    if (resolve) fields.courier_status = 'resolved';
+    if (reopen) fields.courier_status = 'open';
+    if (Object.keys(fields).length === 1) throw fail('Nothing to save: add their reply or reference');
+    if (said) await note(t, `Delhivery replied${fields.courier_ref || t.courier_ref ? ` (ref ${fields.courier_ref || t.courier_ref})` : ''}: ${said}${send_to_customer ? ' (passed on to the customer)' : ''}`, actor);
+    if (resolve) await note(t, 'Delhivery case closed.', actor);
+    const after = await update(t, fields, send_to_customer && said ? `Update from our courier partner Delhivery on AWB ${t.courier_awb}: ${said}` : null, actor);
+    return { ticket: after };
+}
+
 /* ── Moving a ticket to someone else ────────────────────────────────────────────────────── */
 
 async function team() {
@@ -444,4 +482,4 @@ function start() {
     setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
 }
 
-module.exports = { state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };
+module.exports = { COURIER_ISSUES, courierRaise, courierUpdate, state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

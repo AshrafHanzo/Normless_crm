@@ -33,7 +33,8 @@ async function ticketsFor(owner) {
     const where = ownerWhere(owner, vals);
     const rows = (await db.query(
         `SELECT t.id, t.ref_no, t.order_number, t.reason, t.request, t.status, t.progress, t.action, t.ops_note, t.priority,
-                t.payment_status, t.forward_awb, t.return_awb, TO_CHAR(t.raised_on,'YYYY-MM-DD') AS raised, TO_CHAR(t.resolved_on,'YYYY-MM-DD') AS resolved
+                t.payment_status, t.forward_awb, t.return_awb, TO_CHAR(t.raised_on,'YYYY-MM-DD') AS raised, TO_CHAR(t.resolved_on,'YYYY-MM-DD') AS resolved,
+                t.courier_status, t.courier_issue, t.courier_awb, t.courier_ref, TO_CHAR(t.courier_raised_at,'YYYY-MM-DD') AS courier_raised, t.courier_reply
            FROM support_tickets t WHERE ${where} ORDER BY t.id DESC LIMIT 6`, vals)).rows;
     if (!rows.length) return [];
     const comments = (await db.query(
@@ -48,6 +49,12 @@ async function ticketsFor(owner) {
         top_priority: t.priority === 'Top' || undefined,
         replacement_paid: t.payment_status || undefined,
         forward_awb: t.forward_awb || undefined, return_awb: t.return_awb || undefined,
+        // Raised with Delhivery's support: tell the customer it is with Delhivery and we update them as soon as they answer.
+        with_delhivery: t.courier_status ? {
+            status: t.courier_status === 'open' ? 'waiting for Delhivery' : 'Delhivery answered', issue: t.courier_issue || undefined,
+            awb: t.courier_awb || undefined, delhivery_ref: t.courier_ref || undefined, raised: t.courier_raised || undefined,
+            their_reply: t.courier_reply ? String(t.courier_reply).slice(0, 400) : undefined,
+        } : undefined,
         comments: comments.filter(c => c.entity_id === t.id).slice(0, 4).map(c => `${String(c.created_by || 'team').split('@')[0]}: ${String(c.body).replace(/\s+/g, ' ').slice(0, 300)}`),
     }));
 }

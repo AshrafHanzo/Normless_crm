@@ -182,7 +182,7 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         const model = require('./nl-agent').MODELS.includes(settings?.agent?.model) ? settings.agent.model : 'claude-sonnet-5-5';
         if (!process.env.ANTHROPIC_API_KEY) return { error: 'No Anthropic key' };
         const tickets = (await db.query(
-            `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled')
+            `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled') AND COALESCE(courier_status, '') <> 'open'
                ${only ? 'AND ref_no = ANY($1)' : ''} ORDER BY priority = 'Top' DESC, id LIMIT ${Number(limit) || 80}`, only ? [only] : [])).rows;
         // Only tickets whose shipments, notes or comments changed since the last look.
         const todo = [];
