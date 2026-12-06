@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useApi, useAuth } from '../../App'
 import { useToast } from '../../components/Toast'
 import { BUCKET_BADGE, money, dayTime } from '../shipping/common'
@@ -79,7 +79,11 @@ function Parcel({ p }) {
  * replacement held until QC passes, a reship once the parcel is back, and tracking.
  */
 export default function TicketDesk({ ticket, onSaved }) {
-  const apiFetch = useApi()
+  // useApi() hands back a new function on every render; reading it through a ref keeps the
+  // loaders below stable, so the panel reads the order once per ticket and not in a loop.
+  const apiRef = useRef(null)
+  apiRef.current = useApi()
+  const apiFetch = (...a) => apiRef.current(...a)
   const toast = useToast()
   const { user } = useAuth()
   const canAct = ['owner', 'admin'].includes(user?.role)
@@ -113,14 +117,14 @@ export default function TicketDesk({ ticket, onSaved }) {
       setValue(x => x || String(r.address.value || ''))
     }
     if (r.reship?.from) { setPay(p => p || r.reship.from.payment_mode || 'Prepaid'); setCod(c => c || String(r.reship.from.cod_amount || '')) }
-  }, [apiFetch, ticket.id])
+  }, [ticket.id])   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load() }, [load])
 
   const loadTrack = useCallback(async (live) => {
     setTrack(t => ({ ...(t || {}), loading: true }))
     const r = await apiFetch(`/api/support/tickets/${ticket.id}/track${live ? '?live=1' : ''}`)
     setTrack(r && !r.error ? r : { error: r?.error || 'Could not track' })
-  }, [apiFetch, ticket.id])
+  }, [ticket.id])   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (tab === 'track' && !track) loadTrack(true) }, [tab, track, loadTrack])
 
   const act = async (path, body, confirmText, done) => {
