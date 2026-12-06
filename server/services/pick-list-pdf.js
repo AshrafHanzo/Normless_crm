@@ -34,15 +34,15 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 /** Returns the finished document — the caller pipes it wherever it is going. */
 module.exports = function renderPickListPdf({ rows = [], summary = {}, period = {} }) {
     const doc = new PDFDocument({ size: 'A4', margin: 40, bufferPages: true });
-    const span = period.from && period.to
+    const span = period.label || (period.from && period.to
         ? (period.from === period.to ? period.from : `${period.from} — ${period.to}`)
-        : 'All open orders';
+        : 'All open orders');
 
     /* ── Masthead ───────────────────────────────────────────────────────────────────── */
     doc.font('Helvetica-Bold').fontSize(19).fillColor(INK).text('Pick list', L, 42);
     doc.font('Helvetica').fontSize(10).fillColor(MUTED).text(span, L, 66);
     doc.font('Helvetica').fontSize(8).fillColor(MUTED)
-        .text('Unfulfilled orders only - held, cancelled and refunded orders are left out.', L, 81);
+        .text(period.note || 'Unfulfilled orders only - held, cancelled and refunded orders are left out.', L, 81);
     if (summary.from_shelf) {
         doc.font('Helvetica-Bold').fontSize(8).fillColor(SHELF)
             .text(`Highlighted rows are already in the building — take ${summary.from_shelf} from the RTO shelf instead of printing.`, L, 91);

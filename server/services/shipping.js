@@ -1734,6 +1734,8 @@ async function bookPickup({ date, time, count, awbs: picked } = {}, actor) {
         `INSERT INTO shipping_pickups (pickup_id, pickup_date, pickup_time, location, expected_count, awbs, response, created_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
         [pickupId, day, at, s.pickup_location, n, waiting, JSON.stringify(r || {}), actor || null])).rows[0];
+    // Booked again: parcels moved back to Ready to ship by hand go on to Ready for pickup.
+    if (waiting.length) await db.query(`UPDATE shipments SET back_to_ready_at = NULL, back_to_ready_by = NULL WHERE awb = ANY($1)`, [waiting]);
     // Ask Delhivery straight away where the chosen parcels now stand.
     let moved = null;
     if (chosen.length) {

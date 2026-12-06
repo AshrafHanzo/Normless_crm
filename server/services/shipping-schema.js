@@ -164,6 +164,10 @@ async function ensureShippingSchema() {
             -- Packed: the packing bench scanned this AWB (Ready to ship → Packed → Ready for pickup).
             ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_at TIMESTAMPTZ;
             ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_by TEXT;
+            -- Moved back from Ready for pickup to Ready to ship in the CRM (Delhivery's API can't cancel
+            -- a booked pickup, so their status still says pickup scheduled). Cleared by the next booking.
+            ALTER TABLE shipments ADD COLUMN IF NOT EXISTS back_to_ready_at TIMESTAMPTZ;
+            ALTER TABLE shipments ADD COLUMN IF NOT EXISTS back_to_ready_by TEXT;
             DO $pk$ BEGIN
                 IF to_regclass('packed_orders') IS NOT NULL THEN
                     UPDATE shipments s SET packed_at = p.packed_at, packed_by = p.packed_by

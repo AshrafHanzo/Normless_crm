@@ -5,6 +5,7 @@ import Icon from '../../components/Icon'
 import Pagination from '../../components/Pagination'
 import useServerTable from '../../hooks/useServerTable'
 import MultiSearchSelect from '../../components/MultiSearchSelect'
+import PickListExport from '../../components/PickListExport'
 import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, daysSince, plural, openLabels, shipLabel } from './common'
 
 const countOf = (counts, key) => (key === 'pending' ? counts.pending_awb : counts[key])
@@ -172,6 +173,20 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
   }
 
   const pickedList = Object.values(picked)
+  // Ready for pickup → Ready to ship, in the CRM only: Delhivery's API can't cancel a booked pickup.
+  const backToReady = async () => {
+    if (!(await toast.confirm({
+      title: `Move ${plural(pickedList.length, 'parcel')} back to Ready to ship?`,
+      message: 'They leave Ready for pickup in the CRM and count as not packed again; book a pickup for them later as usual. Delhivery\'s booked pickup is not cancelled (their API can\'t): if they shouldn\'t come for these today, tell them in the Delhivery portal.',
+      confirmLabel: 'Move back',
+    }))) return
+    setBusy('back')
+    const r = await apiFetch('/api/shipping/shipments/back-to-ready', { method: 'POST', body: JSON.stringify({ ids: pickedList.map(s => s.id) }) })
+    setBusy('')
+    if (!r || r.error) return toast.error(r?.error || 'Could not move them back')
+    toast.success(`${plural(r.moved, 'parcel')} moved back to Ready to ship`)
+    setPicked({}); changed?.()
+  }
   const allPicked = rows.length > 0 && rows.every(r => picked[keyOf(r)])
   const toggle = (r) => setPicked(p => { const n = { ...p }; if (n[keyOf(r)]) delete n[keyOf(r)]; else n[keyOf(r)] = r; return n })
   const toggleAll = () => setPicked(p => {
@@ -232,6 +247,11 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
           <button type="button" className="btn btn-secondary" onClick={download} disabled={busy === 'csv'}>
             <Icon name="download" size={15} /> {busy === 'csv' ? 'Preparing…' : 'Download CSV'}
           </button>
+          {['ready_to_ship', 'packed', 'ready_for_pickup'].includes(bucket) && (
+            <PickListExport endpoint="/api/shipping/pick-list" label="Pick list" className="btn btn-secondary"
+              query={new URLSearchParams(Object.entries(params()).filter(([k, v]) => v && !['page', 'limit'].includes(k))).toString()}
+              note={`What is on the ${BUCKET_LABEL[bucket] || ''} parcels${activeFilters || term || payment ? ' in this list as filtered' : ''}, grouped by type, edition, colour and size, with the orders.`} />
+          )}
         </div>
 
         {showFilters && (
@@ -300,6 +320,11 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
               {isHold && canManage && (
                 <button className="btn btn-primary btn-sm" disabled={busy === 'hold'} onClick={() => release(pickedList)}>
                   Release {pickedList.filter(o => o.held_at).length || ''}
+                </button>
+              )}
+              {bucket === 'ready_for_pickup' && canManage && (
+                <button className="btn btn-secondary btn-sm" disabled={busy === 'back'} onClick={backToReady}>
+                  Move {pickedList.length} back to Ready to ship
                 </button>
               )}
               {['ready_to_ship', 'packed'].includes(bucket) && canManage && (

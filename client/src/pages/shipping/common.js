@@ -39,7 +39,7 @@ Object.assign(BUCKET_LABEL, { return_pickup: 'Return: waiting for pickup', retur
  */
 export const shipLabel = (s) => {
   if (!s) return '—'
-  if (s.bucket === 'waiting_pickup') return !s.status_code || s.status_code === 'X-UCI' ? (s.packed_at ? 'Packed' : 'Ready to ship') : 'Ready for pickup'
+  if (s.bucket === 'waiting_pickup') return !s.status_code || s.status_code === 'X-UCI' || s.back_to_ready_at ? (s.packed_at ? 'Packed' : 'Ready to ship') : 'Ready for pickup'
   return BUCKET_LABEL[s.bucket] || s.status || s.bucket
 }
 

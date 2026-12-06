@@ -9,7 +9,7 @@ import Icon from './Icon'
  * Two formats because the list is used two ways: opened in Excel to work with, and printed to
  * stand beside the press.
  */
-export default function PickListExport({ from, to }) {
+export default function PickListExport({ from, to, endpoint = '/api/orders/pick-list', query = null, note = null, label = 'Export pick list', className = 'btn btn-primary' }) {
   const apiFetch = useApi()
   const toast = useToast()
   const [open, setOpen] = useState(false)
@@ -23,7 +23,7 @@ export default function PickListExport({ from, to }) {
     return () => document.removeEventListener('mousedown', onDown)
   }, [open])
 
-  const params = new URLSearchParams({ ...(from && { from }), ...(to && { to }) }).toString()
+  const params = query ?? new URLSearchParams({ ...(from && { from }), ...(to && { to }) }).toString()
   // Reads as a sentence in the menu and as a heading on the export, so it is capitalised once.
   const span = from && to ? (from === to ? from : `${from} — ${to}`) : 'All open orders'
 
@@ -36,7 +36,7 @@ export default function PickListExport({ from, to }) {
 
   const file = async (kind) => {
     setBusy(kind); setOpen(false)
-    const r = await apiFetch(`/api/orders/pick-list.${kind}${params ? `?${params}` : ''}`, { responseType: 'blob' })
+    const r = await apiFetch(`${endpoint}.${kind}${params ? `?${params}` : ''}`, { responseType: 'blob' })
     setBusy('')
     if (!r || r.error) { toast.error(r?.error || 'Export failed'); return }
     save(URL.createObjectURL(r.blob), r.filename || `pick-list.${kind}`, true)
@@ -45,13 +45,13 @@ export default function PickListExport({ from, to }) {
 
   return (
     <div className="export-menu" ref={boxRef}>
-      <button type="button" className="btn btn-primary" onClick={() => setOpen(o => !o)} disabled={!!busy} aria-expanded={open}>
+      <button type="button" className={className} onClick={() => setOpen(o => !o)} disabled={!!busy} aria-expanded={open}>
         <Icon name="download" size={15} style={{ marginRight: 6, verticalAlign: '-2px' }} />
-        {busy ? `Exporting ${busy.toUpperCase()}…` : 'Export pick list'}
+        {busy ? `Exporting ${busy.toUpperCase()}…` : label}
       </button>
       {open && (
         <div className="export-menu-panel" role="menu">
-          <p className="export-menu-note">Unfulfilled orders only, grouped by edition, colour and size. {span}.</p>
+          <p className="export-menu-note">{note || `Unfulfilled orders only, grouped by edition, colour and size. ${span}.`}</p>
           <button type="button" onClick={() => file('csv')}>CSV <span>opens in Excel</span></button>
           <button type="button" onClick={() => file('pdf')}>PDF <span>to print and pin up</span></button>
         </div>

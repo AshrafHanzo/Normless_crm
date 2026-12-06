@@ -62,13 +62,48 @@ async function openOrders(from, to) {
  */
 async function build({ from, to } = {}) {
     const orders = await openOrders(from, to);
+    return group(orders.map(o => ({ order_number: o.order_number, items: inv.safeItems(o) })), { from, to });
+}
+
+/**
+ * The pick list for parcels in Shipping (Ready to ship, Packed, Ready for pickup, as filtered):
+ * what is on each parcel. A parcel whose items were changed in its shipment details (another
+ * size, another quantity) is read from those; otherwise from the order. `rows` = shipments with
+ * products_desc, line_items_json (the order's) and edited (the edited products, if any).
+ */
+async function buildForShipments(rows, period = {}) {
+    const index = await inv.productIndex();
+    const byTitle = new Map([...index.values()].map(p => [String(p.title || '').trim().toLowerCase(), p]));
+    const orders = rows.map(r => {
+        let lines = [];
+        try { lines = typeof r.line_items_json === 'string' ? JSON.parse(r.line_items_json || '[]') : (r.line_items_json || []); } catch { lines = []; }
+        const text = r.edited || (!lines.length ? r.products_desc : null);
+        if (!text) return { order_number: r.order_number || r.awb, items: lines };
+        // "Dr Doom Hoodie - Green / L x1, Doomsday Mask x2"
+        const items = String(text).split(',').map(x => x.trim()).filter(Boolean).map(part => {
+            const m = part.match(/^(.*?)\s*x\s*(\d+)\s*$/i);
+            const body = (m ? m[1] : part).trim();
+            const cut = body.lastIndexOf(' - ');
+            const title = cut > 0 ? body.slice(0, cut).trim() : body;
+            const variant = cut > 0 ? body.slice(cut + 3).trim() : '';
+            const known = lines.find(l => String(l.title || '').trim().toLowerCase() === title.toLowerCase());
+            const product = known ? null : byTitle.get(title.toLowerCase());
+            return { title, variant, quantity: m ? Number(m[2]) : 1, shopify_product_id: known?.shopify_product_id || product?.shopify_id || null };
+        });
+        return { order_number: r.order_number || r.awb, items };
+    });
+    return group(orders, period);
+}
+
+/** One row per type + design + colour + size from [{ order_number, items }]. */
+async function group(orders, { from, to, label, note } = {}) {
     const index = await inv.productIndex();
     // Made by Myxture and delivered finished — nothing for our print floor to do.
     const outsourced = await myxture.productIds();
 
     const groups = new Map();
     for (const order of orders) {
-        for (const item of inv.safeItems(order)) {
+        for (const item of order.items || []) {
             const qty = parseInt(item.quantity, 10) || 0;
             if (qty <= 0) continue;
             if (outsourced.has(String(item.shopify_product_id))) continue;
@@ -124,11 +159,11 @@ async function build({ from, to } = {}) {
             // How much of the work is already done, sitting on a shelf.
             from_shelf: rows.reduce((n, r) => n + r.rto, 0),
         },
-        period: { from: from || null, to: to || null },
+        period: { from: from || null, to: to || null, label: label || null, note: note || null },
     };
 }
 
 const COLUMNS = ['Product type', 'Edition', 'Colour', 'Size', 'Qty', 'From RTO shelf', 'To print', 'Orders'];
 const toRow = (r) => [r.type, r.edition, r.color, r.size, r.qty, r.rto, r.qty - r.rto, r.orders.join(' ')];
 
-module.exports = { build, COLUMNS, toRow, TYPE_LABEL, SIZE_RANK };
+module.exports = { build, buildForShipments, COLUMNS, toRow, TYPE_LABEL, SIZE_RANK };

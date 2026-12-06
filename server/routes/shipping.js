@@ -105,7 +105,7 @@ const RETURNS = shipping.RETURN_BUCKETS;
 // is scheduled (or attempted) it is "ready for pickup".
 // Before pickup: Ready to ship (AWB made, label to print and pack), Packed (scanned at the packing
 // bench), Ready for pickup (a pickup booked: Delhivery's status moves on from Manifest uploaded).
-const AWB_MADE = `s.bucket = 'waiting_pickup' AND COALESCE(s.status_code, 'X-UCI') = 'X-UCI'`;
+const AWB_MADE = `s.bucket = 'waiting_pickup' AND (COALESCE(s.status_code, 'X-UCI') = 'X-UCI' OR s.back_to_ready_at IS NOT NULL)`;
 const READY_TO_SHIP = `${AWB_MADE} AND s.packed_at IS NULL`;
 const PACKED = `${AWB_MADE} AND s.packed_at IS NOT NULL`;
 const READY_FOR_PICKUP = `s.bucket = 'waiting_pickup' AND NOT (${AWB_MADE})`;
@@ -448,7 +448,7 @@ router.get('/shipments', async (req, res) => {
                     s.shipping_mode, s.consignee_name, s.consignee_city, s.consignee_pincode, s.destination, s.manifested_at, s.picked_up_at,
                     s.expected_delivery, s.delivered_at, s.ndr_attempts, s.ndr_reason, s.ndr_action, s.ndr_action_at,
                     s.cancelled_at, s.cancel_kind, s.cancel_handled, s.recreated_from, s.recreated_as, s.shopify_fulfilled, s.shopify_error,
-                    s.label_url, s.created_by, s.created_at, s.products_desc, o.created_at AS ordered_at, o.line_items_json, o.tags, s.packed_at, s.packed_by,
+                    s.label_url, s.created_by, s.created_at, s.products_desc, o.created_at AS ordered_at, o.line_items_json, o.tags, s.packed_at, s.packed_by, s.back_to_ready_at,
                     s.charge_estimate, s.charge_zone, s.charge_cod, s.pieces, s.charged_weight_g,
                     s.consignee_state, s.consignee_address, s.consignee_phone,
                     (o.id IS NULL OR o.created_at < NOW() - INTERVAL '58 days') AS outside_shopify,
@@ -459,6 +459,43 @@ router.get('/shipments', async (req, res) => {
             shipments: rows.map(({ line_items_json: j, ...r }) => ({ ...r, items: itemsOf(j, r.products_desc) })),
         });
     } catch (err) { fail(res, err, 'list shipments'); }
+});
+
+/**
+ * GET /pick-list.csv and /pick-list.pdf — the pick list for the shipments list as it is filtered
+ * (Ready to ship, Packed, Ready for pickup…): what is on those parcels, grouped by type, design,
+ * colour and size, like the orders pick list, with the parcels each line is for.
+ */
+const PICK_LISTS = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup', waiting_pickup: 'Awaiting pickup' };
+async function shipmentPickList(q) {
+    const { vals, where } = shipmentFilter(q);
+    const rows = (await db.query(
+        `SELECT s.awb, s.order_number, s.products_desc, o.line_items_json,
+                (SELECT ov.products_desc FROM shipping_overrides ov WHERE ov.order_number = s.order_number) AS edited
+           ${SHIPMENTS_FROM(where)} ORDER BY COALESCE(s.manifested_at, s.created_at) LIMIT 5000`, vals)).rows;
+    const what = PICK_LISTS[q.bucket] || 'Shipments';
+    const filtered = ['q', 'payment', 'manifested_from', 'manifested_to', 'ordered_from', 'ordered_to', 'product', 'color', 'variant_size', 'tags'].some(k => String(q[k] || '').trim());
+    const span = [q.manifested_from || q.manifested_to ? `AWB ${q.manifested_from || '…'} to ${q.manifested_to || '…'}` : '', q.payment || ''].filter(Boolean).join(' · ');
+    return require('../services/pick-list').buildForShipments(rows, {
+        label: `${what}${span ? ` · ${span}` : ''} · ${rows.length} parcel${rows.length === 1 ? '' : 's'}`,
+        note: `Parcels in Shipping > ${what}${filtered ? ', as filtered' : ''}. Items as on each parcel (edited sizes and quantities included).`,
+    });
+}
+router.get('/pick-list.csv', async (req, res) => {
+    try {
+        const { rows } = await shipmentPickList(req.query);
+        csvOut(res, `pick-list-${req.query.bucket || 'shipments'}-${stamp()}.csv`, rows.map(r => ({
+            type: r.type, edition: r.edition, color: r.color, size: r.size, qty: r.qty, rto: r.rto, print: r.qty - r.rto, orders: r.orders.join(' '),
+        })), [{ key: 'type', label: 'Product type' }, { key: 'edition', label: 'Edition' }, { key: 'color', label: 'Colour' }, { key: 'size', label: 'Size' }, { key: 'qty', label: 'Qty' }, { key: 'rto', label: 'From RTO shelf' }, { key: 'print', label: 'To print' }, { key: 'orders', label: 'Orders' }]);
+    } catch (err) { fail(res, err, 'make the pick list'); }
+});
+router.get('/pick-list.pdf', async (req, res) => {
+    try {
+        const { rows, summary, period } = await shipmentPickList(req.query);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="pick-list-${String(req.query.bucket || 'shipments').replace(/[^a-z_]/gi, '')}-${stamp()}.pdf"`);
+        require('../services/pick-list-pdf')({ rows, summary, period }).pipe(res);
+    } catch (err) { if (!res.headersSent) fail(res, err, 'make the pick list'); }
 });
 
 /** GET /shipments.csv — the list as it is filtered, every row. */
@@ -598,6 +635,22 @@ router.post('/shipments/:id/edit', manage, async (req, res) => {
 router.post('/shipments/:id/remake', manage, async (req, res) => {
     try { res.json(await shipping.remakeWithItems(Number(req.params.id), req.body || {}, me(req))); }
     catch (err) { fail(res, err, 'make the new AWB'); }
+});
+
+/**
+ * POST /shipments/back-to-ready { ids } — take parcels out of Ready for pickup and back to Ready to
+ * ship (not packed). Only in the CRM: Delhivery's API can't cancel a booked pickup, so tell them in
+ * the portal if they shouldn't come. Booking a pickup for them again moves them on.
+ */
+router.post('/shipments/back-to-ready', manage, async (req, res) => {
+    try {
+        const list = ids(req.body?.ids || []);
+        if (!list.length) return res.status(400).json({ error: 'Pick the parcels to move back' });
+        const r = await db.query(
+            `UPDATE shipments SET back_to_ready_at = now(), back_to_ready_by = $2, packed_at = NULL, packed_by = NULL, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ANY($1) AND bucket = 'waiting_pickup' RETURNING awb`, [list, me(req)]);
+        res.json({ moved: r.rows.length, awbs: r.rows.map(x => x.awb) });
+    } catch (err) { fail(res, err, 'move the parcels back'); }
 });
 
 router.post('/reattempt', manage, async (req, res) => {
