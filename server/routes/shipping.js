@@ -103,8 +103,12 @@ const BUCKETS = ['waiting_pickup', 'in_transit', 'out_for_delivery', 'ndr', 'rto
 const RETURNS = shipping.RETURN_BUCKETS;
 // As the portal splits them: an AWB with no pickup scheduled yet is "ready to ship"; once a pickup
 // is scheduled (or attempted) it is "ready for pickup".
-const READY_TO_SHIP = `s.bucket = 'waiting_pickup' AND COALESCE(s.status_code, 'X-UCI') = 'X-UCI'`;
-const READY_FOR_PICKUP = `s.bucket = 'waiting_pickup' AND NOT (${READY_TO_SHIP})`;
+// Before pickup: Ready to ship (AWB made, label to print and pack), Packed (scanned at the packing
+// bench), Ready for pickup (a pickup booked: Delhivery's status moves on from Manifest uploaded).
+const AWB_MADE = `s.bucket = 'waiting_pickup' AND COALESCE(s.status_code, 'X-UCI') = 'X-UCI'`;
+const READY_TO_SHIP = `${AWB_MADE} AND s.packed_at IS NULL`;
+const PACKED = `${AWB_MADE} AND s.packed_at IS NOT NULL`;
+const READY_FOR_PICKUP = `s.bucket = 'waiting_pickup' AND NOT (${AWB_MADE})`;
 // Shipments to customers only; return pickups are listed on their own.
 const FORWARD = `s.bucket <> ALL('{${RETURNS.join(',')}}')`;
 
@@ -153,6 +157,7 @@ function shipmentFilter(q) {
     const bucket = String(q.bucket || '');
     if (bucket === 'cancelled_open') where.push(`s.bucket = 'cancelled' AND s.cancel_kind = 'auto' AND s.cancel_handled IS NULL`);
     else if (bucket === 'ready_to_ship') where.push(READY_TO_SHIP);
+    else if (bucket === 'packed') where.push(PACKED);
     else if (bucket === 'ready_for_pickup') where.push(READY_FOR_PICKUP);
     else if (bucket === 'not_ready') where.push(`s.bucket = 'waiting_pickup' AND s.status_code IN ('FMEOD-152','X-PNP')`);
     else if (bucket === 'returns') where.push(`s.bucket = ANY('{${RETURNS.join(',')}}')`);
@@ -241,6 +246,7 @@ async function counts() {
     out.ndr_open = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE bucket = 'ndr' AND (ndr_action_at IS NULL OR ndr_action_at < status_at)`)).rows[0].n;
     out.not_ready = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE bucket = 'waiting_pickup' AND status_code IN ('FMEOD-152','X-PNP')`)).rows[0].n;
     out.ready_to_ship = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments s WHERE ${READY_TO_SHIP}`)).rows[0].n;
+    out.packed = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments s WHERE ${PACKED}`)).rows[0].n;
     out.ready_for_pickup = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments s WHERE ${READY_FOR_PICKUP}`)).rows[0].n;
     out.manual = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE source = 'manual'`)).rows[0].n;
     out.recreated = (await db.query(`SELECT COUNT(*)::int AS n FROM shipments WHERE recreated_from IS NOT NULL AND bucket = 'waiting_pickup'`)).rows[0].n;
@@ -423,7 +429,7 @@ const SHIP_SORT = {
     defaultSort: 'updated', tiebreak: 's.id',
 };
 // Oldest first where somebody has to act (waiting, failed, cancelled); newest first elsewhere.
-const ACT_ON = ['waiting_pickup', 'ready_to_ship', 'ready_for_pickup', 'ndr', 'cancelled', 'cancelled_open', 'not_ready', 'return_pickup'];
+const ACT_ON = ['waiting_pickup', 'ready_to_ship', 'packed', 'ready_for_pickup', 'ndr', 'cancelled', 'cancelled_open', 'not_ready', 'return_pickup'];
 
 /** GET /shipments?bucket=&q=&payment=&manifested_from=&ordered_from=&product=&color=&size=&sort=&page=&limit= */
 router.get('/shipments', async (req, res) => {
@@ -442,7 +448,7 @@ router.get('/shipments', async (req, res) => {
                     s.shipping_mode, s.consignee_name, s.consignee_city, s.consignee_pincode, s.destination, s.manifested_at, s.picked_up_at,
                     s.expected_delivery, s.delivered_at, s.ndr_attempts, s.ndr_reason, s.ndr_action, s.ndr_action_at,
                     s.cancelled_at, s.cancel_kind, s.cancel_handled, s.recreated_from, s.recreated_as, s.shopify_fulfilled, s.shopify_error,
-                    s.label_url, s.created_by, s.created_at, s.products_desc, o.created_at AS ordered_at, o.line_items_json, o.tags,
+                    s.label_url, s.created_by, s.created_at, s.products_desc, o.created_at AS ordered_at, o.line_items_json, o.tags, s.packed_at, s.packed_by,
                     s.charge_estimate, s.charge_zone, s.charge_cod, s.pieces, s.charged_weight_g,
                     s.consignee_state, s.consignee_address, s.consignee_phone,
                     (o.id IS NULL OR o.created_at < NOW() - INTERVAL '58 days') AS outside_shopify,

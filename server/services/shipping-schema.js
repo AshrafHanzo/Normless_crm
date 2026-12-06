@@ -161,6 +161,15 @@ async function ensureShippingSchema() {
             -- Surface or Express chosen for one order by the team, over the Express rules.
             ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS shipping_mode TEXT;
             ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS quantity INTEGER;
+            -- Packed: the packing bench scanned this AWB (Ready to ship → Packed → Ready for pickup).
+            ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_at TIMESTAMPTZ;
+            ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_by TEXT;
+            DO $pk$ BEGIN
+                IF to_regclass('packed_orders') IS NOT NULL THEN
+                    UPDATE shipments s SET packed_at = p.packed_at, packed_by = p.packed_by
+                      FROM packed_orders p WHERE p.awb = s.awb AND s.packed_at IS NULL;
+                END IF;
+            END $pk$;
 
             -- Delhivery order ids for manual shipments: M1001, M1002…
             CREATE SEQUENCE IF NOT EXISTS shipments_manual_seq START 1001;

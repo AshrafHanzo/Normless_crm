@@ -52,7 +52,8 @@ export default function Overview({ go, rev, settings }) {
         <section className="ship-group">
           <h3>Before shipping</h3>
           <Tile label="Pending AWB" n={c.pending_awb} onClick={() => go('shipments', 'pending')} />
-          <Tile label="Ready to ship" n={c.ready_to_ship} foot="AWB made, no pickup yet" onClick={() => go('shipments', 'ready_to_ship')} />
+          <Tile label="Ready to ship" n={c.ready_to_ship} foot="AWB made, not packed yet" onClick={() => go('shipments', 'ready_to_ship')} />
+          <Tile label="Packed" n={c.packed} foot="Scanned at the packing bench" onClick={() => go('shipments', 'packed')} />
           <Tile label="Ready for pickup" n={c.ready_for_pickup} foot={oldest ? `Oldest: ${plural(oldest, 'day')}` : null} onClick={() => go('shipments', 'ready_for_pickup')} />
         </section>
         <section className="ship-group">

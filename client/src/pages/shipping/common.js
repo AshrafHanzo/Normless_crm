@@ -4,6 +4,7 @@ export const BUCKETS = [
   { key: 'pending', label: 'Pending AWB' },
   { key: 'on_hold', label: 'On hold', sub: true },
   { key: 'ready_to_ship', label: 'Ready to ship' },
+  { key: 'packed', label: 'Packed' },
   { key: 'ready_for_pickup', label: 'Ready for pickup' },
   { key: 'in_transit', label: 'In transit' },
   { key: 'out_for_delivery', label: 'Out for delivery' },
@@ -38,7 +39,7 @@ Object.assign(BUCKET_LABEL, { return_pickup: 'Return: waiting for pickup', retur
  */
 export const shipLabel = (s) => {
   if (!s) return '—'
-  if (s.bucket === 'waiting_pickup') return !s.status_code || s.status_code === 'X-UCI' ? 'Ready to ship' : 'Ready for pickup'
+  if (s.bucket === 'waiting_pickup') return !s.status_code || s.status_code === 'X-UCI' ? (s.packed_at ? 'Packed' : 'Ready to ship') : 'Ready for pickup'
   return BUCKET_LABEL[s.bucket] || s.status || s.bucket
 }
 

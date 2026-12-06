@@ -10,7 +10,7 @@ import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, d
 const countOf = (counts, key) => (key === 'pending' ? counts.pending_awb : counts[key])
 const ORDER_LISTS = ['pending', 'on_hold']
 // Lists whose parcels still have a label worth printing.
-const LABEL_LISTS = ['ready_to_ship', 'ready_for_pickup', 'waiting_pickup', 'manual', 'all', 'in_transit', 'not_ready', 'recreated', 'recreated_all']
+const LABEL_LISTS = ['ready_to_ship', 'packed', 'ready_for_pickup', 'waiting_pickup', 'manual', 'all', 'in_transit', 'not_ready', 'recreated', 'recreated_all']
 const NO_FILTERS = { manifested_from: '', manifested_to: '', ordered_from: '', ordered_to: '', product: '', color: '', variant_size: '', tags: '' }
 
 /**
@@ -302,7 +302,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                   Release {pickedList.filter(o => o.held_at).length || ''}
                 </button>
               )}
-              {bucket === 'ready_to_ship' && canManage && (
+              {['ready_to_ship', 'packed'].includes(bucket) && canManage && (
                 <button className="btn btn-primary btn-sm" disabled={busy === 'pickup'}
                   onClick={() => setPickupForm(f => (f ? null : { date: istToday(), time: String(settings?.pickup_time || '18:00').slice(0, 5) }))}>
                   <Icon name="truck" size={14} /> Move {pickedList.length} to Ready for pickup
@@ -316,7 +316,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
             </div>
           </div>
         )}
-        {pickupForm && pickedList.length > 0 && bucket === 'ready_to_ship' && (
+        {pickupForm && pickedList.length > 0 && ['ready_to_ship', 'packed'].includes(bucket) && (
           <div className="ship-card ship-pickup-form">
             <div>
               <h3 style={{ margin: 0, fontSize: 14 }}>Book a Delhivery pickup for {plural(pickedList.length, 'parcel')}</h3>

@@ -196,6 +196,14 @@ router.post('/packed', async (req, res) => {
         if (!parcel) return res.status(404).json({ error: `"${code}" isn't an order, AWB or shipment the CRM knows — run a sync and scan it again.` });
         const orderNumber = parcel.ref;
 
+        // The AWB in hand is packed: Shipping lists it under Packed, ready to book a pickup.
+        // Not a dead or duplicate label, a cancelled order, or (unless insisted) a held one.
+        if (parcel.ship?.id && parcel.ship.bucket === 'waiting_pickup' && !parcel.warning && !parcel.order?.cancelled_at
+            && (!parcel.order?.on_hold || req.body?.force)) {
+            await db.query(`UPDATE shipments SET packed_at = COALESCE(packed_at, now()), packed_by = COALESCE(packed_by, $2) WHERE id = $1`,
+                [parcel.ship.id, req.user?.username || null]);
+        }
+
         const existing = await packedRow(orderNumber);
         if (existing) return res.json({ packed: existing, already: true });
 
