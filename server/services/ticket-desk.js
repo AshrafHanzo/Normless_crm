@@ -174,6 +174,15 @@ async function state(id, { light = false } = {}) {
             from: { id: back.id, awb: back.awb, bucket: back.bucket, label: back.label, payment_mode: back.payment_mode, cod_amount: Number(back.cod_amount) || 0, rto_reason: back.rto_reason },
             why: live && live.id !== back.id ? `A newer AWB ${live.awb} is already ${live.label.toLowerCase()}` : null }
         : { allowed: false, why: live ? `The parcel (AWB ${live.awb}) is ${live.label.toLowerCase()}, not coming back to us` : 'No parcel is coming back to us for this order' };
+    // A parcel that will never reach the customer though Delhivery doesn't say it is coming back:
+    // lost, marked delivered but not received, damaged on the way. The team can reship anyway,
+    // saying why (Delhivery usually refunds us for a lost parcel).
+    if (!reship.allowed && live && LOST_FROM.includes(live.bucket)) {
+        reship.anyway = {
+            from: { id: live.id, awb: live.awb, bucket: live.bucket, label: live.label, payment_mode: live.payment_mode, cod_amount: Number(live.cod_amount) || 0 },
+            reasons: LOST_REASONS, suggested: live.bucket === 'lost' ? LOST_REASONS[0] : t.courier_issue && LOST_REASONS.includes(t.courier_issue) ? t.courier_issue : null,
+        };
+    }
 
     // Other tickets for the same order or the same phone.
     const phone = await phoneOf(t);
@@ -327,17 +336,26 @@ async function dropReplacement(id, why, actor) {
 
 /* ── Reship once the parcel is back ─────────────────────────────────────────────────────── */
 
-async function reship(id, { payment_mode, cod_amount } = {}, actor) {
+// Reshipping a parcel that never came back needs a reason, and these are the ones that justify it.
+const LOST_REASONS = ['Lost or stuck in transit', 'Marked delivered, not received', 'Damaged in transit'];
+const LOST_FROM = ['delivered', 'in_transit', 'out_for_delivery', 'ndr', 'lost'];
+
+async function reship(id, { payment_mode, cod_amount, anyway_reason } = {}, actor) {
     const t = await ticketOf(id);
     const s = await state(id, { light: true });
-    if (!s.reship.allowed) throw fail(s.reship.why, 409);
+    let from = s.reship.from;
+    const anyway = !s.reship.allowed && s.reship.anyway && LOST_REASONS.includes(anyway_reason);
+    if (!s.reship.allowed && !anyway) throw fail(s.reship.anyway ? 'Say why it is being reshipped (lost, not received or damaged)' : s.reship.why, 409);
+    if (anyway) from = s.reship.anyway.from;
     const shipping = require('./shipping');
-    const item = { order_number: orderKey(t.order_number), recreate_of: s.reship.from.id };
+    const item = { order_number: orderKey(t.order_number), recreate_of: from.id };
     if (payment_mode === 'Prepaid' || payment_mode === 'COD') { item.payment_mode = payment_mode; item.cod_amount = payment_mode === 'COD' ? Number(cod_amount) || 0 : 0; }
     const r = await shipping.createMany([item], { actor, kind: 'reship' });
     if (!r.created?.length) throw fail(r.failed?.[0]?.error || 'Delhivery made no AWB', 502);
     const awb = r.created[0].awb;
-    await note(t, `Reshipped: new AWB ${awb} (the parcel ${s.reship.from.awb} came back to us).`, actor);
+    await note(t, anyway
+        ? `Reshipped: new AWB ${awb}, because AWB ${from.awb} was ${anyway_reason.toLowerCase()} (Delhivery showed it as ${from.label.toLowerCase()}).`
+        : `Reshipped: new AWB ${awb} (the parcel ${from.awb} came back to us).`, actor);
     const after = await update(t, {
         forward_awb: awb, action: 'Reshipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, waiting_for: null, changed_by: actor,
         ops_note: addNote(t, `${today()}: reshipped on AWB ${awb}.`),

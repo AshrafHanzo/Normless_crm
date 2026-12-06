@@ -99,6 +99,7 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [busy, setBusy] = useState(false)
   const [amount, setAmount] = useState('')
   const [why, setWhy] = useState('')
+  const [lostWhy, setLostWhy] = useState('')
   const [pickup, setPickup] = useState({})
   const [items, setItems] = useState('')
   const [qty, setQty] = useState(1)
@@ -124,6 +125,7 @@ export default function TicketDesk({ ticket, onSaved }) {
       setValue(x => x || String(r.address.value || ''))
     }
     if (r.reship?.from) { setPay(p => p || r.reship.from.payment_mode || 'Prepaid'); setCod(c => c || String(r.reship.from.cod_amount || '')) }
+    else if (r.reship?.anyway) setPay(p => p || 'Prepaid')
   }, [ticket.id])   // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load() }, [load])
 
@@ -342,6 +344,29 @@ export default function TicketDesk({ ticket, onSaved }) {
               <button type="button" className="btn btn-primary btn-sm" disabled={ro || (pay === 'COD' && !(Number(cod) > 0))}
                 onClick={() => act('reship', { payment_mode: pay, cod_amount: Number(cod) || 0 }, `${d.reship.early ? 'The parcel is not back yet. ' : ''}Make a new AWB for ${num} (${pay}${pay === 'COD' ? ` ${money(cod)}` : ''})?`, (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
                 {busy ? 'Working…' : 'Reship'}</button>
+            </div>
+          </>
+        ) : d.reship.anyway ? (
+          <>
+            <p className="packed-sub" style={sub}>
+              Delhivery shows AWB <b className="ship-mono">{d.reship.anyway.from.awb}</b> as <b>{d.reship.anyway.from.label.toLowerCase()}</b>.
+              If the parcel was lost, never reached the customer, or was damaged on the way, reship it: a new AWB replaces the old one in Shopify and the customer gets the new number.
+            </p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <select className="input" style={{ width: 260 }} value={lostWhy || d.reship.anyway.suggested || ''} disabled={ro} onChange={e => setLostWhy(e.target.value)}>
+                <option value="">Why reship?</option>
+                {d.reship.anyway.reasons.map(r => <option key={r} value={r}>{r}</option>)}
+              </select>
+              <select className="input" style={{ width: 130 }} value={pay === 'COD' ? 'COD' : 'Prepaid'} disabled={ro} onChange={e => setPay(e.target.value)}>
+                <option value="Prepaid">Prepaid</option><option value="COD">COD</option>
+              </select>
+              {pay === 'COD' && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>Collect ₹
+                <input className="input" type="number" min="0" style={{ width: 110 }} value={cod} disabled={ro} onChange={e => setCod(e.target.value)} /></label>}
+              <button type="button" className="btn btn-primary btn-sm" disabled={ro || !(lostWhy || d.reship.anyway.suggested) || (pay === 'COD' && !(Number(cod) > 0))}
+                onClick={() => act('reship', { payment_mode: pay === 'COD' ? 'COD' : 'Prepaid', cod_amount: Number(cod) || 0, anyway_reason: lostWhy || d.reship.anyway.suggested },
+                  `Send ${num} again on a new AWB because the parcel was ${String(lostWhy || d.reship.anyway.suggested).toLowerCase()}? A new piece goes from stock.`,
+                  (r) => `Reshipped on AWB ${r.awb}. The customer is told.`)}>
+                {busy ? 'Working…' : 'Reship anyway'}</button>
             </div>
           </>
         ) : <p className="packed-sub" style={sub}>Can't reship yet: {d.reship.why}.</p>
