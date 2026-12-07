@@ -93,7 +93,7 @@ function labelPages(p, ship) {
     const first = `<section class="label"><div class="frame">
 <div class="row" style="height:125px;overflow:hidden;padding-bottom:10px"><table height="100%" width="100%"><tbody><tr>
 <td style="width:33%;vertical-align:middle">${p.cl_logo ? `<span class="block"><img src="${esc(img(p.cl_logo))}" style="max-width:100%;max-height:125px"></span>` : `<span style="font-size:40px;font-weight:700;color:#000">${esc(p.snm || 'Normless')}</span>`}</td>
-<td style="width:34%;text-align:center;vertical-align:middle"></td>
+<td style="width:34%;text-align:center;vertical-align:middle">${ship?.priority ? '<span class="block" style="display:inline-block;background:#000;color:#fff;font-size:54px;font-weight:800;letter-spacing:4px;line-height:72px;padding:6px 22px;border-radius:8px">PRIORITY</span>' : ''}</td>
 <td style="width:33%;text-align:right;vertical-align:middle">${p.delhivery_logo ? `<span class="block"><img src="${esc(img(p.delhivery_logo))}" style="max-width:100%;max-height:125px;height:90px"></span>` : ''}</td>
 </tr></tbody></table></div><hr>
 <div class="row"><table width="100%" style="margin:20px 0 10px"><tbody>
@@ -114,7 +114,7 @@ ${p.oid_barcode ? `<span class="block" style="margin-top:16px"><img src="${esc(i
 <div class="row" style="height:560px">${productTable(items.slice(0, ROWS_FIRST), 550)}</div>
 ${footer(p, 1, pages)}</div></section>`;
     const rest = more.map((rows, i) => `<section class="label"><div class="frame">
-<div class="row" style="padding:10px 0"><span class="block" style="font-size:36px;color:#000;font-weight:500;line-height:50px">AWB#${awb}</span></div><hr>
+<div class="row" style="padding:10px 0"><span class="block" style="font-size:36px;color:#000;font-weight:500;line-height:50px">AWB#${awb}${ship?.priority ? ' <span style="background:#000;color:#fff;font-weight:800;padding:2px 14px;border-radius:6px;margin-left:16px">PRIORITY</span>' : ''}</span></div><hr>
 ${shipTo(p, ship)}<hr>
 <div class="row" style="height:1080px">${productTable(rows, 1060)}</div>
 ${footer(p, i + 2, pages)}</div></section>`);
@@ -166,7 +166,12 @@ async function labelsHtml(awbs, fetchSlips) {
     const slips = await fetchSlips(list);
     const byAwb = new Map(slips.map(p => [String(p.wbn || p.waybill), p]));
     const ships = (await db.query(
-        `SELECT s.*, o.line_items_json FROM shipments s LEFT JOIN orders o ON o.order_number = s.order_number WHERE s.awb = ANY($1)`, [list])).rows;
+        `SELECT s.*, o.line_items_json,
+                -- A Top priority support ticket on the order (open, or closed in the last 3 days): the
+                -- same rule as the Priority label in Shipping, so the packing bench sees it on the parcel.
+                EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = s.order_number AND pt.priority = 'Top'
+                          AND pt.raised_on > CURRENT_DATE - 60 AND (pt.status NOT IN ('Closed', 'Cancelled') OR pt.resolved_on >= CURRENT_DATE - 3)) AS priority
+           FROM shipments s LEFT JOIN orders o ON o.order_number = s.order_number WHERE s.awb = ANY($1)`, [list])).rows;
     const shipBy = new Map(ships.map(s => [String(s.awb), s]));
     const missing = list.filter(a => !byAwb.has(a));
     if (missing.length === list.length) throw Object.assign(new Error('Delhivery returned no label data for these AWBs'), { status: 502 });
