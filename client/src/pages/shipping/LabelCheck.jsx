@@ -6,7 +6,24 @@ import { dayTime, plural, openLabels } from './common'
 
 const STAGE = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup' }
 const STORE = 'ship_label_check'
-const bare = (v) => String(v || '').trim().toUpperCase().replace(/^#/, '').replace(/\s+/g, '')
+const bare = (v) => String(v || '').trim().toUpperCase().replace(/^\][A-Z]\d/, '').replace(/^#/, '').replace(/[^A-Z0-9-]/g, '')
+// Two labels read with no Enter between them arrive as one run of digits: split it back into AWBs.
+const splitRun = (c) => (/^\d+$/.test(c) && c.length > 14 && c.length % 14 === 0 ? c.match(/\d{14}/g) : [c])
+const EDITABLE = (el) => el && (el.isContentEditable || ['TEXTAREA', 'SELECT'].includes(el.tagName)
+  || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes(el.type)))
+
+// A short beep per scan, so the packer knows without looking at the screen.
+let audio
+const beep = (kind) => {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)()
+    const o = audio.createOscillator(), g = audio.createGain()
+    o.frequency.value = kind === 'ok' ? 880 : kind === 'dup' ? 520 : 220
+    g.gain.value = 0.08
+    o.connect(g); g.connect(audio.destination)
+    o.start(); o.stop(audio.currentTime + (kind === 'ok' ? 0.08 : 0.25))
+  } catch { /* no audio */ }
+}
 const VERDICT = {
   cancelled: 'Cancelled label: do not send', replaced: 'Replaced by a newer label', moving: 'Already with Delhivery',
   order_cancelled: 'Order cancelled', on_hold: 'Order on hold', unknown_awb: 'Not an AWB the CRM knows', unknown_order: 'Not an order the CRM knows', no_awb: 'Order has no AWB yet',
@@ -32,12 +49,15 @@ export default function LabelCheck({ rev }) {
   const toast = useToast()
   const [parcels, setParcels] = useState(null)
   const [codes, setCodes] = useState(load)
-  const [input, setInput] = useState('')
+  const [hasText, setHasText] = useState(false)
+  const [log, setLog] = useState([])          // the latest scans, newest first: { code, kind, text }
   const [stages, setStages] = useState({ ready_to_ship: true, packed: true, ready_for_pickup: true })
   const [picked, setPicked] = useState({})
   const [odd, setOdd] = useState({})          // scanned code → why it shouldn't go (from the status check)
   const [busy, setBusy] = useState('')
   const box = useRef(null)
+  const codesRef = useRef(codes)
+  codesRef.current = codes
 
   const refresh = useCallback(async () => {
     const r = await apiFetch('/api/shipping/label-check')
@@ -75,26 +95,47 @@ export default function LabelCheck({ rev }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stray.join('|')])
 
+  // Reads the latest scans from a ref, so scans arriving back to back never work on a stale list.
   const add = (text) => {
-    const list = String(text || '').split(/[\s,;]+/).map(bare).filter(x => x.length >= 4)
+    const list = String(text || '').split(/[\s,;]+/).map(bare).flatMap(splitRun).filter(x => x.length >= 4)
+    if (box.current) box.current.value = ''
+    setHasText(false)
     if (!list.length) return
-    const next = [...codes]
-    let dup = 0
+    const next = [...codesRef.current]
     const seen = new Set(next.map(c => index.get(c)?.id).filter(Boolean))
+    const entries = []
     for (const c of list) {
-      const id = index.get(c)?.id
-      if (next.includes(c) || (id && seen.has(id))) dup++
-      else { next.push(c); if (id) seen.add(id) }
+      const p = index.get(c)
+      if (next.includes(c) || (p && seen.has(p.id))) { entries.push({ code: c, kind: 'dup', text: `${p?.order_number || c} was already scanned` }); continue }
+      next.push(c)
+      if (p) { seen.add(p.id); entries.push({ code: c, kind: 'ok', text: `${p.order_number || p.delhivery_order} · ${STAGE[p.stage]}` }) }
+      else entries.push({ code: c, kind: 'stray', text: "Not waiting for pickup: take it out of the pile" })
     }
-    if (list.length === 1) {
-      const p = index.get(list[0])
-      if (dup) toast.info(`${list[0]} was already scanned`)
-      else if (p) toast.success(`${p.order_number || p.delhivery_order} · ${STAGE[p.stage]}`)
-      else toast.warning(`${list[0]} isn't waiting for pickup`)
-    } else toast.success(`${plural(list.length - dup, 'label')} added${dup ? `, ${dup} already scanned` : ''}`)
+    codesRef.current = next
     setCodes(next)
-    setInput('')
+    const stamp = Date.now()
+    const fresh = [...entries].reverse().map((e, i) => ({ ...e, key: `${stamp}-${i}` }))
+    setLog(l => [...fresh, ...l].slice(0, 8))
+    beep(entries.some(e => e.kind === 'stray') ? 'stray' : entries.every(e => e.kind === 'dup') ? 'dup' : 'ok')
   }
+
+  // A scanner types like a keyboard. Keys pressed while the box isn't focused (after a click on the
+  // page, a toast, a checkbox) still go to the scan box, so no label is lost.
+  useEffect(() => {
+    const onKey = (e) => {
+      const el = document.activeElement
+      if (el === box.current || EDITABLE(el) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (document.querySelector('.confirm-overlay')) return
+      if (e.key === 'Enter') { if (box.current?.value) { e.preventDefault(); add(box.current.value) } return }
+      if (e.key.length !== 1 || !box.current) return
+      e.preventDefault()
+      box.current.value += e.key
+      setHasText(true)
+      box.current.focus()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  })
 
   const toggle = (p) => setPicked(x => { const n = { ...x }; if (n[p.id]) delete n[p.id]; else n[p.id] = true; return n })
   const allPicked = missing.length > 0 && missing.every(p => picked[p.id])
@@ -107,7 +148,8 @@ export default function LabelCheck({ rev }) {
   }
   const reset = async () => {
     if (!(await toast.confirm({ title: 'Start a new check?', message: `The ${plural(codes.length, 'scan')} so far are cleared.`, confirmLabel: 'Start again' }))) return
-    setCodes([]); setPicked({}); setOdd({}); box.current?.focus()
+    codesRef.current = []
+    setCodes([]); setPicked({}); setOdd({}); setLog([]); box.current?.focus()
   }
 
   if (!parcels) return <div className="loader"><div className="spinner" /></div>
@@ -120,11 +162,11 @@ export default function LabelCheck({ rev }) {
 
       <section className="ship-card" style={{ margin: '0 0 14px' }}>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-          <input ref={box} className="input" style={{ flex: '1 1 320px', fontSize: 16 }} value={input} autoComplete="off"
-            placeholder="Scan a label, or paste many AWBs" onChange={e => setInput(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); add(input) } }}
+          <input ref={box} className="input" style={{ flex: '1 1 320px', fontSize: 16 }} defaultValue="" autoComplete="off" autoFocus
+            placeholder="Scan a label, or paste many AWBs" onChange={e => setHasText(!!e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Tab') { if (e.currentTarget.value.trim()) { e.preventDefault(); add(e.currentTarget.value) } } }}
             onPaste={e => { const t = e.clipboardData.getData('text'); if (/[\s,;]/.test(t.trim())) { e.preventDefault(); add(t) } }} />
-          <button type="button" className="btn btn-primary" disabled={!input.trim()} onClick={() => add(input)}>Add</button>
+          <button type="button" className="btn btn-primary" disabled={!hasText} onClick={() => { add(box.current?.value); box.current?.focus() }}>Add</button>
           <button type="button" className="btn btn-secondary" onClick={refresh}>Refresh list</button>
           {codes.length > 0 && <button type="button" className="btn btn-secondary" onClick={reset}>New check</button>}
         </div>
@@ -141,6 +183,16 @@ export default function LabelCheck({ rev }) {
           <span style={{ color: missing.length ? 'var(--danger)' : 'var(--success)' }}><b style={{ fontSize: 22 }}>{missing.length}</b> missing</span>
           {stray.length > 0 && <span style={{ color: 'var(--warning)' }}><b style={{ fontSize: 22 }}>{stray.length}</b> shouldn't go</span>}
         </div>
+        {log.length > 0 && (
+          <div className="scan-log">
+            {log.map((e, i) => (
+              <div key={e.key} className={`scan-log-row scan-log-${e.kind}`} style={i ? { opacity: 0.7 } : undefined}>
+                <Icon name={e.kind === 'ok' ? 'check' : e.kind === 'dup' ? 'info' : 'alert'} size={14} />
+                <b className="ship-mono">{e.code}</b><span>{e.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {stray.length > 0 && (

@@ -4976,3 +4976,12 @@ p.wdb-sub { margin: 0; }
 .tk-timeline .tk-old { color: var(--text-muted); text-decoration: line-through; }
 .tk-check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
 .tk-check input { margin-top: 3px; }
+
+/* Label check: the latest scans, newest first */
+.scan-log { display: flex; flex-direction: column; gap: 4px; }
+.scan-log-row { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-color); }
+.scan-log-row:first-child { font-size: 15px; padding: 9px 12px; }
+.scan-log-ok { color: var(--success); background: rgba(34, 197, 94, 0.08); }
+.scan-log-dup { color: var(--text-secondary); }
+.scan-log-stray { color: var(--warning); background: rgba(245, 158, 11, 0.1); border-color: var(--warning); }
+.scan-log-row span { color: var(--text-primary); }
