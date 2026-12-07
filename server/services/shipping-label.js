@@ -26,6 +26,23 @@ function when(v) {
 const ROWS_FIRST = 4;   // product rows that fit on the first page
 const ROWS_MORE = 11;   // and on each page after it
 
+/**
+ * "Dr Doom Hoodie - Green / L x1, Doomsday Mask x2" as label lines, each priced like the order's
+ * line for the same product (the same variant if there is one).
+ */
+function itemsFromText(text, orderLines) {
+    return String(text || '').split(',').map(x => x.trim()).filter(Boolean).map(part => {
+        const m = part.match(/^(.*?)\s*x\s*(\d+)\s*$/i);
+        const body = (m ? m[1] : part).trim();
+        const cut = body.lastIndexOf(' - ');
+        const title = cut > 0 ? body.slice(0, cut).trim() : body;
+        const variant = cut > 0 ? body.slice(cut + 3).trim() : '';
+        const same = orderLines.filter(l => String(l.title || '').trim().toLowerCase() === title.toLowerCase());
+        const match = same.find(l => String(l.variant || '').trim().toLowerCase() === variant.toLowerCase()) || same[0];
+        return { title, variant, quantity: m ? Number(m[2]) : 1, price: match?.price ?? null, sku: match?.sku };
+    });
+}
+
 /** The products on the label: the order's lines with prices, or Delhivery's description. */
 function productsOf(p, ship) {
     let lines = [];
@@ -34,6 +51,12 @@ function productsOf(p, ship) {
     // What this parcel really holds when it differs from the order: a size swapped on a support
     // ticket, or a ticket's re-send of some of the order's pieces (set by Stock allocation).
     if (Array.isArray(ship?.label_items) && ship.label_items.length) lines = ship.label_items;
+    // Items changed for this parcel (a reship or a remake in another size or quantity): the AWB was
+    // made with them, so they are what it carries, with each item's price from the order.
+    else if (lines.length && ship?.products_desc && ship?.edited_items) {
+        const parsed = itemsFromText(ship.products_desc, lines);
+        if (parsed.length) lines = parsed;
+    }
     // A typed-in (manual) shipment, or details changed for this parcel: what Delhivery holds wins.
     if (!lines.length || (ship?.source === 'manual' && !ship?.label_items?.length)) {
         return [{ name: p.prd || ship?.products_desc || 'Apparel', sub: '', qty: p.qty || ship?.pieces || 1, price: null, total: Number(p.rs) || null }];
@@ -167,6 +190,8 @@ async function labelsHtml(awbs, fetchSlips) {
     const byAwb = new Map(slips.map(p => [String(p.wbn || p.waybill), p]));
     const ships = (await db.query(
         `SELECT s.*, o.line_items_json,
+                -- The parcel's items were changed (shipment details saved for the order, e.g. a reship in another size).
+                EXISTS (SELECT 1 FROM shipping_overrides ov WHERE ov.order_number = s.order_number AND ov.products_desc IS NOT NULL) AS edited_items,
                 -- A Top priority support ticket on the order (open, or closed in the last 3 days): the
                 -- same rule as the Priority label in Shipping, so the packing bench sees it on the parcel.
                 EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = s.order_number AND pt.priority = 'Top'
