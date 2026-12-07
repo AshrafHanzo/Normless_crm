@@ -7,7 +7,7 @@ const who = (u) => (!u ? 'Automatic' : u === 'ai-agent' ? 'AI agent' : String(u)
 const FIELD = {
   status: 'Ticket', progress: 'Work', action: 'Action', assigned_to: 'With', priority: 'Priority', nature: 'Request',
   reason: 'Why', forward_awb: 'Forward AWB', return_awb: 'Return AWB', payment_status: 'Replacement paid',
-  refund_status: 'Refund', replacement_status: 'Replacement', courier_status: 'Delhivery case', courier_ref: 'Delhivery ticket no.',
+  refund_status: 'Refund', replacement_status: 'Replacement', courier_status: 'Delhivery case', courier_ref: 'Delhivery ticket no.', no_repeat: "Don't let the AI raise this again",
 }
 const nice = (field, v) => {
   if (v == null || v === '') return field === 'priority' ? 'Normal' : '—'

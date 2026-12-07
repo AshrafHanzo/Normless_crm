@@ -469,6 +469,37 @@ async function createTicket(f) {
     });
 }
 
+/**
+ * A closed ticket of the same kind for this customer that the team marked "don't let the AI raise
+ * this again": the agent explains it instead of raising another. Same kind = same reason, or the
+ * same request type. Same customer = the order, the phone, the email, or the chat or email thread.
+ * Returns what the agent needs to explain it, or null.
+ */
+async function repeatBlocked({ order_number = null, reason = null, phone = null, email = null, convId = null, threadId = null }) {
+    const nature = reason ? TICKET_REASONS[reason] || null : null;
+    const p10 = String(phone || '').replace(/\D/g, '').slice(-10) || null;
+    const t = (await db.query(
+        `SELECT ref_no, reason, nature, status, action, ops_note, customer_message, request, TO_CHAR(resolved_on, 'YYYY-MM-DD') AS closed_on
+           FROM support_tickets
+          WHERE no_repeat AND status IN ('Closed', 'Cancelled')
+            AND (reason = $1 OR ($2::text IS NOT NULL AND nature = $2))
+            AND (($3::text IS NOT NULL AND order_number = $3)
+              OR ($4::text IS NOT NULL AND RIGHT(regexp_replace(COALESCE(customer_phone, ''), '\\D', '', 'g'), 10) = $4)
+              OR ($5::text IS NOT NULL AND LOWER(customer_email) = LOWER($5))
+              OR ($6::int IS NOT NULL AND wa_conversation_id = $6)
+              OR ($7::int IS NOT NULL AND email_thread_id = $7))
+          ORDER BY id DESC LIMIT 1`, [reason, nature, order_number, p10 && p10.length === 10 ? p10 : null, email, convId, threadId])).rows[0];
+    if (!t) return null;
+    const ref = `CS-${String(t.ref_no).padStart(4, '0')}`;
+    return {
+        not_raised: true, previous_ticket: ref, previous_status: t.status, closed_on: t.closed_on || undefined,
+        what_they_asked: t.request ? String(t.request).slice(0, 300) : undefined,
+        what_we_did: t.action || undefined, team_note: t.ops_note ? String(t.ops_note).slice(0, 500) : undefined,
+        last_update_sent: t.customer_message ? String(t.customer_message).slice(0, 300) : undefined,
+        instruction: `The team closed ${ref} for this same request and asked that it is not raised again. Do NOT raise a new ticket and do not promise one. Explain kindly what was decided and done on ${ref}, and the policy behind it (use the team note and the lessons), and that the decision stands. Only if the customer raises something genuinely new (a different problem, new facts or proof), call ask_team instead.`,
+    };
+}
+
 async function raiseTicket(c, input, actor) {
     const reason = Object.keys(TICKET_REASONS).includes(input.reason) ? input.reason : null;
     const digits = String(input.order_number || '').match(/\d{3,}/)?.[0];
@@ -480,6 +511,8 @@ async function raiseTicket(c, input, actor) {
         `SELECT ref_no FROM support_tickets WHERE order_number = $1 AND reason = $2 AND status = 'Open' LIMIT 1`, [num, reason])).rows[0];
     if (dup) return { already_open: `CS-${String(dup.ref_no).padStart(4, '0')}`, note: 'A ticket for this is already open; the team is on it.' };
     const order = (await db.query(`SELECT email FROM orders WHERE order_number = $1`, [num])).rows[0];
+    const blocked = await repeatBlocked({ order_number: num, reason, phone: c.phone, email: order?.email, convId: c.id });
+    if (blocked) return blocked;
     const id = await createTicket({
         actor, source: 'WhatsApp', order_number: num, reason, request: input.request,
         customer_name: c.customer_name || String(c.profile_name || '').replace(/^~/, '') || null,
@@ -1048,4 +1081,4 @@ async function tryIt(turns) {
     });
 }
 
-module.exports = { run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, closeQuiet, mediaArrived, requestFor, createTicket, afterTicket, chartUrl, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };
+module.exports = { repeatBlocked, run, schedule, sweep, start, answer, tryIt, status, trackShipment, inboxSql, inboxStates, ticketUpdated, ticketNews, polish, idleClose, closeQuiet, mediaArrived, requestFor, createTicket, afterTicket, chartUrl, EXCHANGE_FEE_TOOL, AFTER_DELIVERY, MODELS, TICKET_REASONS, STABLE, playbook };

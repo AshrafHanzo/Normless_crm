@@ -138,7 +138,7 @@ const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, custo
                 customer_email, source, nature, reason, payment_status, request, status, progress, priority,
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
                 customer_message, customer_message_at, customer_message_by,
-                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify, replacement_status, qc_at, waiting_for, ready_at,
+                refund_kind, refund_amount, refund_basis, refund_payment_id, refund_status, refund_proposed_at, refund_id, refund_by, refund_at, refund_error, order_cancelled_at, order_cancelled_by, order_cancel_shopify, no_repeat, replacement_status, qc_at, waiting_for, ready_at,
                 courier_status, courier_issue, courier_awb, courier_ref, courier_details, courier_raised_at, courier_raised_by, courier_reply, courier_reply_at, return_mode, replacement_order,
                 TO_CHAR(raised_on,'YYYY-MM-DD') AS raised_on,
                 TO_CHAR(resolved_on,'YYYY-MM-DD') AS resolved_on,
@@ -351,6 +351,7 @@ const WRITABLE = {
     raised_on: isoDate, resolved_on: isoDate,
     // Only "Top" means anything; anything else clears it.
     priority: (v) => (String(v ?? '').trim().toLowerCase() === 'top' ? 'Top' : null),
+    no_repeat: (v) => v === true || v === 'true' || v === 1,
 };
 
 /**

@@ -62,11 +62,16 @@ async function parcelOf(num) {
 }
 
 /** The customer's open ticket of this reason on the order, or a new one (raised by the agent). */
-async function ticketFor(num, reason, request, owner, { extra = {} } = {}) {
+async function ticketFor(num, reason, request, owner, { extra = {}, checkRepeat = false } = {}) {
     const open = (await db.query(
         `SELECT * FROM support_tickets WHERE order_number = $1 AND reason = $2 AND status NOT IN ('Closed','Cancelled') ORDER BY id DESC LIMIT 1`,
         [num, reason])).rows[0];
     if (open) return { ticket: open, created: false };
+    // A closed ticket the team marked "don't raise again": the caller explains it instead.
+    if (checkRepeat && !owner.trusted) {
+        const blocked = await require('./nl-agent').repeatBlocked({ order_number: num, reason, phone: owner.phone, email: owner.email, convId: owner.convId, threadId: owner.threadId });
+        if (blocked) return { blocked };
+    }
     const agent = require('./nl-agent');
     // A chat's name and phone live on its contact (and the Shopify customer behind it).
     const conv = owner.convId ? (await db.query(
@@ -338,7 +343,9 @@ async function proposeRefund(input, owner) {
         if (amount <= 0) return { nothing_to_refund: true, note: 'Nothing was paid online on this order, so there is nothing to refund.' };
     }
 
-    const { ticket } = await ticketFor(num, 'Cancel & Refund', `${why}. Refund ₹${amount}: ${basis}.`, owner);
+    const got = await ticketFor(num, 'Cancel & Refund', `${why}. Refund ₹${amount}: ${basis}.`, owner, { checkRepeat: true });
+    if (got.blocked) return got.blocked;
+    const { ticket } = got;
     if (['proposed', 'done'].includes(ticket.refund_status)) {
         return { already: ticket.refund_status, ticket: ref(ticket.ref_no), amount: Number(ticket.refund_amount), note: ticket.refund_status === 'done' ? 'This refund has already been sent.' : 'This refund is already waiting for the team to approve.' };
     }
@@ -407,7 +414,9 @@ async function rtoReship(input, owner) {
         });
         return { ...facts, ...link };
     }
-    const { ticket, created } = await ticketFor(num, 'Failed Shipment', `Reship ${num} after RTO (AWB ${p.awb}: ${facts.reason}). Courier side, so no fee.`, owner);
+    const got = await ticketFor(num, 'Failed Shipment', `Reship ${num} after RTO (AWB ${p.awb}: ${facts.reason}). Courier side, so no fee.`, owner, { checkRepeat: true });
+    if (got.blocked) return { ...facts, ...got.blocked };
+    const { ticket, created } = got;
     return { ...facts, ticket: ref(ticket.ref_no), created, note: `Reship ticket ${ref(ticket.ref_no)} is raised, free of charge. Tell them the team ships it again once the parcel is back with us.` };
 }
 

@@ -2263,6 +2263,9 @@ async function ensureSupportSchema() {
             -- stands, whoever makes it (the team, the AI agent, the automatic stages). changed_by
             -- is set by a save that knows who it is, and cleared again so it never sticks.
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS changed_by TEXT;
+            -- "Don't let the AI raise this again": once the ticket is closed, the AI agent explains it
+            -- instead of opening another ticket of the same kind for the same customer.
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS no_repeat BOOLEAN NOT NULL DEFAULT false;
             -- A case raised with Delhivery's support for this ticket (lost, marked delivered, damaged…):
             -- open while we wait for them, resolved once they answered and the customer was told.
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS courier_status TEXT;
@@ -2296,6 +2299,7 @@ async function ensureSupportSchema() {
                 IF NEW.progress IS DISTINCT FROM OLD.progress THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'progress', OLD.progress, NEW.progress, who); END IF;
                 IF NEW.action IS DISTINCT FROM OLD.action THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'action', OLD.action, NEW.action, who); END IF;
                 IF NEW.assigned_to IS DISTINCT FROM OLD.assigned_to THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'assigned_to', OLD.assigned_to, NEW.assigned_to, who); END IF;
+                IF NEW.no_repeat IS DISTINCT FROM OLD.no_repeat THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'no_repeat', CASE WHEN OLD.no_repeat THEN 'on' ELSE 'off' END, CASE WHEN NEW.no_repeat THEN 'on' ELSE 'off' END, who); END IF;
                 IF NEW.priority IS DISTINCT FROM OLD.priority THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'priority', OLD.priority, NEW.priority, who); END IF;
                 IF NEW.nature IS DISTINCT FROM OLD.nature THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'nature', OLD.nature, NEW.nature, who); END IF;
                 IF NEW.reason IS DISTINCT FROM OLD.reason THEN INSERT INTO support_ticket_history (ticket_id, field, old_value, new_value, changed_by) VALUES (NEW.id, 'reason', OLD.reason, NEW.reason, who); END IF;

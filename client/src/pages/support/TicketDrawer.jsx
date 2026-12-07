@@ -566,6 +566,11 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                   onChange={e => setF({ priority: e.target.checked ? 'Top' : '' })} />
                 <span><b>Top priority</b> <span className="packed-sub" style={{ margin: 0, maxWidth: 'none', display: 'inline' }}>an angry customer, or a delay on our side: listed first and done first</span></span>
               </label>
+              <label className="tk-check">
+                <input type="checkbox" checked={!!form.no_repeat} disabled={ro}
+                  onChange={e => setF({ no_repeat: e.target.checked })} />
+                <span><b>Don't let the AI raise this again</b> <span className="packed-sub" style={{ margin: 0, maxWidth: 'none', display: 'inline' }}>once closed, the AI explains this ticket and our policy to the customer instead of opening another one like it</span></span>
+              </label>
               {!isNew && <AssignTicket ticket={ticket} canEdit={canEdit} onSaved={saved} />}
             </section>
 

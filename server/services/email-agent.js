@@ -227,6 +227,8 @@ async function raiseTicket(thread, input) {
         await attachThreadPhotos(dup.id, thread.id);
         return { already_open: `CS-${String(dup.ref_no).padStart(4, '0')}`, note: 'A ticket for this is already open; the team is on it. Any photos were added to it.' };
     }
+    const blocked = await agent.repeatBlocked({ order_number: num, reason, email: thread.customer_email, threadId: thread.id });
+    if (blocked) return blocked;
     const phone = (await db.query(`SELECT customer_phone FROM packed_orders WHERE order_number = $1 AND customer_phone IS NOT NULL LIMIT 1`, [num])).rows[0]?.customer_phone || null;
     const id = await agent.createTicket({
         actor: 'ai-agent', source: 'Email', order_number: num, reason, request: input.request,
