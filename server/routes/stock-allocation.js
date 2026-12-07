@@ -77,6 +77,30 @@ router.post('/batches/:id/ready', manage, async (req, res) => {
     } catch (err) { fail(res, err, 'move the batch to Ready for pickup'); }
 });
 
+/**
+ * GET /batches/:id/pick-sheet.pdf and .csv?tiers= — the pick list grouped by garment type, design,
+ * colour and size with the orders, the same sheet as Ready to ship and Ready for pickup, for the
+ * batch's parcels (or the groups chosen).
+ */
+router.get('/batches/:id/pick-sheet.pdf', async (req, res) => {
+    try {
+        const { rows, summary, period } = await alloc.pickSheet(id(req.params.id), req.query.tiers);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="pick-list-batch-${id(req.params.id)}.pdf"`);
+        require('../services/pick-list-pdf')({ rows, summary, period }).pipe(res);
+    } catch (err) { if (!res.headersSent) fail(res, err, 'make the pick list'); }
+});
+router.get('/batches/:id/pick-sheet.csv', async (req, res) => {
+    try {
+        const { rows } = await alloc.pickSheet(id(req.params.id), req.query.tiers);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="pick-list-batch-${id(req.params.id)}.csv"`);
+        res.send(toCsv(rows.map(r => ({ type: r.type, edition: r.edition, color: r.color, size: r.size, qty: r.qty, rto: r.rto, print: r.qty - r.rto, orders: r.orders.join(' ') })), [
+            { key: 'type', label: 'Product type' }, { key: 'edition', label: 'Edition' }, { key: 'color', label: 'Colour' }, { key: 'size', label: 'Size' },
+            { key: 'qty', label: 'Qty' }, { key: 'rto', label: 'From RTO shelf' }, { key: 'print', label: 'To print' }, { key: 'orders', label: 'Orders' }]));
+    } catch (err) { fail(res, err, 'make the pick list'); }
+});
+
 /** POST /batches/:id/qc — run the duplicate check again. */
 router.post('/batches/:id/qc', async (req, res) => {
     try { res.json(await alloc.duplicateCheck(id(req.params.id))); } catch (err) { fail(res, err, 'check for duplicates'); }

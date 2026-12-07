@@ -1110,7 +1110,31 @@ async function pickList(batchId, tiers = null) {
     return rows.filter(r => r.allocated && (!t || t.includes(r.tier)));
 }
 
+/**
+ * The grouped pick list (garment type, design, colour, size, qty, with the orders) for a batch's
+ * parcels, the same sheet Ready to ship and Ready for pickup have. `tiers` limits it to the groups
+ * chosen. Items are the parcel's own: the pieces given, plus the rest of the order's items.
+ */
+async function pickSheet(batchId, tiers = null) {
+    const { batch, rows } = await get(batchId);
+    const t = tiersOf(tiers);
+    const given = rows.filter(r => r.allocated && (!t || t.includes(r.tier)));
+    const orders = given.length ? (await db.query(
+        `SELECT order_number, line_items_json FROM orders WHERE order_number = ANY($1)`, [[...new Set(given.map(r => r.order_number))]])).rows : [];
+    const byOrder = new Map(orders.map(o => [o.order_number, parseLines(o.line_items_json).map(li => ({
+        title: li.title, variant: variantOf(li), quantity: Number(li.quantity) || 1, price: Number(li.price) || 0, shopify_product_id: li.shopify_product_id || null,
+    }))]));
+    const parcels = given.map(r => ({ order_number: r.order_number, items: labelItems(r, byOrder.get(r.order_number) || []) }));
+    const names = { 1: 'Top priority', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' };
+    const groups = [...new Set(given.map(r => r.tier))].sort().map(x => names[x]).join(', ');
+    return require('./pick-list').buildForItems(parcels, {
+        label: `Stock batch #${batch.id} · ${given.length} parcel${given.length === 1 ? '' : 's'}`,
+        note: `${groups || 'No parcels'}${t ? ' (the groups chosen)' : ''}. Items as on each parcel, size changes included.`,
+    });
+}
+
 module.exports = {
+    pickSheet,
     ensureSchema, preview, save, setCancelWhy, failReason, failFix, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
     // for tests
     _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },

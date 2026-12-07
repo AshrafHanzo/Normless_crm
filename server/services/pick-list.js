@@ -95,6 +95,24 @@ async function buildForShipments(rows, period = {}) {
     return group(orders, period);
 }
 
+/**
+ * The pick list for parcels given as items: [{ order_number, items: [{ title, variant, quantity,
+ * shopify_product_id? }] }]. A line with no product id is matched to its product by title, so its
+ * garment type is still known. Used for a stock allocation batch.
+ */
+async function buildForItems(parcels, period = {}) {
+    const index = await inv.productIndex();
+    const byTitle = new Map([...index.values()].map(p => [String(p.title || '').trim().toLowerCase(), p]));
+    const orders = parcels.map(p => ({
+        order_number: p.order_number,
+        items: (p.items || []).map(it => ({
+            ...it,
+            shopify_product_id: it.shopify_product_id || byTitle.get(String(it.title || '').trim().toLowerCase())?.shopify_id || null,
+        })),
+    }));
+    return group(orders, period);
+}
+
 /** One row per type + design + colour + size from [{ order_number, items }]. */
 async function group(orders, { from, to, label, note } = {}) {
     const index = await inv.productIndex();
@@ -166,4 +184,4 @@ async function group(orders, { from, to, label, note } = {}) {
 const COLUMNS = ['Product type', 'Edition', 'Colour', 'Size', 'Qty', 'From RTO shelf', 'To print', 'Orders'];
 const toRow = (r) => [r.type, r.edition, r.color, r.size, r.qty, r.rto, r.qty - r.rto, r.orders.join(' ')];
 
-module.exports = { build, buildForShipments, COLUMNS, toRow, TYPE_LABEL, SIZE_RANK };
+module.exports = { build, buildForShipments, buildForItems, COLUMNS, toRow, TYPE_LABEL, SIZE_RANK };

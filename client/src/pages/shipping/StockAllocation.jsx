@@ -3,6 +3,7 @@ import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
 import { day, plural, openLabels, statusText } from './common'
+import PickListExport from '../../components/PickListExport'
 
 const istToday = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10)
 const HOW = {
@@ -439,7 +440,10 @@ function Batch({ id, canManage, changed, open, onBack }) {
           <button className="btn btn-primary" onClick={printNew} title="Only the labels made for this batch, not the ones already in hand"><Icon name="printer" size={15} /> Print the new labels ({fresh.length})</button>
         )}
         <button className="btn btn-secondary" onClick={print} disabled={!withAwbSel.length}><Icon name="download" size={15} /> Print {allSel ? 'all labels' : 'these labels'} ({withAwbSel.length})</button>
-        <button className="btn btn-secondary" onClick={() => csv()}><Icon name="download" size={15} /> Pick list</button>
+        <PickListExport endpoint={`/api/stock-allocation/batches/${id}/pick-sheet`} label="Pick list" className="btn btn-secondary"
+          query={tiersOut ? `tiers=${tiersOut.join(',')}` : ''}
+          note={`What is on this batch's parcels${allSel ? '' : ' (the groups chosen)'}, grouped by type, edition, colour and size, with the orders. The PDF is the same sheet as in Ready to ship.`} />
+        <button className="btn btn-secondary" onClick={() => csv()} title="Each order in the order to pack it, with its AWB"><Icon name="download" size={15} /> Packing order (CSV)</button>
         {canManage && batch.status !== 'discarded' && withAwbSel.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
           <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup{allSel ? '' : ` (${withAwbSel.length})`}</button>
         )}
