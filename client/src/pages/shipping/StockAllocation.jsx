@@ -95,6 +95,10 @@ export default function StockAllocation({ canManage, changed, open }) {
             top-priority tickets (and customers who wanted to cancel), other tickets, waiting labels, then orders with no AWB.
             Hoodie + mask orders go before single items. An order gets all its pieces or waits.
           </p>
+          <p className="packed-sub" style={{ margin: '6px 0 0', maxWidth: 'none' }}>
+            <strong>Counted as a mix?</strong> Type the sizes together on one line, e.g. <em>XL, 2XL, 3XL</em> with 55 pieces. They share the 55,
+            and any size can take from it; the result shows how many of each size to pull.
+          </p>
         </div>
         <datalist id="sa-products">{products.map(p => <option key={p.product} value={p.product}>{`${p.waiting} waiting`}</option>)}</datalist>
         {lines.map((l, i) => (
@@ -106,7 +110,7 @@ export default function StockAllocation({ canManage, changed, open }) {
               </div>
               <div className="input-group">
                 <label htmlFor={`sa-s-${i}`}>Size</label>
-                <input id={`sa-s-${i}`} list={`sa-sizes-${i}`} value={l.size} placeholder="M, L, XL or One size" onChange={e => setLine(i, { size: e.target.value })} />
+                <input id={`sa-s-${i}`} list={`sa-sizes-${i}`} value={l.size} placeholder="M, or a mix: XL, 2XL, 3XL" onChange={e => setLine(i, { size: e.target.value })} />
                 <datalist id={`sa-sizes-${i}`}>{sizesOf(l.product).map(s => <option key={s.size} value={s.size}>{`${s.waiting} waiting`}</option>)}</datalist>
               </div>
               <div className="input-group">
@@ -179,7 +183,8 @@ function Summary({ summary, rows }) {
             {summary.map(s => (
               <tr key={`${s.product}|${s.size}`}>
                 <td data-label="Product" className="cell-primary">{s.product}</td>
-                <td data-label="Size">{s.size}</td>
+                <td data-label="Size">{s.size}
+                  {s.split && <div className="packed-sub" style={{ margin: 0 }}>{s.split.filter(z => z.given || z.waiting).map(z => `${z.size}: ${z.given} given, ${z.waiting} wanted`).join(' · ')}</div>}</td>
                 <td data-label="In hand">{s.stock}</td>
                 <td data-label="Given">{s.given}</td>
                 <td data-label="Left" style={s.left ? { color: 'var(--success)', fontWeight: 600 } : undefined}>{s.left}</td>
@@ -316,6 +321,10 @@ function Batch({ id, canManage, changed, open, onBack }) {
     load()
   }
   const print = () => openLabels(apiFetch, toast, { awbs: withAwb.map(r => r.awb) })
+  // Labels made for this batch (new AWBs, re-made, support re-sends) or changed with Delhivery: the
+  // ones not already in hand. A kept waiting label was printed when its AWB was made.
+  const fresh = withAwb.filter(r => r.how !== 'label' || (r.needs || []).some(n => n.from_size))
+  const printNew = () => openLabels(apiFetch, toast, { awbs: fresh.map(r => r.awb) })
   const csv = async (only) => {
     const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv${only ? `?only=${only}` : ''}`, { responseType: 'blob' })
     if (!r || r.error) return toast.error(r?.error || 'Download failed')
@@ -398,7 +407,10 @@ function Batch({ id, canManage, changed, open, onBack }) {
             {batch.prepare_state === 'running' ? 'Preparing…' : failed.length && failed.length === todo.length ? 'Retry failed' : 'Prepare AWBs'}
           </button>
         )}
-        <button className="btn btn-secondary" onClick={print} disabled={!withAwb.length}><Icon name="download" size={15} /> Print labels ({withAwb.length})</button>
+        {fresh.length > 0 && fresh.length < withAwb.length && (
+          <button className="btn btn-primary" onClick={printNew} title="Only the labels made for this batch, not the ones already in hand"><Icon name="printer" size={15} /> Print the new labels ({fresh.length})</button>
+        )}
+        <button className="btn btn-secondary" onClick={print} disabled={!withAwb.length}><Icon name="download" size={15} /> Print all labels ({withAwb.length})</button>
         <button className="btn btn-secondary" onClick={() => csv()}><Icon name="download" size={15} /> Pick list</button>
         {canManage && batch.status !== 'discarded' && withAwb.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
           <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup</button>
