@@ -212,20 +212,6 @@ export default function TicketDesk({ ticket, onSaved }) {
           Waiting for {d.stage.waiting_for === 'rto' ? 'the RTO parcel' : 'the return pickup'} to reach us; this ticket moves to Approve & refund by itself when it does.</p>}
       </div>
 
-      {d.related?.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <span className="packed-sub" style={{ ...sub, fontWeight: 600 }}>Related tickets ({d.related.length})</span>
-          {d.related.map(r => (
-            <div key={r.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
-              <Link to={`/support?focus=${r.id}`} className="ship-mono">{r.ref}</Link>
-              <span>{r.reason || r.nature || '—'}</span>
-              <span className={`status-badge ${['Closed'].includes(r.status) ? 'fulfilled' : r.status === 'Cancelled' ? 'cancelled' : 'pending'}`}>{['Closed', 'Cancelled'].includes(r.status) ? r.status : r.progress || 'Pending'}</span>
-              <span className="packed-sub" style={sub}>{r.same_order ? r.order_number : `${r.order_number || 'no order'} · same phone`} · {dateOf(r.raised_on)}{r.action ? ` · ${r.action}` : ''}{r.assigned_to ? ` · with ${String(r.assigned_to).split('@')[0]}` : ''}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
       <div className="chip-picker">
         {ACTIONS.map(a => (
           <button key={a.key} type="button" className={`chip ${tab === a.key ? 'chip-on' : ''}`} onClick={() => setTab(a.key)}>{a.label}</button>

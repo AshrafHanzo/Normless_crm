@@ -540,6 +540,19 @@ const withTicket = async (out) => {
 const actor = (req) => req.user?.username || null;
 const tid = (req) => parseInt(req.params.id, 10) || 0;
 
+/** GET /tickets/:id/related — the customer's other tickets (same order, phone or email). */
+router.get('/tickets/:id/related', async (req, res) => {
+    try { res.json(await desk().related(tid(req))); } catch (err) { deskReply(res, err, 'list the related tickets'); }
+});
+/** POST /tickets/:id/stage { stage } — Pending, In progress, Closed or Cancelled, from a list. */
+router.post('/tickets/:id/stage', canEdit, async (req, res) => {
+    try { res.json(await withTicket(await desk().setStage(tid(req), String(req.body?.stage || ''), actor(req)))); } catch (err) { deskReply(res, err, 'change the ticket'); }
+});
+/** POST /tickets/:id/duplicate { of } — close this ticket as a duplicate of `of`; the customer is told. */
+router.post('/tickets/:id/duplicate', canEdit, async (req, res) => {
+    try { res.json(await withTicket(await desk().closeDuplicate(tid(req), parseInt(req.body?.of, 10) || 0, actor(req)))); } catch (err) { deskReply(res, err, 'close the duplicate'); }
+});
+
 /** GET /team — who a ticket can be moved to. */
 router.get('/team', async (req, res) => {
     try { res.json({ team: await desk().team() }); } catch (err) { deskReply(res, err, 'list the team'); }

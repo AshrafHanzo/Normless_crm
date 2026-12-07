@@ -185,15 +185,8 @@ async function state(id, { light = false } = {}) {
         };
     }
 
-    // Other tickets for the same order or the same phone.
     const phone = await phoneOf(t);
-    const related = (await db.query(
-        `SELECT id, ref_no, order_number, reason, nature, status, progress, action, TO_CHAR(raised_on, 'YYYY-MM-DD') AS raised_on, assigned_to
-           FROM support_tickets
-          WHERE id <> $1 AND (($2::text IS NOT NULL AND order_number = $2)
-                OR ($3::text IS NOT NULL AND RIGHT(regexp_replace(COALESCE(customer_phone, ''), '\\D', '', 'g'), 10) = $3))
-          ORDER BY raised_on DESC, id DESC LIMIT 20`, [t.id, num, phone])).rows
-        .map(r => ({ ...r, ref: ref(r.ref_no), same_order: r.order_number === num }));
+    const related = await relatedOf(t);
 
     // The customer's other orders, by phone.
     const others = phone ? (await db.query(
@@ -570,6 +563,80 @@ async function courierUpdate(id, { ref: theirRef, reply, send_to_customer = fals
     return { ticket: after };
 }
 
+/* ── The customer's other tickets, and closing duplicates ─────────────────────────────────── */
+
+const FINISHED = ['Closed', 'Cancelled'];
+
+/**
+ * Other tickets for the same order, phone or email, newest first. `duplicate` marks an open one
+ * asking for the same thing (same reason or request type) while this ticket is open too.
+ */
+async function relatedOf(t) {
+    const num = orderKey(t.order_number);
+    const phone = await phoneOf(t);
+    const email = clean(t.customer_email).toLowerCase() || null;
+    const rows = (await db.query(
+        `SELECT id, ref_no, order_number, reason, nature, request, source, status, progress, action, priority, assigned_to,
+                refund_status, courier_status, TO_CHAR(raised_on, 'YYYY-MM-DD') AS raised_on, created_by
+           FROM support_tickets
+          WHERE id <> $1 AND (($2::text IS NOT NULL AND order_number = $2)
+                OR ($3::text IS NOT NULL AND RIGHT(regexp_replace(COALESCE(customer_phone, ''), '\\D', '', 'g'), 10) = $3)
+                OR ($4::text IS NOT NULL AND LOWER(customer_email) = $4))
+          ORDER BY raised_on DESC, id DESC LIMIT 30`, [t.id, num, phone, email])).rows;
+    const open = !FINISHED.includes(t.status);
+    return rows.map(r => ({
+        ...r, ref: ref(r.ref_no), same_order: !!num && r.order_number === num,
+        request: r.request ? clean(r.request).slice(0, 220) : null,
+        duplicate: open && !FINISHED.includes(r.status) && (!num || !r.order_number || r.order_number === num)
+            && ((r.reason && r.reason === t.reason) || (r.nature && r.nature === t.nature)),
+    }));
+}
+
+async function related(id) {
+    const t = await ticketOf(id);
+    return { ticket: { id: t.id, ref: ref(t.ref_no), status: t.status }, related: await relatedOf(t) };
+}
+
+/** Move a ticket to a stage from a list (Pending, In progress, Closed, Cancelled); the customer hears what changed. */
+const STAGES = {
+    pending: { status: 'Open', progress: 'Pending', resolved_on: null },
+    in_progress: { status: 'Open', progress: 'In Progress', resolved_on: null },
+    closed: { status: 'Closed', progress: 'Completed' },
+    cancelled: { status: 'Cancelled' },
+};
+async function setStage(id, stage, actor) {
+    const t = await ticketOf(id);
+    const fields = STAGES[stage];
+    if (!fields) throw fail('Pick Pending, In progress, Closed or Cancelled');
+    const next = { ...fields, changed_by: actor };
+    if (['closed', 'cancelled'].includes(stage) && !FINISHED.includes(t.status)) next.resolved_on = today();
+    const after = await update(t, next, null, actor);
+    require('./nl-agent').ticketUpdated(t, after).catch(() => {});
+    return { ticket: after };
+}
+
+/**
+ * Close `dupId` as a duplicate of `keepId` (the same customer asking again for the same thing): it
+ * is cancelled with a note on both tickets, and the customer is told it was closed as a duplicate
+ * and that updates come on the one kept.
+ */
+async function closeDuplicate(dupId, keepId, actor) {
+    if (Number(dupId) === Number(keepId)) throw fail('A ticket can\'t be a duplicate of itself');
+    const dup = await ticketOf(dupId);
+    const keep = await ticketOf(keepId);
+    if (FINISHED.includes(dup.status)) throw fail(`${ref(dup.ref_no)} is already ${dup.status.toLowerCase()}`, 409);
+    if (dup.refund_status === 'proposed') throw fail(`${ref(dup.ref_no)} has a refund waiting for approval: approve or turn it down first`, 409);
+    if (dup.courier_status === 'open') throw fail(`${ref(dup.ref_no)} has an open Delhivery case: resolve it first, or close the other ticket instead`, 409);
+    const dupRef = ref(dup.ref_no), keepRef = ref(keep.ref_no);
+    await note(dup, `Closed as a duplicate of ${keepRef} by ${String(actor || '').split('@')[0]}.`, actor);
+    await note(keep, `${dupRef} (${dup.reason || dup.nature || 'same request'}) was closed as a duplicate of this ticket.${dup.request ? ` It said: "${clean(dup.request).slice(0, 300)}"` : ''}`, actor);
+    const after = await update(dup, {
+        status: 'Cancelled', resolved_on: today(), changed_by: actor,
+        ops_note: addNote(dup, `${today()}: closed as a duplicate of ${keepRef}.`),
+    }, `Your request ${dupRef} was a duplicate of ${keepRef}, which our team is already working on, so we have closed ${dupRef}. You will get every update on ${keepRef}.`, actor);
+    return { ticket: after, kept: keepRef };
+}
+
 /* ── Moving a ticket to someone else ────────────────────────────────────────────────────── */
 
 async function team() {
@@ -598,4 +665,4 @@ function start() {
     setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
 }
 
-module.exports = { COURIER_ISSUES, courierRaise, courierUpdate, state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };
+module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

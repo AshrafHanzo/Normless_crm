@@ -16,6 +16,7 @@ import TicketDesk from './TicketDesk'
 import AssignTicket from './AssignTicket'
 import TicketHistory from './TicketHistory'
 import DelhiveryCase from './DelhiveryCase'
+import RelatedTickets from './RelatedTickets'
 import { BUCKET_BADGE, shipLabel } from '../shipping/common'
 
 const today = () => new Date().toLocaleDateString('en-CA')
@@ -388,6 +389,8 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
 
         <div className="drawer-body">
           <form id="support-ticket-form" className="support-form" onSubmit={save}>
+            {/* The customer's other tickets first: duplicates are closed from here. */}
+            {!isNew && <RelatedTickets ticket={ticket} canEdit={canEdit} onChanged={() => setVersion(v => v + 1)} />}
             {/* ── Customer and order ── */}
             <section className="tk-card">
               <div className="tk-card-head"><h3>Customer &amp; order</h3></div>
