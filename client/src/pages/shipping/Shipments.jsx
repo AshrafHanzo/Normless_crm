@@ -28,6 +28,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
   const [search, setSearch] = useState(searchSeed || '')
   const [term, setTerm] = useState('')
   const [payment, setPayment] = useState('')
+  const [priorityOnly, setPriorityOnly] = useState(false)
   const [packed, setPacked] = useState('')
   const [filters, setFilters] = useState(NO_FILTERS)
   const [showFilters, setShowFilters] = useState(false)
@@ -60,15 +61,15 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
     return () => clearTimeout(x)
   }, [listKey, showFilters]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { const x = setTimeout(() => setTerm(search.trim()), 350); return () => clearTimeout(x) }, [search])
-  useEffect(() => { t.resetPage(); setPicked({}) }, [bucket, term, payment, packed, filters]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { t.resetPage(); setPicked({}) }, [bucket, term, payment, packed, filters, priorityOnly]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const params = () => {
     const f = { q: term, ...filters }
     if (isOrders) {
       delete f.manifested_from; delete f.manifested_to
-      return { ...f, packed, hold: isHold ? 'only' : '' }
+      return { ...f, packed, hold: isHold ? 'only' : '', priority: priorityOnly ? '1' : '' }
     }
-    return { ...f, bucket: bucket === 'all' ? '' : bucket, payment }
+    return { ...f, bucket: bucket === 'all' ? '' : bucket, payment, priority: priorityOnly ? '1' : '' }
   }
 
   useEffect(() => {
@@ -84,7 +85,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
     })
     return () => { live = false }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bucket, term, payment, packed, filters, t.key, rev])
+  }, [bucket, term, payment, packed, filters, priorityOnly, t.key, rev])
 
   const download = async () => {
     setBusy('csv')
@@ -241,6 +242,10 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
               <option value="">COD and prepaid</option><option value="COD">COD</option><option value="Prepaid">Prepaid</option>
             </select>
           )}
+          <button type="button" className={`btn btn-secondary ${priorityOnly ? 'ship-filter-on' : ''}`} aria-pressed={priorityOnly} onClick={() => setPriorityOnly(v => !v)}
+            title="Orders with a Top priority support ticket">
+            {priorityOnly ? '★ Priority only' : '☆ Priority'}
+          </button>
           <button type="button" className={`btn btn-secondary ${activeFilters ? 'ship-filter-on' : ''}`} onClick={() => setShowFilters(v => !v)} aria-expanded={showFilters}>
             <Icon name="filter" size={15} /> Filters{activeFilters ? ` (${activeFilters})` : ''}
           </button>
@@ -380,7 +385,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                   {rows.map(o => (
                     <tr key={o.order_number}>
                       <td><input type="checkbox" checked={!!picked[o.order_number]} onChange={() => toggle(o)} aria-label={`Select ${o.order_number}`} /></td>
-                      <td data-label="Order" className="cell-primary">{o.order_number}<div className="packed-sub">{dayTime(o.created_at)}</div>{o.tags && <div className="ship-tags">Tags: {o.tags.split(/\s*,\s*/).join(' | ')}</div>}
+                      <td data-label="Order" className="cell-primary">{o.order_number}{o.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title="Top priority support ticket">Priority</span>}<div className="packed-sub">{dayTime(o.created_at)}</div>{o.tags && <div className="ship-tags">Tags: {o.tags.split(/\s*,\s*/).join(' | ')}</div>}
                         {o.cancelled_awb && <div className="packed-sub" style={{ color: 'var(--danger)' }}>Auto-cancelled before</div>}
                         {o.on_hold && <span className="status-badge on-hold" style={{ marginTop: 4 }}>{o.held_at ? 'On hold' : 'On hold in Shopify'}</span>}
                         {o.held_at && <div className="ship-hold-note">{o.hold_reason}{o.held_by ? ` · ${o.held_by}, ${day(o.held_at)}` : ''}</div>}
@@ -426,7 +431,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                     return (
                       <tr key={s.id} onClick={() => open(s.id)} style={{ cursor: 'pointer' }}>
                         <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!picked[s.id]} onChange={() => toggle(s)} aria-label={`Select ${s.awb}`} /></td>
-                        <td data-label="Order · AWB" className="cell-primary">{s.order_number || s.delhivery_order || '—'}{s.shipping_mode === 'Express' && <span className="ship-mode-chip" style={{ marginLeft: 6 }}>Express</span>}<div className="packed-sub ship-mono">{s.awb}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
+                        <td data-label="Order · AWB" className="cell-primary">{s.order_number || s.delhivery_order || '—'}{s.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title="Top priority support ticket">Priority</span>}{s.shipping_mode === 'Express' && <span className="ship-mode-chip" style={{ marginLeft: 6 }}>Express</span>}<div className="packed-sub ship-mono">{s.awb}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
                           {s.ordered_at && <div className="packed-sub">ordered {day(s.ordered_at)}</div>}</td>
                         <td data-label="Customer">{s.consignee_name || '—'}<div className="packed-sub">{[s.consignee_city || s.destination, s.consignee_pincode].filter(Boolean).join(' · ')}</div></td>
                         <td data-label="Items" style={{ maxWidth: 240 }}>{(s.items || []).slice(0, 2).join(', ') || '—'}{(s.items || []).length > 2 ? ` +${s.items.length - 2}` : ''}</td>
@@ -436,6 +441,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                         ) : <span style={{ color: 'var(--text-muted)' }}>—</span>}</td>
                         <td data-label="Status">
                           <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{shipLabel(s)}</span>
+                          {s.priority && <span className="status-badge cancelled" style={{ marginLeft: 4 }}>Top priority</span>}
                           <div className="packed-sub" style={['FMEOD-152', 'X-PNP'].includes(s.status_code) ? { color: 'var(--warning)' } : undefined}>{statusText(s)}</div>
                           {s.recreated_as && <div className="packed-sub">Re-created as <span className="ship-mono">{s.recreated_as}</span></div>}
                         </td>

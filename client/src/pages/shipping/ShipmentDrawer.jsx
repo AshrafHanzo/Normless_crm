@@ -99,6 +99,7 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
             <h2 style={{ margin: 0, fontSize: 18, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
               {s.order_number || 'No order'} · {s.consignee_name || '—'}
               <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{shipLabel(s)}</span>
+              {data.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title={`CS-${String(data.priority.ref_no).padStart(4, '0')} ${data.priority.reason || ''}`}>Top priority · CS-{String(data.priority.ref_no).padStart(4, '0')}</span>}
             </h2>
             <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>
               AWB <span className="ship-mono">{s.awb}</span>{s.expected_delivery && ` · expected by ${dayTime(s.expected_delivery)}`}

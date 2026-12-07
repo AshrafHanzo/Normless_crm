@@ -169,6 +169,7 @@ function shipmentFilter(q) {
     else if (BUCKETS.includes(bucket) || RETURNS.includes(bucket)) { vals.push(bucket); where.push(`s.bucket = $${vals.length}`); }
     else where.push(FORWARD);
     if (q.payment === 'COD' || q.payment === 'Prepaid') { vals.push(q.payment); where.push(`s.payment_mode = $${vals.length}`); }
+    if (q.priority === '1') where.push(PRIORITY('s.order_number'));
     if (q.via === 'crm' || q.via === 'portal') { vals.push(q.via); where.push(`s.created_via = $${vals.length}`); }
     if (q.source === 'manual' || q.source === 'shopify') { vals.push(q.source); where.push(`COALESCE(s.source, 'shopify') = $${vals.length}`); }
     dateRange(`COALESCE(s.manifested_at, s.created_at)`, q.manifested_from, q.manifested_to, vals, where);
@@ -204,6 +205,7 @@ function pendingFilter(q) {
     }
     if (q.packed === 'yes') where += ' AND p.id IS NOT NULL';
     if (q.packed === 'no') where += ' AND p.id IS NULL';
+    if (q.priority === '1') where += ` AND ${PRIORITY('o.order_number')}`;
     const extra = [];
     dateRange('o.created_at', q.ordered_from, q.ordered_to, vals, extra);
     const items = itemFilter(q, vals);
@@ -213,6 +215,10 @@ function pendingFilter(q) {
     if (extra.length) where += ` AND ${extra.join(' AND ')}`;
     return { vals, where };
 }
+// Priority: the order has a support ticket marked Top priority that is open (or closed in the last
+// three days, so a ticket closed when its parcel was made still marks the parcel), raised in the last 60 days.
+const PRIORITY = (col) => `EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = ${col} AND pt.priority = 'Top'
+    AND pt.raised_on > CURRENT_DATE - 60 AND (pt.status NOT IN ('Closed', 'Cancelled') OR pt.resolved_on >= CURRENT_DATE - 3))`;
 const PENDING_FROM = (where) => `FROM orders o
     LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
     LEFT JOIN packed_orders p ON p.order_number = o.order_number
@@ -369,6 +375,7 @@ router.get('/pending', async (req, res) => {
                     COALESCE(NULLIF(p.customer_name, ''), TRIM(CONCAT(c.first_name, ' ', c.last_name))) AS customer_name,
                     COALESCE(ov.city, o.ship_city, p.ship_city) AS ship_city, COALESCE(ov.pincode, o.ship_pincode, p.ship_pincode) AS ship_pincode, p.packed_at, p.packed_by,
                     (SELECT u.error FROM shipping_unserviceable u WHERE u.order_number = o.order_number AND u.resolved_at IS NULL) AS unserviceable,
+                    ${PRIORITY('o.order_number')} AS priority,
                     ov.products_desc AS edited_products,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_at END AS edited_at,
                     CASE WHEN COALESCE(ov.name, ov.phone, ov.address, ov.city, ov.state, ov.pincode, ov.products_desc) IS NOT NULL THEN ov.updated_by END AS edited_by,
@@ -389,7 +396,7 @@ router.get('/pending', async (req, res) => {
                     held_at: r.held_at, held_by: r.held_by, hold_reason: r.hold_reason, shopify_hold: r.shopify_hold,
                     cod: String(r.financial_status || '').toLowerCase() === 'pending',
                     customer_name: r.customer_name || '', city: r.ship_city || '', pincode: r.ship_pincode || '',
-                    packed_at: r.packed_at, packed_by: r.packed_by, cancelled_awb: r.cancelled_awb, unserviceable: r.unserviceable || null,
+                    packed_at: r.packed_at, packed_by: r.packed_by, cancelled_awb: r.cancelled_awb, unserviceable: r.unserviceable || null, priority: !!r.priority,
                     edited_at: r.edited_at, edited_by: r.edited_by,
                     // Products changed in the shipment details (a new size) are what ships, so they show instead.
                     items: r.edited_products ? r.edited_products.split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(x => x.trim().replace(/\s+-\s+/, ' / ').replace(/\s+x1$/, '').replace(/\s+x(\d+)$/, ' ×$1')) : items.map(lineText).filter(Boolean),
@@ -450,6 +457,7 @@ router.get('/shipments', async (req, res) => {
                     s.expected_delivery, s.delivered_at, s.ndr_attempts, s.ndr_reason, s.ndr_action, s.ndr_action_at,
                     s.cancelled_at, s.cancel_kind, s.cancel_handled, s.recreated_from, s.recreated_as, s.shopify_fulfilled, s.shopify_error,
                     s.label_url, s.created_by, s.created_at, s.products_desc, o.created_at AS ordered_at, o.line_items_json, o.tags, s.packed_at, s.packed_by, s.back_to_ready_at,
+                    ${PRIORITY('s.order_number')} AS priority,
                     s.charge_estimate, s.charge_zone, s.charge_cod, s.pieces, s.charged_weight_g,
                     s.consignee_state, s.consignee_address, s.consignee_phone,
                     (o.id IS NULL OR o.created_at < NOW() - INTERVAL '58 days') AS outside_shopify,
@@ -535,7 +543,10 @@ router.get('/shipments/:id', async (req, res) => {
         if (!row) return res.status(404).json({ error: 'Shipment not found' });
         const ticket = (await db.query(
             `SELECT id, ref_no, status FROM support_tickets WHERE order_number = $1 ORDER BY id DESC LIMIT 1`, [row.order_number])).rows[0] || null;
-        res.json({ shipment: row, ticket, tracking_url: shipping.trackingUrl(row.awb) });
+        const priority = row.order_number ? (await db.query(
+            `SELECT pt.id, pt.ref_no, pt.reason FROM support_tickets pt WHERE ${PRIORITY('$1')} AND pt.order_number = $1 AND pt.priority = 'Top'
+              ORDER BY pt.id DESC LIMIT 1`, [row.order_number])).rows[0] || null : null;
+        res.json({ shipment: { ...row, priority: !!priority }, ticket, priority, tracking_url: shipping.trackingUrl(row.awb) });
     } catch (err) { fail(res, err, 'load the shipment'); }
 });
 
