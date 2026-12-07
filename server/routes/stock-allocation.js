@@ -66,14 +66,14 @@ router.put('/tickets/:id/cancel-why', manage, async (req, res) => {
 
 /** POST /batches/:id/prepare — make the AWBs (runs in the background). */
 router.post('/batches/:id/prepare', manage, async (req, res) => {
-    try { res.json(await alloc.prepare(id(req.params.id), me(req))); } catch (err) { fail(res, err, 'prepare the batch'); }
+    try { res.json(await alloc.prepare(id(req.params.id), me(req), req.body?.tiers)); } catch (err) { fail(res, err, 'prepare the batch'); }
 });
 
 /** POST /batches/:id/ready { date, time, book } — book the pickup, close the tickets, check for duplicates. */
 router.post('/batches/:id/ready', manage, async (req, res) => {
     try {
         const b = req.body || {};
-        res.json(await alloc.moveToPickup(id(req.params.id), { date: b.date, time: b.time, book: b.book !== false }, me(req)));
+        res.json(await alloc.moveToPickup(id(req.params.id), { date: b.date, time: b.time, book: b.book !== false, tiers: b.tiers }, me(req)));
     } catch (err) { fail(res, err, 'move the batch to Ready for pickup'); }
 });
 
@@ -89,7 +89,7 @@ router.post('/batches/:id/qc', async (req, res) => {
 router.get('/batches/:id/picklist.csv', async (req, res) => {
     try {
         const failed = req.query.only === 'failed';
-        const rows = (await alloc.pickList(id(req.params.id))).filter(r => !failed || r.state === 'failed');
+        const rows = (await alloc.pickList(id(req.params.id), req.query.tiers)).filter(r => !failed || r.state === 'failed');
         const out = rows.map(r => ({
             Rank: r.rank, Group: r.tier, Order: r.order_number, Ticket: r.ticket_ref ? `CS-${String(r.ticket_ref).padStart(4, '0')}` : '',
             Customer: r.customer || '', City: r.city || '', ...(failed ? { Pincode: r.pincode || '' } : {}),

@@ -785,15 +785,23 @@ const running = new Set();
  * a size was swapped), re-make an auto-cancelled one, get an AWB for an order, or send a ticket's
  * re-send. Runs in the background; the batch shows how far it got.
  */
-async function prepare(batchId, actor) {
+/** [1, 3] / "1,3" → [1, 3]; nothing or junk → null (every group). */
+function tiersOf(v) {
+    const list = (Array.isArray(v) ? v : String(v ?? '').split(/[\s,]+/)).map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 4);
+    return list.length ? [...new Set(list)] : null;
+}
+
+async function prepare(batchId, actor, tiers = null) {
+    tiers = tiersOf(tiers);
     await ensureSchema();
     const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [batchId])).rows[0];
     if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
     if (b.status !== 'open') throw Object.assign(new Error(`This batch is ${b.status}`), { status: 409 });
     if (running.has(batchId) || b.prepare_state === 'running') throw Object.assign(new Error('Already preparing this batch'), { status: 409 });
     const rows = (await db.query(
-        `SELECT * FROM stock_batch_rows WHERE batch_id = $1 AND allocated AND state IN ('waiting', 'failed') ORDER BY rank`, [batchId])).rows;
-    if (!rows.length) throw Object.assign(new Error('Nothing left to prepare in this batch'), { status: 400 });
+        `SELECT * FROM stock_batch_rows WHERE batch_id = $1 AND allocated AND state IN ('waiting', 'failed')
+            AND ($2::int[] IS NULL OR tier = ANY($2)) ORDER BY rank`, [batchId, tiers])).rows;
+    if (!rows.length) throw Object.assign(new Error(tiers ? 'Nothing left to prepare in the groups you chose' : 'Nothing left to prepare in this batch'), { status: 400 });
     running.add(batchId);
     await db.query(`UPDATE stock_batches SET prepare_state = 'running', prepare_note = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [batchId]);
     runPrepare(batchId, rows, actor)
@@ -900,7 +908,8 @@ async function settle(rows, res, ok, bad) {
  * Book the pickup for the batch's parcels that have none yet, then close their support tickets
  * and tell those customers, then check for duplicates.
  */
-async function moveToPickup(batchId, { date, time, book = true } = {}, actor) {
+async function moveToPickup(batchId, { date, time, book = true, tiers = null } = {}, actor) {
+    tiers = tiersOf(tiers);
     await ensureSchema();
     const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [batchId])).rows[0];
     if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
@@ -908,8 +917,12 @@ async function moveToPickup(batchId, { date, time, book = true } = {}, actor) {
     if (b.prepare_state === 'running') throw Object.assign(new Error('Wait for Prepare to finish first'), { status: 409 });
     const rows = (await db.query(
         `SELECT r.*, s.bucket, s.status_code FROM stock_batch_rows r LEFT JOIN shipments s ON s.awb = r.awb
-          WHERE r.batch_id = $1 AND r.allocated AND r.state IN ('prepared', 'closed') AND r.awb IS NOT NULL ORDER BY r.rank`, [batchId])).rows;
-    if (!rows.length) throw Object.assign(new Error('No parcels in this batch have an AWB yet: run Prepare first'), { status: 400 });
+          WHERE r.batch_id = $1 AND r.allocated AND r.state IN ('prepared', 'closed') AND r.awb IS NOT NULL
+            AND ($2::int[] IS NULL OR r.tier = ANY($2)) ORDER BY r.rank`, [batchId, tiers])).rows;
+    if (!rows.length) throw Object.assign(new Error(tiers ? 'No parcels in the groups you chose have an AWB yet' : 'No parcels in this batch have an AWB yet: run Prepare first'), { status: 400 });
+    // Only some groups chosen: the others (labels already in hand, say) are left alone and the batch stays open for them.
+    const present = (await db.query(`SELECT DISTINCT tier FROM stock_batch_rows WHERE batch_id = $1 AND allocated`, [batchId])).rows.map(x => x.tier);
+    const partial = !!tiers && present.some(t => !tiers.includes(t));
 
     // Parcels with an AWB and no pickup yet ("Ready to ship"); the rest already have one booked.
     const toBook = rows.filter(r => r.bucket === 'waiting_pickup' && (r.status_code || 'X-UCI') === 'X-UCI').map(r => r.awb);
@@ -917,12 +930,13 @@ async function moveToPickup(batchId, { date, time, book = true } = {}, actor) {
     if (toBook.length && book !== false) {
         pickup = await shipping.bookPickup({ date, time, count: toBook.length, awbs: toBook }, actor);
     }
-    await db.query(`UPDATE stock_batches SET status = 'ready', pickup = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-        [batchId, JSON.stringify({ booked: book === false ? 0 : toBook.length, skipped_booking: book === false, already: rows.length - toBook.length, at: new Date(), by: actor || null, response: pickup || null })]);
+    await db.query(`UPDATE stock_batches SET status = $3, pickup = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [batchId, JSON.stringify({ booked: book === false ? 0 : toBook.length, skipped_booking: book === false, already: rows.length - toBook.length, at: new Date(), by: actor || null, response: pickup || null, groups: tiers || null }),
+            partial ? b.status : 'ready']);
 
     const closed = await closeTickets(rows.filter(r => r.ticket_id && r.state === 'prepared'), actor);
     const qc = await duplicateCheck(batchId);
-    return { booked: book === false ? 0 : toBook.length, already: rows.length - toBook.length, pickup, closed, qc };
+    return { booked: book === false ? 0 : toBook.length, already: rows.length - toBook.length, pickup, closed, qc, partial };
 }
 
 async function closeTickets(rows, actor) {
@@ -1090,9 +1104,10 @@ async function explainFailures(rows) {
 }
 
 /** Rows for the pick list download, in packing order. */
-async function pickList(batchId) {
+async function pickList(batchId, tiers = null) {
     const { rows } = await get(batchId);   // failures already explained
-    return rows.filter(r => r.allocated);
+    const t = tiersOf(tiers);
+    return rows.filter(r => r.allocated && (!t || t.includes(r.tier)));
 }
 
 module.exports = {

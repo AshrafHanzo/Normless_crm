@@ -277,6 +277,8 @@ function Batch({ id, canManage, changed, open, onBack }) {
   const [busy, setBusy] = useState('')
   const [pickup, setPickup] = useState(null)
   const [edit, setEdit] = useState(null)
+  // The groups the next step (prepare, print, pick list, move to pickup) works on; null = all of them.
+  const [groups, setGroups] = useState(null)
 
   const load = useCallback(async () => {
     const r = await apiFetch(`/api/stock-allocation/batches/${id}`)
@@ -303,7 +305,17 @@ function Batch({ id, canManage, changed, open, onBack }) {
   const withAwb = given.filter(r => r.awb)
   const failed = given.filter(r => r.state === 'failed')
   const isOpen = batch.status === 'open'
-  const count = (how) => todo.filter(r => r.how === how).length
+  // Which groups to work on: untick the one you already have in hand (waiting labels, say) and it is
+  // not prepared, printed or moved again.
+  const present = [1, 2, 3, 4].filter(t => given.some(r => r.tier === t))
+  const sel = groups ? present.filter(t => groups.includes(t)) : present
+  const inSel = (r) => sel.includes(r.tier)
+  const allSel = sel.length === present.length
+  const todoSel = todo.filter(inSel)
+  const withAwbSel = withAwb.filter(inSel)
+  const tiersOut = allSel ? undefined : sel
+  const toggleGroup = (t) => setGroups(sel.includes(t) ? sel.filter(x => x !== t) : [...sel, t])
+  const count = (how) => todoSel.filter(r => r.how === how).length
 
   const prepare = async () => {
     const parts = [
@@ -312,21 +324,22 @@ function Batch({ id, canManage, changed, open, onBack }) {
       count('support') && `${plural(count('support'), 'support re-send')} (<order>S)`,
       count('label') && `${plural(count('label'), 'waiting label')} kept${todo.some(r => r.how === 'label' && r.needs.some(n => n.from_size)) ? ' (sizes changed with Delhivery)' : ''}`,
     ].filter(Boolean)
-    if (!await toast.confirm({ title: `Prepare ${plural(todo.length, 'parcel')}?`, message: `${parts.join(', ')}. New AWBs are charged to the Delhivery wallet. Each order is checked with Delhivery first so none gets a second AWB.` })) return
+    if (!await toast.confirm({ title: `Prepare ${plural(todoSel.length, 'parcel')}?`, message: `${parts.join(', ')}. New AWBs are charged to the Delhivery wallet. Each order is checked with Delhivery first so none gets a second AWB.` })) return
     setBusy('prepare')
-    const r = await apiFetch(`/api/stock-allocation/batches/${id}/prepare`, { method: 'POST' })
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/prepare`, { method: 'POST', body: JSON.stringify({ tiers: tiersOut }) })
     setBusy('')
     if (!r || r.error) return toast.error(r?.error || 'Could not start')
     toast.info(`Preparing ${plural(r.started, 'parcel')}…`)
     load()
   }
-  const print = () => openLabels(apiFetch, toast, { awbs: withAwb.map(r => r.awb) })
+  const print = () => openLabels(apiFetch, toast, { awbs: withAwbSel.map(r => r.awb) })
   // Labels made for this batch (new AWBs, re-made, support re-sends) or changed with Delhivery: the
   // ones not already in hand. A kept waiting label was printed when its AWB was made.
-  const fresh = withAwb.filter(r => r.how !== 'label' || (r.needs || []).some(n => n.from_size))
+  const fresh = withAwbSel.filter(r => r.how !== 'label' || (r.needs || []).some(n => n.from_size))
   const printNew = () => openLabels(apiFetch, toast, { awbs: fresh.map(r => r.awb) })
   const csv = async (only) => {
-    const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv${only ? `?only=${only}` : ''}`, { responseType: 'blob' })
+    const q = [only && `only=${only}`, tiersOut && `tiers=${tiersOut.join(',')}`].filter(Boolean).join('&')
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/picklist.csv${q ? `?${q}` : ''}`, { responseType: 'blob' })
     if (!r || r.error) return toast.error(r?.error || 'Download failed')
     const href = URL.createObjectURL(r.blob)
     const a = document.createElement('a')
@@ -335,16 +348,16 @@ function Batch({ id, canManage, changed, open, onBack }) {
     URL.revokeObjectURL(href)
   }
   const ready = async (book) => {
-    const tickets = withAwb.filter(r => r.ticket_id && r.state === 'prepared').length
+    const tickets = withAwbSel.filter(r => r.ticket_id && r.state === 'prepared').length
     if (!await toast.confirm({
       title: book ? `Book the pickup for batch ${id}?` : 'Close the tickets without booking a pickup?',
       message: `${book ? `Delhivery is asked to pick up the parcels in this batch that have no pickup yet (${pickup.date} ${pickup.time}). ` : 'Use this when today\'s pickup is already booked. '}Then ${plural(tickets, 'support ticket')} are closed and those customers get their tracking ID, and the batch is checked for duplicate parcels.`,
     })) return
     setBusy('ready')
-    const r = await apiFetch(`/api/stock-allocation/batches/${id}/ready`, { method: 'POST', body: JSON.stringify({ ...pickup, book }) })
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/ready`, { method: 'POST', body: JSON.stringify({ ...pickup, book, tiers: tiersOut }) })
     setBusy('')
     if (!r || r.error) return toast.error(r?.error || 'Delhivery refused the pickup')
-    toast.success(`${r.booked ? `Pickup booked for ${plural(r.booked, 'parcel')}. ` : ''}${plural(r.closed.closed, 'ticket')} closed, ${r.closed.told} told. ${r.qc.duplicates ? `${plural(r.qc.duplicates, 'duplicate')} found!` : 'No duplicates.'}`)
+    toast.success(`${r.booked ? `Pickup booked for ${plural(r.booked, 'parcel')}. ` : ''}${plural(r.closed.closed, 'ticket')} closed, ${r.closed.told} told. ${r.qc.duplicates ? `${plural(r.qc.duplicates, 'duplicate')} found!` : 'No duplicates.'}${r.partial ? ' The groups you left out are untouched; the batch stays open for them.' : ''}`)
     setPickup(null); load(); changed()
   }
   const qc = async () => {
@@ -402,18 +415,33 @@ function Batch({ id, canManage, changed, open, onBack }) {
             {batch.prepare_note ? ` · last run: ${batch.prepare_note}` : ''}
           </div>
         </div>
-        {canManage && isOpen && todo.length > 0 && (
+        {present.length > 1 && batch.status !== 'discarded' && (
+          <div style={{ flex: '1 1 100%', display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 10 }}>
+            <strong style={{ fontSize: 13 }}>Work on:</strong>
+            {present.map(t => (
+              <label key={t} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer', margin: 0 }}>
+                <input type="checkbox" checked={sel.includes(t)} onChange={() => toggleGroup(t)} />
+                {({ 1: 'Top priority', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' })[t]} ({given.filter(r => r.tier === t).length})
+              </label>
+            ))}
+            <span className="packed-sub" style={{ margin: 0, flex: '1 1 260px' }}>
+              {allSel ? 'Untick a group you don\'t want touched, e.g. the waiting labels you already have in hand: it is then not prepared, printed or moved to pickup.'
+                : `Only ${sel.length ? sel.map(t => ({ 1: 'top priority', 2: 'tickets', 3: 'waiting labels', 4: 'pending AWB' })[t]).join(', ') : 'nothing'} will be prepared, printed, in the pick list and moved. The rest stays as it is.`}
+            </span>
+          </div>
+        )}
+        {canManage && isOpen && todoSel.length > 0 && (
           <button className="btn btn-primary" onClick={prepare} disabled={busy === 'prepare' || batch.prepare_state === 'running'}>
-            {batch.prepare_state === 'running' ? 'Preparing…' : failed.length && failed.length === todo.length ? 'Retry failed' : 'Prepare AWBs'}
+            {batch.prepare_state === 'running' ? 'Preparing…' : failed.filter(inSel).length && failed.filter(inSel).length === todoSel.length ? 'Retry failed' : `Prepare AWBs${allSel ? '' : ` (${todoSel.length})`}`}
           </button>
         )}
-        {fresh.length > 0 && fresh.length < withAwb.length && (
+        {fresh.length > 0 && fresh.length < withAwbSel.length && (
           <button className="btn btn-primary" onClick={printNew} title="Only the labels made for this batch, not the ones already in hand"><Icon name="printer" size={15} /> Print the new labels ({fresh.length})</button>
         )}
-        <button className="btn btn-secondary" onClick={print} disabled={!withAwb.length}><Icon name="download" size={15} /> Print all labels ({withAwb.length})</button>
+        <button className="btn btn-secondary" onClick={print} disabled={!withAwbSel.length}><Icon name="download" size={15} /> Print {allSel ? 'all labels' : 'these labels'} ({withAwbSel.length})</button>
         <button className="btn btn-secondary" onClick={() => csv()}><Icon name="download" size={15} /> Pick list</button>
-        {canManage && batch.status !== 'discarded' && withAwb.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
-          <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup</button>
+        {canManage && batch.status !== 'discarded' && withAwbSel.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
+          <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup{allSel ? '' : ` (${withAwbSel.length})`}</button>
         )}
         {canManage && isOpen && !withAwb.some(r => r.how !== 'label') && <button className="btn btn-secondary" onClick={discard}>Discard</button>}
         {pickup && (
@@ -424,7 +452,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
             </div>
             <p className="packed-sub" style={{ margin: 0, maxWidth: 'none' }}>
               Do this after every parcel is packed with its label. Support tickets in the batch are closed and the customers get their tracking ID.
-              {todo.length > 0 && <strong style={{ color: 'var(--warning)' }}> {plural(todo.length, 'parcel')} still have no AWB and are left out.</strong>}
+              {todoSel.length > 0 && <strong style={{ color: 'var(--warning)' }}> {plural(todoSel.length, 'parcel')} still have no AWB and are left out.</strong>}
             </p>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button className="btn btn-primary" onClick={() => ready(true)} disabled={busy === 'ready'}>{busy === 'ready' ? 'Working…' : 'Book pickup and close tickets'}</button>
