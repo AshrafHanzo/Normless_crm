@@ -507,6 +507,25 @@ router.get('/pick-list.pdf', async (req, res) => {
     } catch (err) { if (!res.headersSent) fail(res, err, 'make the pick list'); }
 });
 
+/**
+ * GET /label-check — every parcel waiting for Delhivery (Ready to ship, Packed, Ready for pickup),
+ * for checking the labels in hand against: the scanner page marks the ones scanned and lists the
+ * rest as missing labels to print. Light rows; everything waiting, not a page.
+ */
+router.get('/label-check', async (req, res) => {
+    try {
+        const rows = (await db.query(
+            `SELECT s.id, s.awb, s.order_number, s.delhivery_order, s.consignee_name, s.consignee_city, s.products_desc, s.pieces,
+                    s.payment_mode, s.status_code, s.packed_at, s.back_to_ready_at, COALESCE(s.manifested_at, s.created_at) AS made_at,
+                    CASE WHEN ${PACKED} THEN 'packed' WHEN ${READY_TO_SHIP} THEN 'ready_to_ship' ELSE 'ready_for_pickup' END AS stage,
+                    ${PRIORITY('s.order_number')} AS priority
+               FROM shipments s
+              WHERE s.bucket = 'waiting_pickup' AND COALESCE(s.direction, 'forward') = 'forward'
+              ORDER BY COALESCE(s.manifested_at, s.created_at)`)).rows;
+        res.json({ parcels: rows });
+    } catch (err) { fail(res, err, 'list the parcels waiting for pickup'); }
+});
+
 /** GET /shipments.csv — the list as it is filtered, every row. */
 router.get('/shipments.csv', async (req, res) => {
     try {
