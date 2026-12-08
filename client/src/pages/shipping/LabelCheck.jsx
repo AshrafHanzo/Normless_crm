@@ -149,9 +149,10 @@ export default function LabelCheck({ rev }) {
     setBusy('')
     if (ok) toast.info('Scan the printed labels too, so they leave the missing list')
   }
-  // Scanned labels that are only Ready to ship go to Packed, the same as scanning each order in Scan
-  // Order (same checks: a held, cancelled or duplicate parcel is refused and listed).
-  const toPack = found.filter(p => ['ready_to_ship', 'shiprocket'].includes(p.stage))
+  // Every scanned parcel not yet in the packed log is packed, the same as scanning each order in Scan
+  // Order (same checks: a held, cancelled or duplicate parcel is refused and listed). Ready for
+  // pickup ones are logged too: their pickup is already booked, so only the log gets them.
+  const toPack = found.filter(p => !p.logged)
   const packScanned = async () => {
     if (!toPack.length) return
     if (!(await toast.confirm({ title: `Move ${plural(toPack.length, 'scanned parcel')} to Packed?`,

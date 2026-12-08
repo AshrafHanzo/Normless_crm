@@ -519,7 +519,8 @@ router.get('/label-check', async (req, res) => {
             `SELECT s.id, s.awb, s.order_number, s.delhivery_order, s.consignee_name, s.consignee_city, s.products_desc, s.pieces,
                     s.payment_mode, s.status_code, s.packed_at, s.back_to_ready_at, COALESCE(s.manifested_at, s.created_at) AS made_at,
                     CASE WHEN ${PACKED} THEN 'packed' WHEN ${READY_TO_SHIP} THEN 'ready_to_ship' ELSE 'ready_for_pickup' END AS stage,
-                    ${PRIORITY('s.order_number')} AS priority
+                    ${PRIORITY('s.order_number')} AS priority,
+                    EXISTS (SELECT 1 FROM packed_orders p WHERE p.awb = s.awb OR p.order_number IN (s.order_number, s.delhivery_order, '#' || s.delhivery_order)) AS logged
                FROM shipments s
               WHERE s.bucket = 'waiting_pickup' AND COALESCE(s.direction, 'forward') = 'forward'
               ORDER BY COALESCE(s.manifested_at, s.created_at)`)).rows;
@@ -541,7 +542,7 @@ router.get('/label-check', async (req, res) => {
                 delhivery_order: `${prefix}${String(x.order_number).replace(/\D/g, '')}`, consignee_name: x.name, consignee_city: x.city,
                 products_desc: items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`).join(', '),
                 pieces: items.reduce((n, li) => n + (Number(li.quantity) || 0), 0), payment_mode: null, made_at: x.seen_at,
-                stage: x.packed ? 'packed' : 'shiprocket', priority: false, shiprocket: x.courier || true,
+                stage: x.packed ? 'packed' : 'shiprocket', logged: !!x.packed, priority: false, shiprocket: x.courier || true,
             });
         }
         res.json({ parcels: rows });
