@@ -173,8 +173,23 @@ async function importExport(text, actor) {
         const awb = clean(r[cAwb]);
         best.set(key, { state, status: raw, courier: /^(other|n\/a)$/i.test(clean(r[cCourier])) ? '' : clean(r[cCourier]), awb: /^n\/a$/i.test(awb) ? '' : awb });
     }
+    // Every order the export shows as shipped, whether or not it is on the list: out of Pending AWB.
+    // An order the export now shows as not shipped (cancelled there, say) comes back.
+    let stored = 0;
+    for (const [key, f] of best) {
+        if (!/^\d+$/.test(key)) continue;
+        const num = `#${key}`;
+        if (f.state === 'shipped') {
+            await db.query(`INSERT INTO shiprocket_orders (order_number, state, status, courier, awb, seen_at) VALUES ($1,'shipped',$2,$3,$4,CURRENT_TIMESTAMP)
+                            ON CONFLICT (order_number) DO UPDATE SET status = EXCLUDED.status, courier = EXCLUDED.courier, awb = EXCLUDED.awb, seen_at = CURRENT_TIMESTAMP`,
+                [num, f.status, f.courier || null, f.awb || null]);
+            stored++;
+        } else {
+            await db.query('DELETE FROM shiprocket_orders WHERE order_number = $1', [num]);
+        }
+    }
     const mine = (await db.query('SELECT order_number, resolved_at FROM shipping_unserviceable')).rows;
-    const tally = { checked: mine.length, shipped: 0, new: 0, self: 0, canceled: 0, none: 0 };
+    const tally = { in_shiprocket: stored, checked: mine.length, shipped: 0, new: 0, self: 0, canceled: 0, none: 0 };
     for (const u of mine) {
         const f = best.get(String(u.order_number).replace(/[^A-Za-z0-9]/g, ''));
         const state = f?.state || 'none';

@@ -247,6 +247,15 @@ async function ensureShippingSchema() {
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_courier TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_awb TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_checked_at TIMESTAMP;
+            -- Orders Shiprocket's own export says it shipped (any courier of its): they never show as Pending AWB or get stock.
+            CREATE TABLE IF NOT EXISTS shiprocket_orders (
+                order_number TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'shipped',
+                status TEXT,
+                courier TEXT,
+                awb TEXT,
+                seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
             -- Cancelled and refunded from this list: running (claimed, so it can't be done twice) · done.
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_state TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_refund_amount NUMERIC(12,2);

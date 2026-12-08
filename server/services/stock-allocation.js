@@ -481,6 +481,7 @@ async function candidates(stocked) {
             AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
             AND LOWER(COALESCE(o.financial_status, '')) NOT IN ('refunded', 'voided')
             AND COALESCE(o.on_hold, false) = false
+            AND NOT EXISTS (SELECT 1 FROM shiprocket_orders sx WHERE sx.order_number = o.order_number AND sx.state = 'shipped')
             AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = o.order_number
                               AND COALESCE(s.direction, 'forward') = 'forward'
                               AND (s.bucket <> 'cancelled' OR s.cancel_handled = 'not_shipping' OR s.cancel_handled IS NULL))
@@ -1046,6 +1047,7 @@ async function productChoices() {
            FROM orders o, jsonb_array_elements(CASE WHEN o.line_items_json LIKE '[%' THEN o.line_items_json::jsonb ELSE '[]'::jsonb END) li
           WHERE o.created_at > NOW() - INTERVAL '180 days' AND o.cancelled_at IS NULL
             AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
+            AND NOT EXISTS (SELECT 1 FROM shiprocket_orders sx WHERE sx.order_number = o.order_number AND sx.state = 'shipped')
           GROUP BY 1, 2`);
     const map = new Map();
     for (const x of r.rows) {

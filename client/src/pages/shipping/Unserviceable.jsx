@@ -112,7 +112,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     setBusy(null)
     if (fileRef.current) fileRef.current.value = ''
     if (!r || r.error) return toast.error(r?.error || 'Could not read the file')
-    toast.success(`${r.shipped} shipped in Shiprocket (taken off the list) · ${r.new} fetched, not shipped · ${r.self} marked fulfilled in Shopify · ${r.none} not in Shiprocket`)
+    toast.success(`${r.in_shiprocket} orders shipped through Shiprocket are out of Pending AWB · ${r.shipped} of them were on this list (taken off) · ${r.new} fetched, not shipped · ${r.self} marked fulfilled in Shopify · ${r.none} not in Shiprocket`)
     changed()
   }
   // After the upload, the ticked orders leave this list as "sent with Shiprocket".

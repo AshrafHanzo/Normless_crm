@@ -1608,6 +1608,7 @@ async function checkPendingPincodes({ by = 'Automatic' } = {}) {
                FROM orders o LEFT JOIN shipping_overrides ov ON ov.order_number = o.order_number
               WHERE o.cancelled_at IS NULL AND COALESCE(o.on_hold, false) = false
                 AND UPPER(COALESCE(o.fulfillment_status, 'UNFULFILLED')) NOT IN ('FULFILLED', 'RESTOCKED')
+                AND NOT EXISTS (SELECT 1 FROM shiprocket_orders sx WHERE sx.order_number = o.order_number AND sx.state = 'shipped')
                 AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = o.order_number AND COALESCE(s.direction, 'forward') = 'forward'
                                   AND (s.bucket <> 'cancelled' OR s.cancel_handled = 'not_shipping' OR s.cancel_handled IS NULL))
                 AND NOT EXISTS (SELECT 1 FROM shipping_unserviceable u WHERE u.order_number = o.order_number AND u.resolved_at IS NULL)`)).rows;
