@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import { dayTime, money, plural } from './common'
@@ -20,6 +20,8 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
   const [kind, setKind] = useState('all')      // all · pincode (Delhivery doesn't serve it) · other (Delhivery refused it)
   const [sr, setSr] = useState('all')          // all · new (not in a Shiprocket sheet yet) · sheet (already downloaded)
   const [sel, setSel] = useState(() => new Set())
+  const [srState, setSrState] = useState('any')   // any · none (not in Shiprocket) · new (fetched, not shipped) · self (fulfilled outside)
+  const fileRef = useRef(null)
 
   useEffect(() => {
     setRows(null)
@@ -50,7 +52,8 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     toast.success(`${u.order_number} taken off the list`); setNoting(null); setNote(''); changed()
   }
 
-  const shown = (rows || []).filter(u => (kind === 'all' || (u.kind || 'pincode') === kind) && (sr === 'all' || (sr === 'sheet') === !!u.shiprocket_at))
+  const shown = (rows || []).filter(u => (kind === 'all' || (u.kind || 'pincode') === kind) && (sr === 'all' || (sr === 'sheet') === !!u.shiprocket_at)
+    && (srState === 'any' || (srState === 'none' ? !u.sr_state || u.sr_state === 'none' : u.sr_state === srState)))
   const picked = shown.filter(u => sel.has(u.order_number))
   const toggle = (num) => setSel(p => { const n = new Set(p); n.has(num) ? n.delete(num) : n.add(num); return n })
   const allShown = shown.length > 0 && picked.length === shown.length
@@ -72,6 +75,18 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     if (r.skipped?.length) toast.error(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
     if (r.count) toast.success(`${plural(r.count, 'order')} in the Shiprocket sheet. Upload it on Shiprocket → Orders → Bulk Orders.`)
     setSel(new Set()); changed()
+  }
+  // Shiprocket's "All orders" export: where each order stands there. Shipped ones leave the list.
+  const importExport = async (file) => {
+    if (!file) return
+    setBusy('import')
+    const fd = new FormData(); fd.append('file', file)
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-import', { method: 'POST', body: fd })
+    setBusy(null)
+    if (fileRef.current) fileRef.current.value = ''
+    if (!r || r.error) return toast.error(r?.error || 'Could not read the file')
+    toast.success(`${r.shipped} shipped in Shiprocket (taken off the list) · ${r.new} fetched, not shipped · ${r.self} fulfilled outside · ${r.none} not in Shiprocket`)
+    changed()
   }
   // After the upload, the ticked orders leave this list as "sent with Shiprocket".
   const markSent = async () => {
@@ -99,6 +114,14 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
           toast.success('Checking every Pending AWB pincode with Delhivery. Follow it on the Jobs page; refresh this list when it finishes.')
         }}>Check all Pending AWB pincodes</button>
       )}
+      {canManage && (
+        <>
+          <input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={e => importExport(e.target.files?.[0])} />
+          <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12, marginLeft: 8 }} disabled={busy === 'import'} onClick={() => fileRef.current?.click()}>
+            {busy === 'import' ? 'Reading…' : 'Import Shiprocket export'}
+          </button>
+        </>
+      )}
       <div className="scan-tabs" style={{ marginBottom: 14 }}>
         <button className={view === 'open' ? 'active' : ''} onClick={() => setView('open')}>Need sending</button>
         <button className={view === 'done' ? 'active' : ''} onClick={() => setView('done')}>Sorted</button>
@@ -115,6 +138,12 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
             <option value="all">Shiprocket: any</option>
             <option value="new">Not in a sheet yet</option>
             <option value="sheet">Already in a sheet</option>
+          </select>
+          <select aria-label="Where it is in Shiprocket" value={srState} onChange={e => setSrState(e.target.value)}>
+            <option value="any">In Shiprocket: any</option>
+            <option value="none">Not in Shiprocket</option>
+            <option value="new">Fetched, not shipped</option>
+            <option value="self">Fulfilled outside Shiprocket</option>
           </select>
           {canManage && (
             <>
@@ -148,6 +177,11 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
                 )}
                 <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} disabled={!u.shipment_id} onClick={() => open(u.shipment_id)}>{u.order_number}</button>
                 {u.shiprocket_at && <span className="packed-sub" style={{ margin: 0 }}>In a Shiprocket sheet · {dayTime(u.shiprocket_at)}</span>}
+                {u.sr_state === 'new' && <span className="packed-sub" style={{ margin: 0 }}>Shiprocket has it, not shipped yet</span>}
+                {u.sr_state === 'self' && <span className="packed-sub" style={{ margin: 0 }}>Shiprocket shows it fulfilled outside Shiprocket</span>}
+                {u.sr_state === 'shipped' && u.sr_awb && (
+                  <a className="packed-sub" style={{ margin: 0 }} href={`https://shiprocket.co/tracking/${encodeURIComponent(u.sr_awb)}`} target="_blank" rel="noreferrer">Track {u.sr_awb}</a>
+                )}
               </div>
               <span>{u.name || '—'}{u.phone ? ` · ${u.phone}` : ''}</span>
               <span className="packed-sub" style={{ margin: 0 }}>

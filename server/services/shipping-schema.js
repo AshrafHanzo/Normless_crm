@@ -240,6 +240,12 @@ async function ensureShippingSchema() {
             -- When the order was put in a Shiprocket bulk-upload sheet, and by whom.
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS shiprocket_at TIMESTAMP;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS shiprocket_by TEXT;
+            -- What Shiprocket's own orders export said: new (fetched, not shipped) · shipped · self (fulfilled outside) · canceled · none.
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_state TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_status TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_courier TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_awb TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_checked_at TIMESTAMP;
             -- Refusals from before this list existed (the last 30 days of job errors).
             INSERT INTO shipping_unserviceable (order_number, pincode, error, job_id, first_at, last_at, last_by)
             SELECT DISTINCT ON (e->>'order_number') e->>'order_number', substring(e->>'error' from '([0-9]{6})'), LEFT(e->>'error', 400),

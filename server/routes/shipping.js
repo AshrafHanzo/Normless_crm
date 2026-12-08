@@ -661,6 +661,15 @@ router.post('/unserviceable/shiprocket', manage, async (req, res) => {
     } catch (err) { fail(res, err, 'make the Shiprocket sheet'); }
 });
 
+/** POST /unserviceable/shiprocket-import (file: Shiprocket's All orders export, CSV) — note where each order stands there. */
+const srUpload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
+router.post('/unserviceable/shiprocket-import', manage, srUpload.single('file'), async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ error: 'Choose the CSV exported from Shiprocket' });
+        res.json(await require('../services/shiprocket').importExport(req.file.buffer.toString('utf8'), me(req)));
+    } catch (err) { fail(res, err, 'read the Shiprocket export'); }
+});
+
 router.get('/unserviceable/:num/check', async (req, res) => {
     try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
     catch (err) { fail(res, err, 'check the pincode'); }

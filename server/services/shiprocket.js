@@ -10,6 +10,7 @@ const path = require('path');
 const ExcelJS = require('exceljs');
 const db = require('../db/connection');
 const shipping = require('./shipping');
+const { parseCsv } = require('../utils/csv');
 
 const TEMPLATE = path.join(__dirname, '..', 'data', 'shiprocket-bulk-template.xlsx');
 const FIRST_ROW = 3;                       // row 1 groups the columns, row 2 names them, data from row 3
@@ -129,11 +130,62 @@ async function build(orderNumbers) {
 /** Download: build the sheet and note when and by whom each order went into one. */
 async function sheetFor(orderNumbers, actor) {
     if (!orderNumbers.length) throw Object.assign(new Error('Pick the orders for Shiprocket first'), { status: 400 });
-    const out = await build(orderNumbers);
+    // Shiprocket's export said some of these already went out (or were fulfilled outside): not again.
+    const known = (await db.query(
+        `SELECT order_number, sr_state, sr_courier, sr_awb FROM shipping_unserviceable WHERE order_number = ANY($1) AND sr_state IN ('shipped', 'self')`,
+        [orderNumbers])).rows;
+    const held = new Map(known.map(k => [k.order_number, k]));
+    const out = await build(orderNumbers.filter(n => !held.has(n)));
+    for (const k of known) {
+        out.skipped.push({ order_number: k.order_number, why: k.sr_state === 'shipped'
+            ? `already shipped in Shiprocket${k.sr_courier ? ` (${k.sr_courier}${k.sr_awb ? ` ${k.sr_awb}` : ''})` : ''}` : 'Shiprocket shows it fulfilled outside Shiprocket' });
+    }
     if (out.orders.length) {
         await db.query(`UPDATE shipping_unserviceable SET shiprocket_at = CURRENT_TIMESTAMP, shiprocket_by = $2 WHERE order_number = ANY($1)`, [out.orders, actor || null]);
     }
     return out;
 }
 
-module.exports = { build, sheetFor };
+/**
+ * Read Shiprocket's "all orders" export (CSV) and note, for every order on the list, where it
+ * stands there. Shiprocket imports the Shopify orders itself, so most are in it already; one it
+ * shipped is taken off the list with the courier and AWB. Matches the plain number or our prefix.
+ */
+async function importExport(text, actor) {
+    const rows = parseCsv(text);
+    const head = (rows[0] || []).map(h => String(h).trim().toLowerCase());
+    const col = (name) => head.indexOf(name);
+    const [cId, cStatus, cCourier, cAwb] = ['order id', 'status', 'courier company', 'awb code'].map(col);
+    if (cId < 0 || cStatus < 0) throw Object.assign(new Error('That doesn\u2019t look like Shiprocket\u2019s orders export (no "Order ID" and "Status" columns). Export All orders from Shiprocket → Orders.'), { status: 400 });
+    const s = await shipping.getSettings();
+    const prefix = String(s.shiprocket_order_prefix ?? 'SR');
+    const rank = { shipped: 4, self: 3, new: 2, canceled: 1 };
+    const best = new Map();
+    for (const r of rows.slice(1)) {
+        const raw = String(r[cStatus] || '').trim().toUpperCase();
+        if (!raw) continue;
+        const state = raw === 'NEW ORDER' ? 'new' : raw === 'CANCELED' || raw === 'CANCELLED' ? 'canceled' : raw === 'SELF FULFILED' || raw === 'SELF FULFILLED' ? 'self' : 'shipped';
+        const id = String(r[cId] || '').replace(/[^A-Za-z0-9]/g, '');
+        const key = prefix && id.startsWith(prefix) && id.length > prefix.length ? id.slice(prefix.length) : id;
+        const cur = best.get(key);
+        if (cur && rank[cur.state] >= rank[state]) continue;
+        const awb = clean(r[cAwb]);
+        best.set(key, { state, status: raw, courier: /^(other|n\/a)$/i.test(clean(r[cCourier])) ? '' : clean(r[cCourier]), awb: /^n\/a$/i.test(awb) ? '' : awb });
+    }
+    const mine = (await db.query('SELECT order_number, resolved_at FROM shipping_unserviceable')).rows;
+    const tally = { checked: mine.length, shipped: 0, new: 0, self: 0, canceled: 0, none: 0 };
+    for (const u of mine) {
+        const f = best.get(String(u.order_number).replace(/[^A-Za-z0-9]/g, ''));
+        const state = f?.state || 'none';
+        tally[state]++;
+        await db.query(`UPDATE shipping_unserviceable SET sr_state = $2, sr_status = $3, sr_courier = $4, sr_awb = $5, sr_checked_at = CURRENT_TIMESTAMP WHERE order_number = $1`,
+            [u.order_number, state, f?.status || null, f?.courier || null, f?.awb || null]);
+        if (state === 'shipped' && !u.resolved_at) {
+            const how = `Shiprocket${f.courier ? ` · ${f.courier}` : ''}${f.awb ? ` · AWB ${f.awb}` : ''} (${f.status.toLowerCase()})`;
+            await db.query(`UPDATE shipping_unserviceable SET resolved_at = CURRENT_TIMESTAMP, resolved_by = $2, resolution = $3 WHERE order_number = $1`, [u.order_number, actor || null, how.slice(0, 300)]);
+        }
+    }
+    return tally;
+}
+
+module.exports = { build, sheetFor, importExport };
