@@ -51,6 +51,7 @@ const DEFAULT_SETTINGS = {
     ops_phone: '',
     // Shiprocket: orders Delhivery can't take go out through its bulk upload.
     shiprocket_order_prefix: 'SR',      // goes before the order number on the sheet: Shiprocket refuses ids it already has (its Shopify copy)
+    shiprocket_order_tag: 'CRMSR',      // Order Tag on the sheet, to filter these orders in Shiprocket and manifest them together
     shiprocket_pickup_id: '39981639',   // the "Pickup Address Id" of warehouse-1 in Shiprocket
 };
 

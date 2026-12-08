@@ -304,6 +304,9 @@ export default function ShippingSettings({ settings, isAdmin, onSaved }) {
             <Row label="Shiprocket order id prefix" htmlFor="st-srp" hint="Put before the order number on the sheet (SR gives SR13936), because Shiprocket refuses an id it already has, such as the copy it imports from Shopify.">
               <input id="st-srp" className="stg-short" maxLength={8} placeholder="SR" value={f.shiprocket_order_prefix ?? ''} disabled={ro} onChange={e => set({ shiprocket_order_prefix: e.target.value })} />
             </Row>
+            <Row label="Shiprocket order tag" htmlFor="st-srt" hint="Put in the sheet's Order Tag column, so in Shiprocket you can filter by it and manifest these orders together.">
+              <input id="st-srt" className="stg-short" maxLength={40} placeholder="CRMSR" value={f.shiprocket_order_tag ?? ''} disabled={ro} onChange={e => set({ shiprocket_order_tag: e.target.value })} />
+            </Row>
             <Row label="Shiprocket pickup address Id" htmlFor="st-sr" hint="From Shiprocket → Settings → Pickup addresses (the Location Id). Goes on the sheet for orders Delhivery can't take.">
               <input id="st-sr" className="stg-short" inputMode="numeric" placeholder="39981639" value={f.shiprocket_pickup_id || ''} disabled={ro} onChange={e => set({ shiprocket_pickup_id: e.target.value })} />
             </Row>

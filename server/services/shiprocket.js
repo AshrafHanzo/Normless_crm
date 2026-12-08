@@ -24,7 +24,7 @@ const skuOf = (title, variant) => clean(`${title} ${variant || ''}`).toUpperCase
 const COLS = {
     id: 1, date: 2, mobile: 4, first: 5, last: 6, address: 7, pin: 9, city: 10, state: 11, country: 12, email: 13,
     pickup: 24, channel: 25, payment: 26, product: 27, sku: 28, qty: 29, price: 30, partial: 31, paid: 32,
-    shipping: 37, discount: 41, docs: 43, weight: 45, length: 46, breadth: 47, height: 48,
+    shipping: 37, discount: 41, tag: 42, docs: 43, weight: 45, length: 46, breadth: 47, height: 48,
 };
 
 /** Everything the sheet needs for one order, or why it can't be sent. */
@@ -118,6 +118,7 @@ async function build(orderNumbers) {
             if (d.cod && d.paid > 0 && i === 0) set('paid', d.paid);
             // Order-level amounts sit on the first row of the order only.
             if (i === 0) { set('shipping', d.extra.shipping); set('discount', d.extra.discount); }
+            set('tag', s.shiprocket_order_tag ?? 'CRMSR');
             set('docs', 'No');
             set('weight', Math.round(pack.weight_g) / 1000); set('length', box.l); set('breadth', box.b); set('height', box.h);
             row.commit();
