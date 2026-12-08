@@ -154,7 +154,7 @@ export default function LabelCheck({ rev }) {
     if (!(await toast.confirm({ title: `Move ${plural(toPack.length, 'scanned parcel')} to Packed?`,
       message: 'Their labels are in hand, so they will not need scanning again in Scan Order. Parcels that are on hold or have a problem are left out and listed.', confirmLabel: 'Move to Packed' }))) return
     setBusy('pack')
-    const failed = []
+    const failed = [], again = []
     let done = 0
     const queue = [...toPack]
     const worker = async () => {
@@ -162,6 +162,7 @@ export default function LabelCheck({ rev }) {
         const p = queue.shift()
         const r = await apiFetch('/api/scanner/packed', { method: 'POST', body: JSON.stringify({ code: p.awb }) })
         if (!r || r.error) failed.push(`${p.order_number || p.awb}: ${r?.error || 'not saved'}`)
+        else if (r.already) { again.push(`${p.order_number || p.awb}${r.packed?.packed_by ? ` (by ${String(r.packed.packed_by).split('@')[0]})` : ''}`); done++ }
         else done++
       }
     }
@@ -169,6 +170,7 @@ export default function LabelCheck({ rev }) {
     setBusy('')
     await refresh()
     if (done) toast.success(`${plural(done, 'parcel')} moved to Packed`)
+    if (again.length) toast.info(`${again.length} already in the packed log from before, so not logged twice: ${again.slice(0, 4).join(' · ')}${again.length > 4 ? '…' : ''}. Check they are not a duplicate.`)
     if (failed.length) toast.error(`${failed.length} not moved: ${failed.slice(0, 3).join(' · ')}${failed.length > 3 ? '…' : ''}`)
   }
   const reset = async () => {
