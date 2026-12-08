@@ -88,7 +88,9 @@ async function build(orderNumbers) {
     }
     for (let i = FIRST_ROW; i <= ws.rowCount; i++) {
         const row = ws.getRow(i);
-        for (let c = 1; c <= 51; c++) row.getCell(c).value = null;
+        // Values and the sample rows' look (the struck-through, wrapped instruction text) both go.
+        for (let c = 1; c <= 51; c++) { const cell = row.getCell(c); cell.value = null; cell.style = {}; }
+        row.height = undefined;
         row.commit();
     }
 
