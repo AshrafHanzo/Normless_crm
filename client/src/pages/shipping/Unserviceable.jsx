@@ -72,7 +72,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
       const a = document.createElement('a'); a.href = href; a.download = r.name
       document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(href)
     }
-    if (r.skipped?.length) toast.error(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
+    if (r.skipped?.length) toast.info(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
     if (r.count) toast.success(`${plural(r.count, 'order')} in the Shiprocket sheet. Upload it on Shiprocket → Orders → Bulk Orders.`)
     setSel(new Set()); changed()
   }
@@ -85,7 +85,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     setBusy(null)
     if (fileRef.current) fileRef.current.value = ''
     if (!r || r.error) return toast.error(r?.error || 'Could not read the file')
-    toast.success(`${r.shipped} shipped in Shiprocket (taken off the list) · ${r.new} fetched, not shipped · ${r.self} fulfilled outside · ${r.none} not in Shiprocket`)
+    toast.success(`${r.shipped} shipped in Shiprocket (taken off the list) · ${r.new} fetched, not shipped · ${r.self} marked fulfilled in Shopify · ${r.none} not in Shiprocket`)
     changed()
   }
   // After the upload, the ticked orders leave this list as "sent with Shiprocket".
@@ -143,7 +143,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
             <option value="any">In Shiprocket: any</option>
             <option value="none">Not in Shiprocket</option>
             <option value="new">Fetched, not shipped</option>
-            <option value="self">Fulfilled outside Shiprocket</option>
+            <option value="self">Marked fulfilled in Shopify</option>
           </select>
           {canManage && (
             <>
@@ -178,7 +178,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
                 <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} disabled={!u.shipment_id} onClick={() => open(u.shipment_id)}>{u.order_number}</button>
                 {u.shiprocket_at && <span className="packed-sub" style={{ margin: 0 }}>In a Shiprocket sheet · {dayTime(u.shiprocket_at)}</span>}
                 {u.sr_state === 'new' && <span className="packed-sub" style={{ margin: 0 }}>Shiprocket has it, not shipped yet</span>}
-                {u.sr_state === 'self' && <span className="packed-sub" style={{ margin: 0 }}>Shiprocket shows it fulfilled outside Shiprocket</span>}
+                {u.sr_state === 'self' && <span className="packed-sub" style={{ margin: 0 }}>Shopify shows it fulfilled (old AWB), still to ship</span>}
                 {u.sr_state === 'shipped' && u.sr_awb && (
                   <a className="packed-sub" style={{ margin: 0 }} href={`https://shiprocket.co/tracking/${encodeURIComponent(u.sr_awb)}`} target="_blank" rel="noreferrer">Track {u.sr_awb}</a>
                 )}

@@ -130,15 +130,15 @@ async function build(orderNumbers) {
 /** Download: build the sheet and note when and by whom each order went into one. */
 async function sheetFor(orderNumbers, actor) {
     if (!orderNumbers.length) throw Object.assign(new Error('Pick the orders for Shiprocket first'), { status: 400 });
-    // Shiprocket's export said some of these already went out (or were fulfilled outside): not again.
+    // Shiprocket's export said some of these already went out through it: not again. ("Self
+    // fulfilled" doesn't count: it is Shopify's fulfilment from an old, cancelled Delhivery AWB.)
     const known = (await db.query(
-        `SELECT order_number, sr_state, sr_courier, sr_awb FROM shipping_unserviceable WHERE order_number = ANY($1) AND sr_state IN ('shipped', 'self')`,
+        `SELECT order_number, sr_state, sr_courier, sr_awb FROM shipping_unserviceable WHERE order_number = ANY($1) AND sr_state = 'shipped'`,
         [orderNumbers])).rows;
     const held = new Map(known.map(k => [k.order_number, k]));
     const out = await build(orderNumbers.filter(n => !held.has(n)));
     for (const k of known) {
-        out.skipped.push({ order_number: k.order_number, why: k.sr_state === 'shipped'
-            ? `already shipped in Shiprocket${k.sr_courier ? ` (${k.sr_courier}${k.sr_awb ? ` ${k.sr_awb}` : ''})` : ''}` : 'Shiprocket shows it fulfilled outside Shiprocket' });
+        out.skipped.push({ order_number: k.order_number, why: `already shipped in Shiprocket${k.sr_courier ? ` (${k.sr_courier}${k.sr_awb ? ` ${k.sr_awb}` : ''})` : ''}` });
     }
     if (out.orders.length) {
         await db.query(`UPDATE shipping_unserviceable SET shiprocket_at = CURRENT_TIMESTAMP, shiprocket_by = $2 WHERE order_number = ANY($1)`, [out.orders, actor || null]);
