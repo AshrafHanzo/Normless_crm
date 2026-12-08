@@ -146,6 +146,31 @@ export default function LabelCheck({ rev }) {
     setBusy('')
     if (ok) toast.info('Scan the printed labels too, so they leave the missing list')
   }
+  // Scanned labels that are only Ready to ship go to Packed, the same as scanning each order in Scan
+  // Order (same checks: a held, cancelled or duplicate parcel is refused and listed).
+  const toPack = found.filter(p => p.stage === 'ready_to_ship')
+  const packScanned = async () => {
+    if (!toPack.length) return
+    if (!(await toast.confirm({ title: `Move ${plural(toPack.length, 'scanned parcel')} to Packed?`,
+      message: 'Their labels are in hand, so they will not need scanning again in Scan Order. Parcels that are on hold or have a problem are left out and listed.', confirmLabel: 'Move to Packed' }))) return
+    setBusy('pack')
+    const failed = []
+    let done = 0
+    const queue = [...toPack]
+    const worker = async () => {
+      while (queue.length) {
+        const p = queue.shift()
+        const r = await apiFetch('/api/scanner/packed', { method: 'POST', body: JSON.stringify({ code: p.awb }) })
+        if (!r || r.error) failed.push(`${p.order_number || p.awb}: ${r?.error || 'not saved'}`)
+        else done++
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()])
+    setBusy('')
+    await refresh()
+    if (done) toast.success(`${plural(done, 'parcel')} moved to Packed`)
+    if (failed.length) toast.error(`${failed.length} not moved: ${failed.slice(0, 3).join(' · ')}${failed.length > 3 ? '…' : ''}`)
+  }
   const reset = async () => {
     if (!(await toast.confirm({ title: 'Start a new check?', message: `The ${plural(codes.length, 'scan')} so far are cleared.`, confirmLabel: 'Start again' }))) return
     codesRef.current = []
@@ -168,6 +193,11 @@ export default function LabelCheck({ rev }) {
             onPaste={e => { const t = e.clipboardData.getData('text'); if (/[\s,;]/.test(t.trim())) { e.preventDefault(); add(t) } }} />
           <button type="button" className="btn btn-primary" disabled={!hasText} onClick={() => { add(box.current?.value); box.current?.focus() }}>Add</button>
           <button type="button" className="btn btn-secondary" onClick={refresh}>Refresh list</button>
+          {toPack.length > 0 && (
+            <button type="button" className="btn btn-primary" disabled={busy === 'pack'} onClick={packScanned}>
+              {busy === 'pack' ? 'Moving…' : `Move ${toPack.length} scanned to Packed`}
+            </button>
+          )}
           {codes.length > 0 && <button type="button" className="btn btn-secondary" onClick={reset}>New check</button>}
         </div>
         <div className="chip-picker">
