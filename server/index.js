@@ -247,6 +247,7 @@ app.get('/api/scanner/lookup/:id', authMiddleware, async (req, res) => {
                 const s = parcel.ship;
                 order.parcel = { ref: parcel.ref, kind: parcel.kind, awb: s?.awb || null, source_ref: s?.source_ref || null, products: s?.products_desc || null };
                 order.parcel_warning = parcel.warning;
+                order.shiprocket = parcel.sr ? { awb: parcel.sr.awb, courier: parcel.sr.courier, status: parcel.sr.status } : null;
                 if (parcel.kind !== 'order') {
                     try { order.packed = await require('./routes/packing').packedRow(parcel.ref); } catch { /* keep the order's */ }
                     if (s?.awb) {

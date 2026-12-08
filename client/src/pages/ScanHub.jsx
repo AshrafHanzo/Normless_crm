@@ -121,7 +121,7 @@ const ScanHub = () => {
     })) return;
     // Delhivery already has it, or the label is dead: a second dispatch of the same parcel.
     if (order.parcel_warning && !await toast.confirm({
-      title: order.parcel_warning.kind === 'with_delhivery' ? 'Already picked up — duplicate?' : 'Cancelled label',
+      title: ['with_delhivery', 'with_shiprocket'].includes(order.parcel_warning.kind) ? 'Already picked up — duplicate?' : 'Cancelled label',
       message: `${order.parcel_warning.text} Record it as packed anyway?`,
       confirmLabel: 'Record anyway', cancelLabel: 'Stop', danger: true,
     })) return;
@@ -240,7 +240,7 @@ const ScanHub = () => {
         )}
 
         {/* A parcel Delhivery already picked up (or delivered) is a duplicate scan. */}
-        {order?.parcel_warning?.kind === 'with_delhivery' && (
+        {['with_delhivery', 'with_shiprocket'].includes(order?.parcel_warning?.kind) && (
           <div className="scan-hold-alert">
             <span className="scan-hold-icon">⚠</span>
             <div>
@@ -255,6 +255,16 @@ const ScanHub = () => {
             <div>
               <b>{({ recreated: 'Re-made parcel', support: 'Support ticket parcel', marketing: 'Marketing parcel', manual: 'Manual parcel' })[order.parcel.kind] || 'Parcel'} {order.parcel.ref}</b>
               <div className="rto-scan-hint">Packed and counted on its own{order.parcel.products ? ` · ${order.parcel.products}` : ''}</div>
+            </div>
+          </div>
+        )}
+
+        {order?.shiprocket && (
+          <div className="scan-ship-status">
+            <span className="scan-hold-icon">🚀</span>
+            <div>
+              <b>Shipped with Shiprocket{order.shiprocket.courier ? ` · ${order.shiprocket.courier}` : ''}</b>
+              <div className="rto-scan-hint">{order.shiprocket.awb ? `AWB ${order.shiprocket.awb}` : ''}{order.shiprocket.status ? ` · ${String(order.shiprocket.status).toLowerCase()}` : ''}</div>
             </div>
           </div>
         )}

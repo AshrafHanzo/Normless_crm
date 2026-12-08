@@ -4,7 +4,7 @@ import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
 import { dayTime, plural, openLabels } from './common'
 
-const STAGE = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup' }
+const STAGE = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup', shiprocket: 'Shiprocket, not packed' }
 const STORE = 'ship_label_check'
 const bare = (v) => String(v || '').trim().toUpperCase().replace(/^\][A-Z]\d/, '').replace(/^#/, '').replace(/[^A-Z0-9-]/g, '')
 // Two labels read with no Enter between them arrive as one run of digits: split it back into AWBs.
@@ -51,7 +51,7 @@ export default function LabelCheck({ rev }) {
   const [codes, setCodes] = useState(load)
   const [hasText, setHasText] = useState(false)
   const [log, setLog] = useState([])          // the latest scans, newest first: { code, kind, text }
-  const [stages, setStages] = useState({ ready_to_ship: true, packed: true, ready_for_pickup: true })
+  const [stages, setStages] = useState({ ready_to_ship: true, packed: true, ready_for_pickup: true, shiprocket: true })
   const [picked, setPicked] = useState({})
   const [odd, setOdd] = useState({})          // scanned code → why it shouldn't go (from the status check)
   const [busy, setBusy] = useState('')
@@ -140,7 +140,10 @@ export default function LabelCheck({ rev }) {
   const toggle = (p) => setPicked(x => { const n = { ...x }; if (n[p.id]) delete n[p.id]; else n[p.id] = true; return n })
   const allPicked = missing.length > 0 && missing.every(p => picked[p.id])
   const pickedIds = missing.filter(p => picked[p.id]).map(p => p.id)
-  const print = async (ids) => {
+  const print = async (all) => {
+    // Shiprocket parcels have no CRM label: print those in Shiprocket.
+    const ids = all.filter(id => typeof id === 'number')
+    if (!ids.length) return toast.info('These are Shiprocket parcels: print their labels in Shiprocket')
     setBusy('print')
     const ok = await openLabels(apiFetch, toast, { ids })
     setBusy('')
@@ -148,7 +151,7 @@ export default function LabelCheck({ rev }) {
   }
   // Scanned labels that are only Ready to ship go to Packed, the same as scanning each order in Scan
   // Order (same checks: a held, cancelled or duplicate parcel is refused and listed).
-  const toPack = found.filter(p => p.stage === 'ready_to_ship')
+  const toPack = found.filter(p => ['ready_to_ship', 'shiprocket'].includes(p.stage))
   const packScanned = async () => {
     if (!toPack.length) return
     if (!(await toast.confirm({ title: `Move ${plural(toPack.length, 'scanned parcel')} to Packed?`,

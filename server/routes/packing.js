@@ -121,9 +121,13 @@ const bare = (v) => String(v || '').trim().replace(/^#/, '').toUpperCase();
 async function resolveParcel(code) {
     const raw = String(code ?? '').trim();
     if (!raw) return null;
-    const flat = raw.replace(/\s+/g, '');
+    let flat = raw.replace(/\s+/g, '');
+    // A parcel Shiprocket shipped: its courier's AWB, or the order id we gave it ("SR13737").
+    let sr = (await db.query(`SELECT * FROM shiprocket_orders WHERE UPPER(awb) = $1 LIMIT 1`, [flat.toUpperCase()])).rows[0] || null;
+    if (sr) flat = sr.order_number;
+    else if (/^SR\d+$/i.test(flat)) flat = flat.slice(2);
     let ship = null;
-    if (/^\d{10,20}$/.test(flat)) {
+    if (!sr && /^\d{10,20}$/.test(flat)) {
         ship = (await db.query(`SELECT * FROM shipments WHERE awb = $1`, [flat])).rows[0] || null;
     }
     if (!ship && /[A-Za-z]/.test(flat)) {
@@ -145,6 +149,11 @@ async function resolveParcel(code) {
         }
     }
     if (!ship && !order) return null;
+    // An order with no Delhivery parcel of its own that Shiprocket shipped.
+    if (!sr && order && (!ship || ship.bucket === 'cancelled')) {
+        sr = (await db.query(`SELECT * FROM shiprocket_orders WHERE order_number = $1 AND state = 'shipped'`, [order.order_number])).rows[0] || null;
+        if (sr) ship = null;
+    }
     const own = !ship || !ship.delhivery_order || bare(ship.delhivery_order) === bare(order?.order_number);
     const ref = own && order ? order.order_number
         : (/^\d/.test(bare(ship.delhivery_order)) ? `#${bare(ship.delhivery_order)}` : bare(ship.delhivery_order));
@@ -157,7 +166,13 @@ async function resolveParcel(code) {
     } else if (ship?.bucket === 'cancelled') {
         warning = { kind: 'cancelled', text: ship.recreated_as ? `This label (AWB ${ship.awb}) was cancelled: use the new label, AWB ${ship.recreated_as}.` : `AWB ${ship.awb} is CANCELLED by Delhivery: don't send this label.` };
     }
-    return { ref, kind, ship, order, warning };
+    if (sr && !ship) {
+        // Already with Shiprocket's courier: a second label would be a duplicate.
+        if (/picked|transit|deliver|rto|out for|undeliver|lost/i.test(sr.status || '') && !/scheduled/i.test(sr.status || '')) {
+            warning = { kind: 'with_shiprocket', text: `Shiprocket's courier already has this parcel: it is ${String(sr.status).toLowerCase()}. This looks like a duplicate.` };
+        }
+    }
+    return { ref, kind, ship, order, warning, sr: sr && !ship ? sr : null };
 }
 
 /** A dispatch-log row for a parcel that isn't an order's own (re-made, support, marketing, manual). */
@@ -255,7 +270,9 @@ router.post('/packed', async (req, res) => {
              ON CONFLICT (order_number) DO NOTHING
              RETURNING *`,
             [orderNumber, order.shopify_id,
-                trim(req.body?.awb) || parcel.ship?.awb || fromShopify.awb || null, fromShopify.courier || null, fromShopify.tracking_url || null,
+                trim(req.body?.awb) || parcel.ship?.awb || parcel.sr?.awb || fromShopify.awb || null,
+                parcel.sr ? `Shiprocket${parcel.sr.courier ? ` · ${parcel.sr.courier}` : ''}` : (fromShopify.courier || null),
+                parcel.sr?.awb ? `https://shiprocket.co/tracking/${encodeURIComponent(parcel.sr.awb)}` : (fromShopify.tracking_url || null),
                 fromShopify.customer_name || trim(localName), fromShopify.customer_phone || trim(order.customer_phone),
                 fromShopify.customer_email || trim(order.customer_email), fromShopify.ship_address || null,
                 fromShopify.ship_city || null, fromShopify.ship_state || null, fromShopify.ship_pincode || null,

@@ -68,7 +68,7 @@ export default function BulkScanPanel({ onRecorded, onClose }) {
 
     if (!res || res.error) {
       // Picked up already: the same parcel scanned again, so a duplicate, not a problem to fix.
-      const dup = res?.warning === 'with_delhivery'
+      const dup = ['with_delhivery', 'with_shiprocket'].includes(res?.warning)
       if (dup && res.ref) seen.current.add(res.ref)
       add({ order_number: res?.ref || orderNumber, state: dup ? 'duplicate' : 'problem', note: res?.error || 'Could not record this parcel' })
       if (dup) toast.warning(res.error, { title: 'Already picked up' })

@@ -523,6 +523,27 @@ router.get('/label-check', async (req, res) => {
                FROM shipments s
               WHERE s.bucket = 'waiting_pickup' AND COALESCE(s.direction, 'forward') = 'forward'
               ORDER BY COALESCE(s.manifested_at, s.created_at)`)).rows;
+        // Parcels Shiprocket has shipped and not yet picked up: their labels are in hand too. They are
+        // packed here the same way (scanned by AWB, or by "SR" + the order number).
+        const prefix = String((await shipping.getSettings()).shiprocket_order_prefix ?? 'SR');
+        const sr = (await db.query(
+            `SELECT x.order_number, x.awb, x.status, x.courier, x.seen_at, COALESCE(o.ship_name, '') AS name, COALESCE(o.ship_city, '') AS city, o.line_items_json,
+                    EXISTS (SELECT 1 FROM packed_orders p WHERE p.order_number = x.order_number) AS packed
+               FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number
+              WHERE x.state = 'shipped' AND COALESCE(x.status, '') !~* 'picked|transit|deliver|rto|out for|undeliver|lost|cancel'
+                AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = x.order_number AND COALESCE(s.direction, 'forward') = 'forward' AND s.bucket NOT IN ('cancelled'))
+              ORDER BY x.seen_at`)).rows;
+        for (const x of sr) {
+            let items = [];
+            try { items = typeof x.line_items_json === 'string' ? JSON.parse(x.line_items_json || '[]') : (x.line_items_json || []); } catch { items = []; }
+            rows.push({
+                id: `sr:${x.order_number}`, awb: x.awb || `${prefix}${String(x.order_number).replace(/\D/g, '')}`, order_number: x.order_number,
+                delhivery_order: `${prefix}${String(x.order_number).replace(/\D/g, '')}`, consignee_name: x.name, consignee_city: x.city,
+                products_desc: items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`).join(', '),
+                pieces: items.reduce((n, li) => n + (Number(li.quantity) || 0), 0), payment_mode: null, made_at: x.seen_at,
+                stage: x.packed ? 'packed' : 'shiprocket', priority: false, shiprocket: x.courier || true,
+            });
+        }
         res.json({ parcels: rows });
     } catch (err) { fail(res, err, 'list the parcels waiting for pickup'); }
 });
