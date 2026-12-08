@@ -113,6 +113,7 @@ async function saveSettings(patch, by) {
     if ('alert_risk_days' in patch) next.alert_risk_days = Math.min(10, Math.max(1, parseInt(patch.alert_risk_days, 10) || 2));
     if ('pickup_time' in patch) next.pickup_time = /^\d{2}:\d{2}(:\d{2})?$/.test(patch.pickup_time) ? (patch.pickup_time.length === 5 ? `${patch.pickup_time}:00` : patch.pickup_time) : cur.pickup_time;
     if ('ops_phone' in patch) next.ops_phone = digits(patch.ops_phone).slice(-10);
+    if ('shiprocket_pickup_id' in patch) next.shiprocket_pickup_id = digits(patch.shiprocket_pickup_id).slice(0, 12);
     const { pickup_location_from: _from, ...stored } = next;
     await db.query('UPDATE shipping_settings SET data = $1, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE id = 1', [JSON.stringify(stored), by || null]);
     return getSettings();
@@ -1156,7 +1157,7 @@ async function createMany(items, { actor, kind = 'create' } = {}) {
             const pkg = packages.find(p => clean(p.refnum) === g.delhiveryOrder) || (group.length === 1 ? packages[0] : null);
             if (!pkg || !pkg.waybill || /fail/i.test(pkg.status || '')) {
                 const why = pkg ? [].concat(pkg.remarks || []).join('; ') : (res?.rmk || 'Delhivery returned no waybill');
-                errors.push({ order_number: g.orderNumber, error: why || 'Delhivery returned no waybill' });
+                errors.push({ order_number: g.orderNumber, error: why || 'Delhivery returned no waybill', delhivery: true });
                 continue;
             }
             const awb = String(pkg.waybill);
@@ -1501,17 +1502,22 @@ const pinIn = (text) => (String(text || '').match(/\b(\d{6})\b/) || [])[1] || nu
 
 async function noteUnserviceable(jobId, errors, actor) {
     for (const e of errors || []) {
-        if (e.soft || !e.order_number || !UNSERVICEABLE.test(e.error || '')) continue;
+        if (e.soft || !e.order_number) continue;
+        // A pincode Delhivery doesn't serve, or any other order Delhivery itself turned down.
+        const kind = UNSERVICEABLE.test(e.error || '') ? 'pincode' : e.delhivery ? 'other' : null;
+        if (!kind) continue;
         const ship = (await db.query(
             `SELECT id, consignee_pincode FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
               ORDER BY created_at DESC LIMIT 1`, [e.order_number])).rows[0];
         await db.query(
-            `INSERT INTO shipping_unserviceable (order_number, pincode, error, shipment_id, job_id, last_by)
-             VALUES ($1,$2,$3,$4,$5,$6)
-             ON CONFLICT (order_number) DO UPDATE SET pincode = EXCLUDED.pincode, error = EXCLUDED.error, job_id = EXCLUDED.job_id,
+            `INSERT INTO shipping_unserviceable (order_number, pincode, error, shipment_id, job_id, last_by, kind)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (order_number) DO UPDATE SET pincode = EXCLUDED.pincode, error = EXCLUDED.error, job_id = EXCLUDED.job_id, kind = EXCLUDED.kind,
                     shipment_id = COALESCE(EXCLUDED.shipment_id, shipping_unserviceable.shipment_id), last_at = CURRENT_TIMESTAMP,
-                    last_by = EXCLUDED.last_by, resolved_at = NULL, resolved_by = NULL, resolution = NULL`,
-            [e.order_number, pinIn(e.error) || ship?.consignee_pincode || null, String(e.error).slice(0, 400), ship?.id || null, jobId, actor || null]);
+                    last_by = EXCLUDED.last_by,
+                    shiprocket_at = CASE WHEN shipping_unserviceable.resolved_at IS NULL THEN shipping_unserviceable.shiprocket_at END,
+                    resolved_at = NULL, resolved_by = NULL, resolution = NULL`,
+            [e.order_number, pinIn(e.error) || ship?.consignee_pincode || null, String(e.error).slice(0, 400), ship?.id || null, jobId, actor || null, kind]);
     }
 }
 
@@ -1848,5 +1854,5 @@ module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
     getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
-    shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn,
+    shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };

@@ -648,6 +648,19 @@ router.post('/unserviceable/check-pending', manage, async (req, res) => {
     res.json({ started: true });
 });
 
+/**
+ * POST /unserviceable/shiprocket { orders: [order numbers] } — Shiprocket's bulk-upload sheet for
+ * these orders, filled in. Answers { name, file (base64 .xlsx), count, skipped: [{ order_number, why }] }.
+ */
+router.post('/unserviceable/shiprocket', manage, async (req, res) => {
+    try {
+        const list = (Array.isArray(req.body?.orders) ? req.body.orders : []).map(String).slice(0, 500);
+        const out = await require('../services/shiprocket').sheetFor(list, me(req));
+        const d = new Date();
+        res.json({ name: `shiprocket-orders-${d.toISOString().slice(0, 10)}.xlsx`, file: out.buffer.toString('base64'), count: out.count, skipped: out.skipped });
+    } catch (err) { fail(res, err, 'make the Shiprocket sheet'); }
+});
+
 router.get('/unserviceable/:num/check', async (req, res) => {
     try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
     catch (err) { fail(res, err, 'check the pincode'); }

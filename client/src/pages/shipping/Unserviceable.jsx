@@ -17,6 +17,9 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
   const [checks, setChecks] = useState({})     // order → Delhivery's answer now
   const [noting, setNoting] = useState(null)   // order whose "sent another way" box is open
   const [note, setNote] = useState('')
+  const [kind, setKind] = useState('all')      // all · pincode (Delhivery doesn't serve it) · other (Delhivery refused it)
+  const [sr, setSr] = useState('all')          // all · new (not in a Shiprocket sheet yet) · sheet (already downloaded)
+  const [sel, setSel] = useState(() => new Set())
 
   useEffect(() => {
     setRows(null)
@@ -47,11 +50,47 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     toast.success(`${u.order_number} taken off the list`); setNoting(null); setNote(''); changed()
   }
 
+  const shown = (rows || []).filter(u => (kind === 'all' || (u.kind || 'pincode') === kind) && (sr === 'all' || (sr === 'sheet') === !!u.shiprocket_at))
+  const picked = shown.filter(u => sel.has(u.order_number))
+  const toggle = (num) => setSel(p => { const n = new Set(p); n.has(num) ? n.delete(num) : n.add(num); return n })
+  const allShown = shown.length > 0 && picked.length === shown.length
+
+  // Shiprocket's bulk-upload sheet for the ticked orders (or every order shown when none is ticked).
+  const toShiprocket = async () => {
+    const list = (picked.length ? picked : shown).map(u => u.order_number)
+    if (!list.length) return
+    setBusy('shiprocket')
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket', { method: 'POST', body: JSON.stringify({ orders: list }) })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not make the sheet')
+    if (r.count) {
+      const bytes = Uint8Array.from(atob(r.file), c => c.charCodeAt(0))
+      const href = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
+      const a = document.createElement('a'); a.href = href; a.download = r.name
+      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(href)
+    }
+    if (r.skipped?.length) toast.error(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
+    if (r.count) toast.success(`${plural(r.count, 'order')} in the Shiprocket sheet. Upload it on Shiprocket → Orders → Bulk Orders.`)
+    setSel(new Set()); changed()
+  }
+  // After the upload, the ticked orders leave this list as "sent with Shiprocket".
+  const markSent = async () => {
+    if (!picked.length) return
+    setBusy('shiprocket')
+    let n = 0
+    for (const u of picked) {
+      const r = await apiFetch(`/api/shipping/unserviceable/${encodeURIComponent(u.order_number)}/resolve`, { method: 'POST', body: JSON.stringify({ note: 'Sent with Shiprocket' }) })
+      if (r && !r.error) n++
+    }
+    setBusy(null); setSel(new Set())
+    toast.success(`${plural(n, 'order')} marked as sent with Shiprocket`); changed()
+  }
+
   return (
     <>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0, maxWidth: 820, fontSize: 14 }}>
-        Delhivery doesn't deliver to these pincodes, so no AWB could be made. Send them with another courier (or by hand) and note it here,
-        or check again — Delhivery adds pincodes now and then, and once it serves one you can re-create the shipment.
+        Delhivery doesn't deliver to these pincodes, so no AWB could be made. Send them with Shiprocket (tick them and download its sheet, then upload it on Shiprocket → Orders → Bulk Orders) or another courier,
+        and note it here, or check again — Delhivery adds pincodes now and then, and once it serves one you can re-create the shipment.
       </p>
       {canManage && (
         <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12 }} onClick={async () => {
@@ -65,16 +104,51 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
         <button className={view === 'done' ? 'active' : ''} onClick={() => setView('done')}>Sorted</button>
       </div>
 
+      {rows && view === 'open' && rows.length > 0 && (
+        <div className="ship-filterbar" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 14 }}>
+          <select aria-label="Why Delhivery refused" value={kind} onChange={e => setKind(e.target.value)}>
+            <option value="all">All refusals</option>
+            <option value="pincode">Pincode not served</option>
+            <option value="other">Other Delhivery refusals</option>
+          </select>
+          <select aria-label="Shiprocket sheet" value={sr} onChange={e => setSr(e.target.value)}>
+            <option value="all">Shiprocket: any</option>
+            <option value="new">Not in a sheet yet</option>
+            <option value="sheet">Already in a sheet</option>
+          </select>
+          {canManage && (
+            <>
+              <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontSize: 14 }}>
+                <input type="checkbox" checked={allShown} onChange={() => setSel(allShown ? new Set() : new Set(shown.map(u => u.order_number)))} />
+                {picked.length ? `${picked.length} ticked` : `Select all ${shown.length}`}
+              </label>
+              <button className="btn btn-primary btn-sm" disabled={busy === 'shiprocket' || !shown.length} onClick={toShiprocket}>
+                {busy === 'shiprocket' ? 'Working…' : `Download for Shiprocket (${picked.length || shown.length})`}
+              </button>
+              <button className="btn btn-secondary btn-sm" disabled={busy === 'shiprocket' || !picked.length} onClick={markSent}>Mark ticked as sent with Shiprocket</button>
+            </>
+          )}
+        </div>
+      )}
+
       {!rows ? <div className="loader"><div className="spinner" /></div> : !rows.length ? (
         <div className="data-table-wrapper"><div className="empty-state"><div className="empty-icon">📍</div>
           <h3>{view === 'open' ? 'Every order has a courier' : 'Nothing sorted yet'}</h3></div></div>
-      ) : rows.map(u => {
+      ) : !shown.length ? (
+        <div className="data-table-wrapper"><div className="empty-state"><h3>Nothing matches these filters</h3></div></div>
+      ) : shown.map(u => {
         const c = checks[u.order_number]
         const canRecreate = u.shipment_id && u.old_bucket === 'cancelled' && !u.cancel_handled
         return (
           <article key={u.order_number} className="ship-ndr">
             <div>
-              <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} disabled={!u.shipment_id} onClick={() => open(u.shipment_id)}>{u.order_number}</button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                {canManage && view === 'open' && (
+                  <input type="checkbox" aria-label={`Select ${u.order_number}`} checked={sel.has(u.order_number)} onChange={() => toggle(u.order_number)} />
+                )}
+                <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} disabled={!u.shipment_id} onClick={() => open(u.shipment_id)}>{u.order_number}</button>
+                {u.shiprocket_at && <span className="packed-sub" style={{ margin: 0 }}>In a Shiprocket sheet · {dayTime(u.shiprocket_at)}</span>}
+              </div>
               <span>{u.name || '—'}{u.phone ? ` · ${u.phone}` : ''}</span>
               <span className="packed-sub" style={{ margin: 0 }}>
                 {[u.city, u.state].filter(Boolean).join(', ') || 'Address in the order'}

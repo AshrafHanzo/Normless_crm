@@ -49,6 +49,8 @@ const DEFAULT_SETTINGS = {
     alert_risk_days: 2,             // waiting for pickup longer than this is "at risk"
     alert_whatsapp: false,
     ops_phone: '',
+    // Shiprocket: orders Delhivery can't take go out through its bulk upload.
+    shiprocket_pickup_id: '39981639',   // the "Pickup Address Id" of warehouse-1 in Shiprocket
 };
 
 async function ensureShippingSchema() {
@@ -232,6 +234,11 @@ async function ensureShippingSchema() {
                 resolved_by TEXT,
                 resolution TEXT                 -- 'shipped' (a new AWB) or the team's note
             );
+            -- 'pincode' = Delhivery doesn't serve it; 'other' = Delhivery refused the order for another reason.
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'pincode';
+            -- When the order was put in a Shiprocket bulk-upload sheet, and by whom.
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS shiprocket_at TIMESTAMP;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS shiprocket_by TEXT;
             -- Refusals from before this list existed (the last 30 days of job errors).
             INSERT INTO shipping_unserviceable (order_number, pincode, error, job_id, first_at, last_at, last_by)
             SELECT DISTINCT ON (e->>'order_number') e->>'order_number', substring(e->>'error' from '([0-9]{6})'), LEFT(e->>'error', 400),

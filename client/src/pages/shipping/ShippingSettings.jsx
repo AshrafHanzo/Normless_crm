@@ -301,6 +301,9 @@ export default function ShippingSettings({ settings, isAdmin, onSaved }) {
             <Row label="Pickup time" htmlFor="st-time" hint="The time asked for when a pickup is booked.">
               <input id="st-time" type="time" className="stg-short" value={String(f.pickup_time || '18:00').slice(0, 5)} disabled={ro} onChange={e => set({ pickup_time: e.target.value })} />
             </Row>
+            <Row label="Shiprocket pickup address Id" htmlFor="st-sr" hint="From Shiprocket → Settings → Pickup addresses (the Location Id). Goes on the sheet for orders Delhivery can't take.">
+              <input id="st-sr" className="stg-short" inputMode="numeric" placeholder="39981639" value={f.shiprocket_pickup_id || ''} disabled={ro} onChange={e => set({ shiprocket_pickup_id: e.target.value })} />
+            </Row>
           </div>
         )}
 
