@@ -17,7 +17,7 @@ const digits = (v) => String(v ?? '').replace(/\D/g, '');
 const clean = (v) => String(v ?? '').replace(/\s+/g, ' ').trim();
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
 // Shiprocket: no symbols in the order id, 30 characters at most.
-const refOf = (num) => String(num).replace(/[^A-Za-z0-9]/g, '').slice(0, 30);
+const refOf = (num, prefix = '') => `${prefix}${String(num).replace(/[^A-Za-z0-9]/g, '')}`.slice(0, 30);
 const skuOf = (title, variant) => clean(`${title} ${variant || ''}`).toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'ITEM';
 
 const COLS = {
@@ -107,7 +107,7 @@ async function build(orderNumbers) {
         d.lines.forEach((l, i) => {
             const row = ws.getRow(r++);
             const set = (k, v) => { if (v !== undefined && v !== '' && v !== null) row.getCell(COLS[k]).value = v; };
-            set('id', refOf(num)); set('date', ymd); set('mobile', d.facts.phone); set('first', first); set('last', rest.join(' ').replace(/^[^A-Za-z0-9]+$/, ''));
+            set('id', refOf(num, s.shiprocket_order_prefix ?? 'SR')); set('date', ymd); set('mobile', d.facts.phone); set('first', first); set('last', rest.join(' ').replace(/^[^A-Za-z0-9]+$/, ''));
             set('address', d.facts.add); set('pin', d.facts.pin); set('city', d.facts.city); set('state', d.facts.state); set('country', 'India');
             set('email', d.email); set('pickup', s.shiprocket_pickup_id || undefined); set('channel', 'Custom');
             set('payment', d.cod ? 'COD' : 'Prepaid');

@@ -113,6 +113,7 @@ async function saveSettings(patch, by) {
     if ('alert_risk_days' in patch) next.alert_risk_days = Math.min(10, Math.max(1, parseInt(patch.alert_risk_days, 10) || 2));
     if ('pickup_time' in patch) next.pickup_time = /^\d{2}:\d{2}(:\d{2})?$/.test(patch.pickup_time) ? (patch.pickup_time.length === 5 ? `${patch.pickup_time}:00` : patch.pickup_time) : cur.pickup_time;
     if ('ops_phone' in patch) next.ops_phone = digits(patch.ops_phone).slice(-10);
+    if ('shiprocket_order_prefix' in patch) next.shiprocket_order_prefix = String(patch.shiprocket_order_prefix || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
     if ('shiprocket_pickup_id' in patch) next.shiprocket_pickup_id = digits(patch.shiprocket_pickup_id).slice(0, 12);
     const { pickup_location_from: _from, ...stored } = next;
     await db.query('UPDATE shipping_settings SET data = $1, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE id = 1', [JSON.stringify(stored), by || null]);
