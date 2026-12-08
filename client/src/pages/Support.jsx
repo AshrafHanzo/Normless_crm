@@ -18,6 +18,7 @@ const TABS = [
   { key: 'refunds', label: 'Approve & refund' },
   { key: 'courier', label: 'With Delhivery' },
   { key: 'mine', label: 'Assigned to me' },
+  { key: 'later', label: 'Later' },
   { key: 'closed', label: 'Closed & cancelled' },
   { key: 'all', label: 'All' },
 ]
@@ -101,6 +102,19 @@ export default function Support() {
 
   const onSaved = (saved, isNew) => { setTarget(isNew ? null : saved); load() }
 
+  // "Later" is personal: it only changes this person's tabs, and the ticket comes back by itself
+  // when the customer writes again.
+  const setLater = async (row, later) => {
+    const r = await apiFetch(`/api/support/tickets/${row.id}/later`, { method: 'POST', body: JSON.stringify({ later }) })
+    if (!r || r.error) { toast.error(r?.error || 'Could not move that ticket'); return false }
+    setTarget(cur => (cur && cur.id === row.id ? { ...cur, later } : cur))
+    toast.success(later
+      ? `${refOf(row)} moved to Later. It comes back if the customer writes again.`
+      : `${refOf(row)} is back in your list`)
+    load()
+    return true
+  }
+
   const remove = async (row) => {
     if (!await toast.confirm({
       title: `Delete ${refOf(row)}?`,
@@ -151,6 +165,7 @@ export default function Support() {
             {tab.key === 'refunds' && summary?.refunds > 0 && <span className="tab-badge">{summary.refunds}</span>}
             {tab.key === 'mine' && summary?.mine > 0 && <span className="tab-badge">{summary.mine}</span>}
             {tab.key === 'courier' && summary?.courier > 0 && <span className="tab-badge">{summary.courier}</span>}
+            {tab.key === 'later' && summary?.later > 0 && <span className="tab-badge">{summary.later}</span>}
           </button>
         ))}
       </div>
@@ -179,8 +194,10 @@ export default function Support() {
         {loading ? <div className="loader"><div className="spinner" /></div> : !tickets.length ? (
           <div className="empty-state">
             <div className="empty-icon">🎧</div>
-            <h3>{term || nature || from ? 'Nothing matches that' : ['pending', 'in_progress'].includes(view) ? 'No open tickets here' : 'Nothing here yet'}</h3>
-            <p>{['pending', 'in_progress'].includes(view)
+            <h3>{term || nature || from ? 'Nothing matches that' : view === 'later' ? 'Nothing put away' : ['pending', 'in_progress'].includes(view) ? 'No open tickets here' : 'Nothing here yet'}</h3>
+            <p>{view === 'later'
+              ? 'Press Later on a ticket to hide it from your tabs. It comes back when the customer writes again.'
+              : ['pending', 'in_progress'].includes(view)
               ? 'Every customer request has been settled. A new one starts with the order number.'
               : 'Raise a ticket when a customer asks for a return, a replacement or a refund.'}</p>
           </div>
@@ -196,6 +213,7 @@ export default function Support() {
                 <SortTh label="Stage" col="progress" sort={t.sort} onSort={t.toggle} />
                 <SortTh label="Raised" col="raised_on" sort={t.sort} onSort={t.toggle} />
                 <SortTh label="Aging" col="aging" sort={t.sort} onSort={t.toggle} />
+                <th aria-label="Later" />
               </tr></thead>
               <tbody>
                 {tickets.map(x => {
@@ -252,6 +270,15 @@ export default function Support() {
                       <td data-label="Aging" style={stale ? { color: 'var(--warning)', fontWeight: 700 } : undefined}>
                         {x.aging}d
                       </td>
+                      <td className="support-nowrap">
+                        {!done && (
+                          <button type="button" className="btn btn-secondary btn-sm"
+                            title={x.later ? 'Put it back in your tabs' : 'Hide it from your tabs until the customer writes again'}
+                            onClick={e => { e.stopPropagation(); setLater(x, !x.later) }}>
+                            <Icon name="clock" size={13} /> {x.later ? 'Show again' : 'Later'}
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   )
                 })}
@@ -271,6 +298,7 @@ export default function Support() {
           onClose={() => setTarget(null)}
           onSaved={onSaved}
           onDelete={user?.role === 'owner' ? remove : null}
+          onLater={setLater}
         />
       )}
     </div>

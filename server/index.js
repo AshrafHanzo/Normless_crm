@@ -2292,6 +2292,14 @@ async function ensureSupportSchema() {
                 changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
             CREATE INDEX IF NOT EXISTS support_ticket_history_ticket_idx ON support_ticket_history (ticket_id, changed_at);
+            -- "Later": one person putting a ticket out of their own way, not the desk's. It stays
+            -- open for everyone else, and comes back by itself when the customer writes again.
+            CREATE TABLE IF NOT EXISTS support_ticket_later (
+                ticket_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                hidden_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (ticket_id, username)
+            );
             CREATE OR REPLACE FUNCTION support_ticket_track() RETURNS trigger AS $fn$
             DECLARE who TEXT := NEW.changed_by;
             BEGIN

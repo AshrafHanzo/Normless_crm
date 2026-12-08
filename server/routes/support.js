@@ -134,6 +134,11 @@ const SORTS = {
 // How long this has been somebody's problem: open tickets count to today, finished ones stop at
 // the day they were resolved. SQL rather than the browser so it can be sorted on.
 const AGING = `(COALESCE(resolved_on, CURRENT_DATE) - raised_on)`;
+// Put away with "Later" by the person asking ($n = their username). A customer message newer
+// than the moment it was put away brings it back: something new has happened on it.
+const LATER = (n) => `EXISTS (SELECT 1 FROM support_ticket_later l
+     WHERE l.ticket_id = support_tickets.id AND l.username = $${n}
+       AND (support_tickets.customer_message_at IS NULL OR support_tickets.customer_message_at <= l.hidden_at))`;
 const FIELDS = `id, ref_no, order_number, shopify_order_id, customer_name, customer_phone,
                 customer_email, source, nature, reason, payment_status, request, status, progress, priority,
                 action, ops_note, forward_awb, return_awb, assigned_to, images, wa_conversation_id, email_thread_id,
@@ -163,8 +168,14 @@ router.get('/options', (req, res) => {
 router.get('/tickets', async (req, res) => {
     try {
         const where = [];
-        const vals = [];
+        const vals = [req.user?.username || ''];   // $1: whose "Later" list applies
         const view = String(req.query.view || 'open').toLowerCase();
+        const search = trim(req.query.search);
+        // Put-away tickets live in their own tab; a search still finds them.
+        if (view === 'later') where.push(`NOT ${FINISHED} AND ${LATER(1)}`);
+        else if (!search) where.push(`(${FINISHED} OR NOT ${LATER(1)})`);
+        // Keeps $1 typed in the count query when nothing else uses it.
+        else where.push(`$1::text IS NOT NULL`);
         if (view === 'open') where.push(`NOT ${FINISHED}`);
         else if (view === 'closed') where.push(FINISHED);
         else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress'`);
@@ -174,7 +185,7 @@ router.get('/tickets', async (req, res) => {
         // Only open tickets: a closed or cancelled one is in Closed & cancelled, whatever its refund says.
         else if (view === 'refunds') where.push(`NOT ${FINISHED} AND (refund_status = 'proposed' OR ready_at IS NOT NULL)`);
         else if (view === 'courier') where.push(`NOT ${FINISHED} AND courier_status = 'open'`);
-        else if (view === 'mine') { vals.push(req.user?.username || ''); where.push(`NOT ${FINISHED} AND assigned_to = $${vals.length}`); }
+        else if (view === 'mine') where.push(`NOT ${FINISHED} AND assigned_to = $1`);
 
         for (const [col, q] of [['nature', req.query.nature], ['source', req.query.source], ['action', req.query.action]]) {
             const v = trim(q);
@@ -183,7 +194,6 @@ router.get('/tickets', async (req, res) => {
         if (trim(req.query.from)) { vals.push(isoDate(req.query.from)); where.push(`raised_on >= $${vals.length}`); }
         if (trim(req.query.to)) { vals.push(isoDate(req.query.to)); where.push(`raised_on <= $${vals.length}`); }
 
-        const search = trim(req.query.search);
         if (search) {
             vals.push(`%${search.replace(/^#/, '')}%`);
             const i = vals.length;
@@ -196,7 +206,7 @@ router.get('/tickets', async (req, res) => {
         const t = tableParams(req.query, { sortable: SORTS, defaultSort: 'raised_on', defaultDir: 'desc' });
         // Top-priority tickets still open come first, whatever the sort.
         const rows = (await db.query(
-            `SELECT ${FIELDS} FROM support_tickets ${clause}
+            `SELECT ${FIELDS}, ${LATER(1)} AS later FROM support_tickets ${clause}
               ORDER BY (NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress') DESC${t.orderBy.replace(/^\s*ORDER BY/i, ',')}
               LIMIT ${t.limit} OFFSET ${t.offset}`, vals)).rows;
         const total = (await db.query(`SELECT COUNT(*)::int AS n FROM support_tickets ${clause}`, vals)).rows[0].n;
@@ -207,12 +217,13 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE ${FINISHED})::int AS closed,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS top,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND (refund_status = 'proposed' OR ready_at IS NOT NULL))::int AS refunds,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND assigned_to = $1)::int AS mine,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND courier_status = 'open')::int AS courier,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND progress = 'In Progress')::int AS in_progress,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS top,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND (refund_status = 'proposed' OR ready_at IS NOT NULL))::int AS refunds,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND assigned_to = $1)::int AS mine,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND courier_status = 'open')::int AS courier,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND progress = 'In Progress')::int AS in_progress,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${LATER(1)})::int AS later,
                     COUNT(*)::int AS total
                FROM support_tickets`, [req.user?.username || ''])).rows[0];
 
@@ -332,7 +343,7 @@ router.get('/tickets/:id/history', async (req, res) => {
 
 router.get('/tickets/:id', async (req, res) => {
     try {
-        const r = await db.query(`SELECT ${FIELDS} FROM support_tickets WHERE id = $1`, [parseInt(req.params.id, 10) || 0]);
+        const r = await db.query(`SELECT ${FIELDS}, ${LATER(2)} AS later FROM support_tickets WHERE id = $1`, [parseInt(req.params.id, 10) || 0, req.user?.username || '']);
         if (!r.rows[0]) return res.status(404).json({ error: 'That ticket is gone' });
         res.json({ ticket: hydrate(r.rows[0]) });
     } catch (err) {
@@ -542,6 +553,32 @@ const actor = (req) => req.user?.username || null;
 const tid = (req) => parseInt(req.params.id, 10) || 0;
 
 /** GET /tickets/:id/related — the customer's other tickets (same order, phone or email). */
+/**
+ * POST /api/support/tickets/:id/later — put a ticket away for yourself, or bring it back.
+ *
+ * Anyone who can see the page may do it: it changes nothing on the ticket, only what this one
+ * person's tabs show. `{ later: false }` brings it back.
+ */
+router.post('/tickets/:id/later', async (req, res) => {
+    try {
+        const id = parseInt(req.params.id, 10) || 0;
+        const who = req.user?.username;
+        if (!who) return res.status(401).json({ error: 'Sign in again' });
+        const t = await db.query('SELECT id FROM support_tickets WHERE id = $1', [id]);
+        if (!t.rows[0]) return res.status(404).json({ error: 'That ticket is gone' });
+        if (req.body?.later === false) {
+            await db.query('DELETE FROM support_ticket_later WHERE ticket_id = $1 AND username = $2', [id, who]);
+        } else {
+            await db.query(`INSERT INTO support_ticket_later (ticket_id, username) VALUES ($1, $2)
+                            ON CONFLICT (ticket_id, username) DO UPDATE SET hidden_at = now()`, [id, who]);
+        }
+        res.json({ ok: true, later: req.body?.later !== false });
+    } catch (err) {
+        console.error('support later error:', err);
+        res.status(500).json({ error: 'Could not move that ticket' });
+    }
+});
+
 router.get('/tickets/:id/related', async (req, res) => {
     try { res.json(await desk().related(tid(req))); } catch (err) { deskReply(res, err, 'list the related tickets'); }
 });

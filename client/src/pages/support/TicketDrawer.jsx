@@ -87,7 +87,7 @@ function AwbField({ label, hint, value, disabled, link, onChange, status, onUseN
  * requirement: a customer can write in about an order too old to be in the CRM, and the ticket
  * still has to be raisable.
  */
-export default function TicketDrawer({ ticket, options, onClose, onSaved, onDelete, canEdit, children }) {
+export default function TicketDrawer({ ticket, options, onClose, onSaved, onDelete, onLater, canEdit, children }) {
   const apiFetch = useApi()
   const toast = useToast()
   const { API_URL, user } = useAuth()
@@ -384,7 +384,16 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
               </>
             )}
           </div>
-          <button type="button" className="btn-icon" onClick={guard.requestClose}><Icon name="close" size={16} /></button>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flex: '0 0 auto' }}>
+            {!isNew && !finished && onLater && (
+              <button type="button" className="btn btn-secondary btn-sm"
+                title={ticket.later ? 'Put it back in your tabs' : 'Hide it from your tabs until the customer writes again'}
+                onClick={async () => { if (await onLater(ticket, !ticket.later) && !ticket.later) guard.requestClose() }}>
+                <Icon name="clock" size={13} /> {ticket.later ? 'Show again' : 'Later'}
+              </button>
+            )}
+            <button type="button" className="btn-icon" onClick={guard.requestClose}><Icon name="close" size={16} /></button>
+          </div>
         </div>
 
         <div className="drawer-body">
