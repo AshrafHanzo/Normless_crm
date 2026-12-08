@@ -189,4 +189,4 @@ async function importExport(text, actor) {
     return tally;
 }
 
-module.exports = { build, sheetFor, importExport };
+module.exports = { build, sheetFor, importExport, describe };

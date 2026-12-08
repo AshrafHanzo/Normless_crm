@@ -39,6 +39,7 @@ const EVENTS = [
     { key: 'order_cod', group: 'order', label: 'New COD order', hint: 'Nothing paid yet. Use this or COD confirmation, not usually both.', links: ['order', 'store'] },
     { key: 'dispatch_delay', group: 'order', label: 'Dispatch delay notice', hint: 'A new order with a product and size that is out of stock: when it will be dispatched. Runs between the dates set here.', links: ['order', 'store'] },
     { key: 'order_cancelled', group: 'order', label: 'Order cancelled', hint: 'When an order is cancelled in Shopify.', links: ['store', 'order'] },
+    { key: 'pincode_unserviceable', group: 'order', label: 'Cancelled: pincode not serviceable', hint: 'When the team cancels and refunds an order from Shipping → Non-serviceable pincodes because no courier delivers there. Sent by that button, in place of the plain cancelled message.', links: ['store'] },
     { key: 'ticket_update', group: 'order', label: 'Support ticket updated', hint: 'When the team updates a ticket the customer should hear about (address or size changed, replacement started, resolved). Inside the 24-hour window the AI agent writes it; outside it, this template goes. On unless switched off.', links: ['store'] },
     { key: 'ticket_raised', group: 'order', label: 'Support ticket raised', hint: 'When a support ticket is raised: the ticket number and what it is about. Inside the 24-hour window it goes as a plain message; outside it, as this template. On unless switched off.', links: ['store'] },
     { key: 'cod_confirm', group: 'cod', label: 'COD confirmation', hint: 'Asks a COD customer to confirm or cancel before it ships.', links: ['order', 'store'] },
@@ -72,7 +73,7 @@ const blankEvent = (e) => {
     return { enabled: false, template: null, vars: t ? [...t.vars] : [], link: t?.link?.source || e.links[0], delay: e.delay ?? 0, coupon: '',
         ...(e.key === 'dispatch_delay' ? DELAY_BLANK : {}),
         // Telling a customer their ticket number is part of raising it, so it starts switched on.
-        ...(['ticket_raised', 'ticket_update'].includes(e.key) ? { enabled: true, template: `${t.name}|en` } : {}) };
+        ...(['ticket_raised', 'ticket_update', 'pincode_unserviceable'].includes(e.key) ? { enabled: true, template: `${t.name}|en` } : {}) };
 };
 // The dispatch delay notice's own settings: which products and sizes, the date they go out, and
 // the orders it covers — placed from `from` (when it was switched on) to the end of `until`.
@@ -942,8 +943,27 @@ async function pickedUp(s) {
     }, { label: o.order_number });
 }
 
+/**
+ * Tell a customer their order is cancelled because no courier serves their pincode, and what
+ * happens to their money. Replaces the plain "order cancelled" message the sync would send for the
+ * same cancellation. `resend` clears a failed attempt first. Returns the send row.
+ */
+async function sendPincodeNotice(shopifyOrderId, facts, { resend = false } = {}) {
+    const line = lines.get('normless');
+    if (!line?.id) return { status: 'failed', error: 'The Normless WhatsApp line isn’t set up' };
+    const id = String(shopifyOrderId || '').match(/(\d+)\s*$/)?.[1];
+    const phone = wa.normalisePhone(facts.phone);
+    if (!id || !phone) return { status: 'failed', error: 'No phone number for this customer' };
+    await db.query(
+        `INSERT INTO nl_auto_sends (line_id, event, ref, label, phone, status, error) VALUES ($1,'order_cancelled',$2,$3,$4,'skipped','Replaced by the pincode notice')
+         ON CONFLICT (line_id, event, ref) DO NOTHING`, [line.id, id, facts.order_number, phone]);
+    if (resend) await db.query(`DELETE FROM nl_auto_sends WHERE line_id = $1 AND event = 'pincode_unserviceable' AND ref = $2 AND status = 'failed'`, [line.id, id]);
+    const r = await fire(line.id, 'pincode_unserviceable', id, { ...facts, phone, itemList: [], urls: { store: STORE } }, { label: facts.order_number, force: true });
+    return r || { status: 'skipped', error: 'The notice was already sent' };
+}
+
 module.exports = {
-    pickedUp,
+    pickedUp, sendPincodeNotice,
     ticketUpdated,
     sendTrackingUpdate,
     EVENTS, config, saveEvents, fire, onAbandoned, onText, onOptOut, cartTick, orderTick, shipmentTick, orderEvents, onReply, recent, cartStats,

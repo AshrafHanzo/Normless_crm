@@ -670,6 +670,20 @@ router.post('/unserviceable/shiprocket-import', manage, srUpload.single('file'),
     } catch (err) { fail(res, err, 'read the Shiprocket export'); }
 });
 
+/** Cancel and refund an order no courier can deliver: what it would do, then do it, or tell the customer again. */
+router.get('/unserviceable/:num/cancel-preview', manage, async (req, res) => {
+    try { res.json(await require('../services/unserviceable-cancel').preview(req.params.num)); }
+    catch (err) { fail(res, err, 'check the order'); }
+});
+router.post('/unserviceable/:num/cancel-refund', manage, async (req, res) => {
+    try { res.json(await require('../services/unserviceable-cancel').cancelAndRefund(req.params.num, me(req))); }
+    catch (err) { fail(res, err, 'cancel and refund the order'); }
+});
+router.post('/unserviceable/:num/resend-notice', manage, async (req, res) => {
+    try { res.json(await require('../services/unserviceable-cancel').resendNotice(req.params.num)); }
+    catch (err) { fail(res, err, 'send the notice'); }
+});
+
 router.get('/unserviceable/:num/check', async (req, res) => {
     try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
     catch (err) { fail(res, err, 'check the pincode'); }

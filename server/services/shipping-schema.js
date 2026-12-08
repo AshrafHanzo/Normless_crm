@@ -247,6 +247,13 @@ async function ensureShippingSchema() {
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_courier TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_awb TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS sr_checked_at TIMESTAMP;
+            -- Cancelled and refunded from this list: running (claimed, so it can't be done twice) · done.
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_state TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_refund_amount NUMERIC(12,2);
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_refund_id TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_shopify TEXT;
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_notice TEXT;       -- sent · failed · skipped
+            ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_notice_error TEXT;
             -- Refusals from before this list existed (the last 30 days of job errors).
             INSERT INTO shipping_unserviceable (order_number, pincode, error, job_id, first_at, last_at, last_by)
             SELECT DISTINCT ON (e->>'order_number') e->>'order_number', substring(e->>'error' from '([0-9]{6})'), LEFT(e->>'error', 400),

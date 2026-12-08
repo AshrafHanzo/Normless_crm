@@ -33,6 +33,9 @@ const SOURCES = {
     delayed_items: { label: 'Delayed items', example: 'Dr Doom Hoodie (L)' },
     dispatch_date: { label: 'Dispatch date', example: '27 November' },
     // Support tickets: the reference and what it is about ("address update on order #13533").
+    // Orders cancelled because no courier serves the pincode.
+    pincode: { label: 'Delivery pincode', example: '500118' },
+    unserv_refund_line: { label: 'Refund sentence', example: 'Your payment of ₹1,299 is being refunded to your original payment method and should reach you in 5 to 7 working days.' },
     ticket_ref: { label: 'Support ticket number', example: 'CS-0068' },
     ticket_subject: { label: 'What the ticket is about', example: 'size change on order #13091' },
     ticket_news: { label: 'What changed on the ticket', example: 'your delivery address has been updated' },
@@ -148,6 +151,11 @@ const SET = [
         event: 'refund', name: 'nlcrm_refund_issued', category: 'UTILITY', image: false,
         body: 'Hi {{1}}, we’ve issued a refund of ₹{{2}} for your order {{3}}.\n\nBanks usually take 5–7 business days to show it in your account.',
         vars: ['first_name', 'refund_amount', 'order_number'], link: { text: 'View my order', source: 'order' },
+    },
+    {
+        event: 'pincode_unserviceable', name: 'nlcrm_pincode_unserviceable', category: 'UTILITY', image: false,
+        body: 'Hi {{1}}, we are sorry: none of our courier partners could deliver your Normless order {{2}} to pincode {{3}}, so we have cancelled it.\n\n{{4}}\n\nYou can reply to this message if you have any questions.',
+        vars: ['first_name', 'order_number', 'pincode', 'unserv_refund_line'],
     },
     {
         event: 'ticket_raised', name: 'nlcrm_ticket_raised', category: 'UTILITY', image: false,

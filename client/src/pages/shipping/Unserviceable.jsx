@@ -22,6 +22,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
   const [sel, setSel] = useState(() => new Set())
   const [srState, setSrState] = useState('any')   // any · none (not in Shiprocket) · new (fetched, not shipped) · self (fulfilled outside)
   const fileRef = useRef(null)
+  const [cancelling, setCancelling] = useState(null)   // { order, p } — the cancel-and-refund confirmation open on a card
 
   useEffect(() => {
     setRows(null)
@@ -75,6 +76,32 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     if (r.skipped?.length) toast.info(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
     if (r.count) toast.success(`${plural(r.count, 'order')} in the Shiprocket sheet. Upload it on Shiprocket → Orders → Bulk Orders.`)
     setSel(new Set()); changed()
+  }
+  // Cancel and refund: look first (what is paid, what stops it), then do it on a second press.
+  const startCancel = async (u) => {
+    setBusy(u.order_number)
+    const p = await apiFetch(`/api/shipping/unserviceable/${encodeURIComponent(u.order_number)}/cancel-preview`)
+    setBusy(null)
+    if (!p || p.error) return toast.error(p?.error || 'Could not check the order')
+    setCancelling({ order: u.order_number, p })
+  }
+  const doCancel = async (u) => {
+    setBusy(u.order_number)
+    const r = await apiFetch(`/api/shipping/unserviceable/${encodeURIComponent(u.order_number)}/cancel-refund`, { method: 'POST' })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not cancel it')
+    setCancelling(null)
+    if (r.notice === 'failed' || r.shopify !== 'cancelled') toast.error(r.summary)
+    else toast.success(r.summary)
+    changed()
+  }
+  const resend = async (u) => {
+    setBusy(u.order_number)
+    const r = await apiFetch(`/api/shipping/unserviceable/${encodeURIComponent(u.order_number)}/resend-notice`, { method: 'POST' })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not send it')
+    if (r.status === 'failed') return toast.error(r.error || 'WhatsApp refused it')
+    toast.success(`${u.order_number}: the customer has been told`); changed()
   }
   // Shiprocket's "All orders" export: where each order stands there. Shipped ones leave the list.
   const importExport = async (file) => {
@@ -205,10 +232,49 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
               <span className="ship-section-title">{view === 'open' ? 'Delhivery said' : 'Sorted'}</span>
               <span>{view === 'open' ? u.error : u.resolution}</span>
               {view === 'done' && <span className="packed-sub" style={{ margin: 0 }}>{dayTime(u.resolved_at)}{u.resolved_by ? ` · ${u.resolved_by.split('@')[0]}` : ''}</span>}
+              {view === 'done' && u.cancel_state === 'done' && (
+                <span className="packed-sub" style={{ margin: 0 }}>
+                  {u.cancel_refund_id ? `Refund ${u.cancel_refund_id}` : 'No refund needed'}
+                  {u.cancel_shopify && u.cancel_shopify !== 'cancelled' ? ' · Shopify not cancelled: do it by hand' : ''}
+                  {u.cancel_notice === 'sent' ? ' · customer told on WhatsApp' : ''}
+                </span>
+              )}
+              {view === 'done' && u.cancel_state === 'done' && u.cancel_notice === 'failed' && (
+                <span style={{ color: 'var(--danger)', fontSize: 13 }}>
+                  Customer not told: {u.cancel_notice_error}
+                  {canManage && <> <button className="mini-btn" disabled={busy === u.order_number} onClick={() => resend(u)}>Send again</button></>}
+                </span>
+              )}
             </div>
             {canManage && view === 'open' && (
               <div className="ship-ndr-actions">
-                {noting === u.order_number ? (
+                {cancelling?.order === u.order_number ? (
+                  <div style={{ flex: '1 1 100%', display: 'grid', gap: 6, fontSize: 14 }}>
+                    <strong>Cancel and refund {u.order_number}?</strong>
+                    {cancelling.p.blockers.length ? (
+                      <>
+                        {cancelling.p.blockers.map(b => <span key={b} style={{ color: 'var(--danger)' }}>{b}.</span>)}
+                        <div><button className="btn btn-secondary btn-sm" onClick={() => setCancelling(null)}>Back</button></div>
+                      </>
+                    ) : (
+                      <>
+                        <span>{cancelling.p.refund_amount > 0
+                          ? `Refund ${money(cancelling.p.refund_amount)} in full to the customer's original payment (Razorpay)${cancelling.p.partial_cod ? ', the advance on this partial COD order' : ''}.`
+                          : 'Nothing was paid online, so there is nothing to refund.'}</span>
+                        <span>Cancel the order in Shopify and put the stock back.</span>
+                        <span>Tell {cancelling.p.name || 'the customer'} ({cancelling.p.phone || 'no number'}) on WhatsApp that pincode {cancelling.p.pincode} isn't serviceable.</span>
+                        {cancelling.p.shiprocket_copy && <span style={{ color: 'var(--warning)' }}>Shiprocket has a copy of this order: cancel it there too.</span>}
+                        <span className="packed-sub" style={{ margin: 0 }}>This can't be undone.</span>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button className="btn btn-danger btn-sm" disabled={busy === u.order_number} onClick={() => doCancel(u)}>
+                            {busy === u.order_number ? 'Working…' : `Cancel and refund${cancelling.p.refund_amount > 0 ? ` ${money(cancelling.p.refund_amount)}` : ''}`}
+                          </button>
+                          <button className="btn btn-secondary btn-sm" disabled={busy === u.order_number} onClick={() => setCancelling(null)}>Back</button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : noting === u.order_number ? (
                   <>
                     <input autoFocus style={{ flex: '1 1 240px' }} placeholder='How it went, e.g. "DTDC 7X1234567890"' value={note}
                       onChange={e => setNote(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && note.trim()) resolve(u) }} />
@@ -219,6 +285,7 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
                   <>
                     <button className="btn btn-primary btn-sm" onClick={() => { setNoting(u.order_number); setNote('') }}>Sent another way</button>
                     <button className="btn btn-secondary btn-sm" disabled={busy === u.order_number} onClick={() => check(u)}>Check pincode again</button>
+                    <button className="btn btn-secondary btn-sm" disabled={busy === u.order_number} onClick={() => startCancel(u)}>Cancel and refund</button>
                     {c?.serviceable && canRecreate && (
                       <button className="btn btn-secondary btn-sm" disabled={busy === u.order_number} onClick={() => recreate(u)}>Re-create with Delhivery</button>
                     )}
