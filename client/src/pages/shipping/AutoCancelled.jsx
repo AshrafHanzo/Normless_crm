@@ -66,6 +66,20 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
     setEditing(null)
     changed()
   }
+  // Delhivery won't take these again (pincode not served, or refused): ship them through Shiprocket.
+  const refusedIds = rows.filter(s => picked[s.id] && s.refused).map(s => s.id)
+  const toUnserviceable = async (list) => {
+    if (!list.length) return
+    if (!await toast.confirm({ title: `Move ${plural(list.length, 'shipment')} to Non-serviceable?`,
+      message: 'They leave Auto-cancelled and wait in Non-serviceable pincodes, where you download them for Shiprocket. Use this when Delhivery refused to re-create them.', confirmLabel: 'Move' })) return
+    setBusy(true)
+    const r = await apiFetch('/api/shipping/to-unserviceable', { method: 'POST', body: JSON.stringify({ ids: list }) })
+    setBusy(false)
+    if (!r || r.error) return toast.error(r?.error || 'Could not move them')
+    toast.success(`${plural(r.moved, 'order')} moved to Non-serviceable${r.skipped ? ` · ${r.skipped} already handled` : ''}`)
+    setResult(x => x && { ...x, failed: x.failed.filter(f => !r.orders.includes(f.order_number)) })
+    changed()
+  }
   const notShipping = async () => {
     if (!await toast.confirm({ title: `Mark ${plural(ids.length, 'shipment')} as not shipping?`, message: 'They stop showing as alerts. Use this when the customer cancelled or the order is shipping some other way.' })) return
     const r = await apiFetch('/api/shipping/not-shipping', { method: 'POST', body: JSON.stringify({ ids }) })
@@ -87,6 +101,12 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
             <h3 style={{ color: 'var(--success)' }}>{plural(result.created.length, 'new AWB')}</h3>
             {result.created.map(c => <div key={c.awb} className="ship-ok"><b>{c.order_number}</b><span className="ship-mono">{c.awb}</span></div>)}
             {result.failed.map((f, i) => <div key={i} className="ship-err"><b>{f.order_number}</b><span>{f.error}</span></div>)}
+            {result.moved_unserviceable?.length > 0 && (
+              <div className="ship-alert" style={{ margin: 0 }}>
+                <span>Delhivery doesn't deliver to the pincode of {result.moved_unserviceable.join(', ')}: {result.moved_unserviceable.length === 1 ? 'it was' : 'they were'} moved to Non-serviceable pincodes, to ship through Shiprocket.</span>
+                <span className="ship-alert-action"><button className="btn btn-secondary btn-sm" onClick={() => go('unserviceable')}>Open Non-serviceable</button></span>
+              </div>
+            )}
             {result.created.length > 0 && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button className="btn btn-primary btn-sm" onClick={() => openLabels(apiFetch, toast, { awbs: result.created.map(c => c.awb) })}>
@@ -134,7 +154,9 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
                         <td data-label="Freight">{s.charge_estimate != null ? (
                           <>{money(s.charge_estimate)}<div className="packed-sub">{(s.pieces || 1) > 1 ? `${money(Number(s.charge_estimate) / s.pieces)} per item · ` : ''}{s.charge_zone ? `zone ${s.charge_zone}` : ''}</div></>
                         ) : <span style={{ color: 'var(--text-muted)' }}>—</span>}</td>
-                        <td data-label="Cancelled">{dayTime(s.cancelled_at || s.status_at)}<div className="packed-sub">{s.instructions || s.status}</div></td>
+                        <td data-label="Cancelled">{dayTime(s.cancelled_at || s.status_at)}<div className="packed-sub">{s.instructions || s.status}</div>
+                          {s.refused && <div className="packed-sub" style={{ color: 'var(--danger)', margin: 0 }} title={s.refused.error}>
+                            Delhivery refused{s.refused.kind === 'pincode' ? ` pincode ${s.refused.pincode || ''}` : ''}: on the Non-serviceable list</div>}</td>
                         <td data-label="Made in">{s.source === 'manual' ? 'Manual' : s.created_via === 'crm' ? 'CRM' : 'Portal'}</td>
                         <td data-label="Details">
                           {needsDetails(s)
@@ -187,6 +209,9 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
                 </p>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
                   <button className="btn btn-primary" disabled={!ids.length || busy} onClick={recreate}>{busy ? 'Re-creating…' : `Re-create ${plural(ids.length, 'shipment')}`}</button>
+                  <button className="btn btn-secondary" disabled={!ids.length || busy} onClick={() => toUnserviceable(refusedIds.length ? refusedIds : ids)}
+                    title="For parcels Delhivery refused to re-create: they go to Non-serviceable pincodes, to ship through Shiprocket">
+                    Move {refusedIds.length ? plural(refusedIds.length, 'refused shipment') : plural(ids.length, 'shipment')} to Non-serviceable</button>
                   <button className="btn btn-secondary" disabled={!ids.length || busy} onClick={notShipping}>Mark as not shipping</button>
                   <button className="btn btn-secondary" onClick={() => go('pickups')}>Pickups</button>
                 </div>

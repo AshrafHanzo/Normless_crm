@@ -463,7 +463,9 @@ router.get('/shipments', async (req, res) => {
                     s.charge_estimate, s.charge_zone, s.charge_cod, s.pieces, s.charged_weight_g,
                     s.consignee_state, s.consignee_address, s.consignee_phone,
                     (o.id IS NULL OR o.created_at < NOW() - INTERVAL '58 days') AS outside_shopify,
-                    (SELECT row_to_json(ov) FROM shipping_overrides ov WHERE ov.order_number = s.order_number) AS details
+                    (SELECT row_to_json(ov) FROM shipping_overrides ov WHERE ov.order_number = s.order_number) AS details,
+                    (SELECT json_build_object('kind', u.kind, 'error', u.error, 'pincode', u.pincode) FROM shipping_unserviceable u
+                      WHERE u.order_number = s.order_number AND u.resolved_at IS NULL) AS refused
              ${SHIPMENTS_FROM(where)} ${t.orderBy} LIMIT $${vals.length - 1} OFFSET $${vals.length}`, vals)).rows;
         res.json({
             total, pagination: pagination(total, t),
@@ -772,6 +774,12 @@ router.post('/unserviceable/:num/resend-notice', manage, async (req, res) => {
 router.get('/unserviceable/:num/check', async (req, res) => {
     try { res.json(await shipping.recheckUnserviceable(req.params.num)); }
     catch (err) { fail(res, err, 'check the pincode'); }
+});
+
+/** POST /api/shipping/to-unserviceable { ids } — auto-cancelled parcels Delhivery won't take: to Non-serviceable. */
+router.post('/to-unserviceable', manage, async (req, res) => {
+    try { res.json(await shipping.moveToUnserviceable(ids(req.body?.ids || []), me(req))); }
+    catch (err) { fail(res, err, 'move to Non-serviceable'); }
 });
 
 router.post('/not-shipping', manage, async (req, res) => {

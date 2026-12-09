@@ -1235,7 +1235,57 @@ async function createMany(items, { actor, kind = 'create' } = {}) {
 async function recreate(ids, opts = {}, { actor } = {}) {
     const rows = (await db.query(`SELECT * FROM shipments WHERE id = ANY($1) AND bucket = 'cancelled' AND cancel_handled IS NULL`, [ids])).rows;
     if (!rows.length) throw Object.assign(new Error('None of those are waiting to be re-created'), { status: 400 });
-    return createMany(rows.map(r => ({ order_number: r.order_number, recreate_of: r.id, box: opts.box })), { actor, kind: 'recreate' });
+    const out = await createMany(rows.map(r => ({ order_number: r.order_number, recreate_of: r.id, box: opts.box })), { actor, kind: 'recreate' });
+    // Delhivery won't deliver to the pincode: no point re-creating again. Those leave Auto-cancelled
+    // for the Non-serviceable list, to go out through Shiprocket.
+    const refused = (out.failed || []).filter(f => f.order_number && UNSERVICEABLE.test(f.error || ''));
+    if (refused.length) {
+        const byOrder = new Map(rows.map(r => [r.order_number, r.id]));
+        const moved = await moveToUnserviceable(refused.map(f => byOrder.get(f.order_number)).filter(Boolean), actor,
+            Object.fromEntries(refused.map(f => [f.order_number, f.error])));
+        out.moved_unserviceable = moved.orders;
+    }
+    return out;
+}
+
+/** The last thing Delhivery said when it refused this order (from the jobs log). */
+async function lastRefusal(orderNumber) {
+    return (await db.query(
+        `SELECT e->>'error' AS error FROM shipping_jobs j, jsonb_array_elements(COALESCE(j.errors, '[]'::jsonb)) e
+          WHERE e->>'order_number' = $1 AND COALESCE(e->>'soft', 'false') <> 'true' AND e->>'error' IS NOT NULL
+          ORDER BY j.id DESC LIMIT 1`, [orderNumber])).rows[0]?.error || null;
+}
+
+/**
+ * Auto-cancelled parcels that Delhivery won't take again (the pincode, or any other refusal): put
+ * them on the Non-serviceable list, where they go into the Shiprocket sheet, and take them off
+ * Auto-cancelled. `reasons` = { order_number: Delhivery's words } when the caller has them.
+ */
+async function moveToUnserviceable(ids, actor, reasons = {}) {
+    const rows = (await db.query(
+        `SELECT id, order_number, consignee_pincode FROM shipments
+          WHERE id = ANY($1) AND bucket = 'cancelled' AND cancel_handled IS NULL AND order_number IS NOT NULL`, [ids])).rows;
+    const orders = [];
+    for (const r of rows) {
+        const why = reasons[r.order_number] || await lastRefusal(r.order_number) || 'Moved from Auto-cancelled: Delhivery would not take it again';
+        const kind = UNSERVICEABLE.test(why) ? 'pincode' : 'other';
+        // An open entry keeps what Delhivery said; a closed one opens again with the new refusal.
+        await db.query(
+            `INSERT INTO shipping_unserviceable (order_number, pincode, error, shipment_id, last_by, kind)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (order_number) DO UPDATE SET shipment_id = EXCLUDED.shipment_id, last_by = EXCLUDED.last_by,
+                    pincode = COALESCE(shipping_unserviceable.pincode, EXCLUDED.pincode),
+                    error = CASE WHEN shipping_unserviceable.resolved_at IS NULL THEN shipping_unserviceable.error ELSE EXCLUDED.error END,
+                    kind = CASE WHEN shipping_unserviceable.resolved_at IS NULL THEN shipping_unserviceable.kind ELSE EXCLUDED.kind END,
+                    last_at = CASE WHEN shipping_unserviceable.resolved_at IS NULL THEN shipping_unserviceable.last_at ELSE CURRENT_TIMESTAMP END,
+                    shiprocket_at = CASE WHEN shipping_unserviceable.resolved_at IS NULL THEN shipping_unserviceable.shiprocket_at END,
+                    resolved_at = NULL, resolved_by = NULL, resolution = NULL`,
+            [r.order_number, pinIn(why) || r.consignee_pincode || null, String(why).slice(0, 400), r.id, actor || null, kind]);
+        await db.query(`UPDATE shipments SET cancel_handled = 'unserviceable', cancel_handled_by = $2, cancel_handled_at = CURRENT_TIMESTAMP,
+                               updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [r.id, actor || null]);
+        orders.push(r.order_number);
+    }
+    return { moved: orders.length, orders, skipped: ids.length - orders.length };
 }
 
 /**
@@ -1856,6 +1906,6 @@ function start() {
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
     getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
-    labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
+    moveToUnserviceable, labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };
