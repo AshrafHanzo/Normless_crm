@@ -216,7 +216,11 @@ async function state(id, { light = false } = {}) {
         return_parcel: returnParcel && { awb: returnParcel.awb, bucket: returnParcel.bucket, label: returnParcel.label, back: returnParcel.bucket === 'return_done' },
         replacement: t.replacement_status ? { status: t.replacement_status, plan: t.replacement_json, order: t.replacement_order, qc_at: t.qc_at, qc_by: t.qc_by } : null,
         return_mode: t.return_mode || null,
-        return_refund: refundable != null || order ? { pct: RETURN_REFUND_PCT, amount: money(Math.min(money((Number(order?.total_price) || 0) * RETURN_REFUND_PCT / 100), refundable ?? Infinity)) } : null,
+        return_refund: refundable != null || order ? (() => {
+            const at = (pct) => money(Math.min(money((Number(order?.total_price) || 0) * pct / 100), refundable ?? Infinity));
+            const pct = returnPct(t);
+            return { pct, amount: at(pct), half: at(RETURN_REFUND_PCT), full: at(100) };
+        })() : null,
         replacement_lines: light || !order ? null : await require('./replacement-order').replacementLines(order, [t.request, t.ops_note].filter(Boolean).join(' ')).catch(() => null),
         parcels,
     };
@@ -378,6 +382,9 @@ const addressOf = (a = {}) => ({
 });
 // A return for a refund (the customer doesn't like it) refunds half the order value after QC.
 const RETURN_REFUND_PCT = 50;
+// The ticket's own share when it was booked for a full refund (wrong or faulty product, our call).
+const returnPct = (t) => (Number(t?.return_refund_pct) === 100 ? 100 : RETURN_REFUND_PCT);
+const pctWords = (pct) => (pct === 100 ? 'the full order value' : `${pct}% of the order value`);
 
 /**
  * Book the return pickup. `mode` 'replace': the replacement is created at once as a Shopify order
@@ -385,7 +392,7 @@ const RETURN_REFUND_PCT = 50;
  * Shopify refuses, the replacement is kept on the ticket instead and made as a CRM parcel at QC.
  * `mode` 'refund': nothing is sent; QC passed refunds RETURN_REFUND_PCT% of the order value.
  */
-async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items = '', quantity = 1, value = 0, replacement = null } = {}, actor) {
+async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items = '', quantity = 1, value = 0, replacement = null, refund_pct = RETURN_REFUND_PCT } = {}, actor) {
     const t = await ticketOf(id);
     if (t.return_awb && !/^\s*$/.test(t.return_awb)) {
         const existing = (await db.query(`SELECT bucket FROM shipments WHERE awb = $1`, [clean(t.return_awb)])).rows[0];
@@ -404,7 +411,9 @@ async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items =
     }, { actor });
 
     const warnings = [...(made.warnings || [])];
-    const fields = { return_awb: made.awb, return_mode: refundMode ? 'refund' : 'replace', action: 'Return Initiated', progress: 'In Progress', status: 'Open', changed_by: actor };
+    const pct = Number(refund_pct) === 100 ? 100 : RETURN_REFUND_PCT;
+    const fields = { return_awb: made.awb, return_mode: refundMode ? 'refund' : 'replace', return_refund_pct: refundMode ? pct : null,
+        action: 'Return Initiated', progress: 'In Progress', status: 'Open', changed_by: actor };
     let what = '';
     if (!refundMode) {
         const to = replacement?.same_address === false ? addressOf(replacement) : from;
@@ -429,13 +438,13 @@ async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items =
             what = `; replacement ${words} waits for QC`;
         }
     } else {
-        what = `; ${RETURN_REFUND_PCT}% refund after QC`;
+        what = `; ${pct}% refund after QC`;
     }
     await note(t, `Return pickup booked with Delhivery: AWB ${made.awb} from ${from.city || from.pincode}${what}.`, actor);
     fields.ops_note = addNote(t, `${today()}: return pickup AWB ${made.awb}${what}.`);
     const after = await update(t, fields,
         `We've booked a pickup for your return (AWB ${made.awb}). Delhivery will collect it from you in the next few days. ${refundMode
-            ? `Once it reaches us and passes our quality check, we refund ${RETURN_REFUND_PCT}% of the order value to your original payment method.`
+            ? `Once it reaches us and passes our quality check, we refund ${pctWords(pct)} to you.`
             : 'Once it reaches us and passes our quality check (about 48 hours), we send your replacement.'}`, actor);
     return { awb: made.awb, label_url: made.label_url, tracking_url: made.tracking_url, warnings, held: !refundMode, replacement_order: fields.replacement_order || null, ticket: after };
 }
@@ -444,9 +453,10 @@ async function arrangeReturn(id, { mode = 'replace', pickup = {}, return_items =
 async function returnRefundAmount(t) {
     const s = await state(t.id, { light: true });
     const total = Number(s.order?.total) || 0;
-    const want = money(total * RETURN_REFUND_PCT / 100);
+    const pct = returnPct(t);
+    const want = money(total * pct / 100);
     const left = s.money?.refundable;
-    return { amount: left != null ? Math.min(want, left) : want, basis: `${RETURN_REFUND_PCT}% of the order value ₹${total} (return after QC)`, has_payment: !!s.money?.has_payment, money_error: s.money_error };
+    return { amount: left != null ? Math.min(want, left) : want, basis: `${pct}% of the order value ₹${total} (return after QC)`, has_payment: !!s.money?.has_payment, money_error: s.money_error };
 }
 
 /**

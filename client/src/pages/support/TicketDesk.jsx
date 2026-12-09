@@ -140,6 +140,7 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [items, setItems] = useState('')
   const [qty, setQty] = useState(1)
   const [value, setValue] = useState('')
+  const [returnPct, setReturnPct] = useState(50)
   const [returnMode, setReturnMode] = useState(() => (/return & refund|refund/i.test(`${ticket?.nature || ''}`) && !/replacement/i.test(`${ticket?.nature || ''}`) ? 'refund' : 'replace'))
   const [repLines, setRepLines] = useState([])
   const [shipLines, setShipLines] = useState([])
@@ -382,12 +383,13 @@ export default function TicketDesk({ ticket, onSaved }) {
           <>
             <div className="chip-picker">
               <button type="button" className={`chip ${returnMode === 'replace' ? 'chip-on' : ''}`} onClick={() => setReturnMode('replace')}>Return &amp; replace</button>
-              <button type="button" className={`chip ${returnMode === 'refund' ? 'chip-on' : ''}`} onClick={() => setReturnMode('refund')}>Return &amp; refund {d.return_refund?.pct || 50}%</button>
+              <button type="button" className={`chip ${returnMode === 'refund' && returnPct === 50 ? 'chip-on' : ''}`} onClick={() => { setReturnMode('refund'); setReturnPct(50) }}>Return &amp; refund 50%</button>
+              <button type="button" className={`chip ${returnMode === 'refund' && returnPct === 100 ? 'chip-on' : ''}`} onClick={() => { setReturnMode('refund'); setReturnPct(100) }}>Return &amp; refund 100%</button>
             </div>
             <p className="packed-sub" style={sub}>
               {returnMode === 'replace'
                 ? 'Books a Delhivery pickup from the customer and creates the replacement as a Shopify order on hold, like the returns centre does. It sits under On hold in Shipping until you press QC passed, then goes to Pending AWB.'
-                : `Books a Delhivery pickup. Once the piece is back and passes QC, the customer is refunded ${d.return_refund?.pct || 50}% of the order value${d.return_refund ? ` (${money(d.return_refund.amount)})` : ''} through Razorpay.`}
+                : `Books a Delhivery pickup. Once the piece is back and passes QC, the customer is refunded ${returnPct === 100 ? 'the full order value' : '50% of the order value'}${d.return_refund ? ` (${money(returnPct === 100 ? d.return_refund.full : d.return_refund.half)})` : ''}: through Razorpay, or by UPI from the Refund tab for a COD order.${returnPct === 100 ? ' Use 100% for a wrong or faulty product.' : ''}`}
             </p>
             <div className="form-section" style={{ margin: 0 }}>Pick up from</div>
             <AddressFields v={pickup} set={setPickup} disabled={ro} />
@@ -424,14 +426,14 @@ export default function TicketDesk({ ticket, onSaved }) {
               return (
                 <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }} disabled={ro || !pickup.pincode || !ok}
                   onClick={() => act('return', {
-                    mode: returnMode, pickup, return_items: items, quantity: qty, value: Number(value) || 0,
+                    mode: returnMode, refund_pct: returnPct, pickup, return_items: items, quantity: qty, value: Number(value) || 0,
                     replacement: returnMode === 'replace' ? {
                       lines: chosen.map(l => ({ variant_id: l.variant_id, quantity: Number(l.quantity), title: l.title, product_id: l.product_id, variant_title: (l.variants || []).find(v => v.id === l.variant_id)?.title || '' })),
                       items: repLines.length ? words : repItems, same_address: !elsewhere, ...(elsewhere ? repTo : {}),
                     } : null,
                   }, returnMode === 'replace'
                     ? `Book a Delhivery pickup from ${pickup.city || pickup.pincode} and create replacement order ${words || repItems} on hold until QC?`
-                    : `Book a Delhivery pickup from ${pickup.city || pickup.pincode}? After QC the customer gets ${money(d.return_refund?.amount)} back.`,
+                    : `Book a Delhivery pickup from ${pickup.city || pickup.pincode}? After QC the customer gets ${returnPct}% back (${money(returnPct === 100 ? d.return_refund?.full : d.return_refund?.half)}).`,
                   (r) => r.replacement_order ? `Pickup ${r.awb} booked; replacement order ${r.replacement_order} on hold in Shipping. The customer is told.` : `Pickup booked: AWB ${r.awb}. The customer is told.`)}>
                   {busy ? 'Working…' : returnMode === 'replace' ? 'Book pickup & create replacement order' : 'Book return pickup'}</button>
               )
