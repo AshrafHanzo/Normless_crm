@@ -19,6 +19,25 @@ const webhookSecret = process.env[`${PREFIX}_WEBHOOK_SECRET`] || process.env.RAZ
 
 const isConfigured = Boolean(keyId && keySecret);
 
+// RazorpayX payouts (refunds to a UPI ID or bank account, for COD orders that have no online
+// payment to refund onto). Same API keys; RazorpayX must be activated on the account and the
+// payouts come from this RazorpayX account number's balance.
+const payoutAccount = (process.env[`${PREFIX}X_ACCOUNT_NUMBER`] || process.env.RAZORPAYX_ACCOUNT_NUMBER || '').trim();
+const payoutsReady = Boolean(isConfigured && payoutAccount);
+
+/** A call to Razorpay's REST API (payout links aren't in the Node SDK). */
+async function api(method, path, body) {
+  if (!isConfigured) throw new Error(`Razorpay (${MODE} mode) is missing ${missingVars().join(' and ')}`);
+  const r = await fetch(`https://api.razorpay.com/v1${path}`, {
+    method,
+    headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data?.error?.description || `Razorpay error ${r.status}`), { status: r.status });
+  return data;
+}
+
 // Which env vars are missing for the active mode — used in error messages so a
 // misconfiguration names the exact variable to set instead of "not configured".
 function missingVars() {
@@ -34,4 +53,4 @@ function client() {
   return new Razorpay({ key_id: keyId, key_secret: keySecret });
 }
 
-module.exports = { MODE, keyId, keySecret, webhookSecret, isConfigured, missingVars, client };
+module.exports = { MODE, keyId, keySecret, webhookSecret, isConfigured, missingVars, client, api, payoutAccount, payoutsReady };

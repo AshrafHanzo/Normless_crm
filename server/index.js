@@ -2245,6 +2245,13 @@ async function ensureSupportSchema() {
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_basis TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_payment_id TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_status TEXT;
+            -- How the money went back: 'razorpay' (onto the online payment), 'upi' (the team paid by UPI
+            -- and recorded the UTR) or 'payout_link' (a RazorpayX payout link the customer claims).
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_method TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_upi TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_utr TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS payout_link_id TEXT;
+            ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS payout_link_url TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_proposed_at TIMESTAMP;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_id TEXT;
             ALTER TABLE support_tickets ADD COLUMN IF NOT EXISTS refund_by TEXT;

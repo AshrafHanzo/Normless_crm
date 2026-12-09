@@ -203,7 +203,14 @@ async function state(id, { light = false } = {}) {
         money: pay && { paid_online: pay.paid_online, refunded_in_shopify: pay.refunded, refunded_on_tickets: viaTickets, refundable, due_on_delivery: pay.due_on_delivery,
             partial_cod: pay.partial_cod, has_payment: !!pay.payment_id },
         money_error: payError,
-        refund_done: t.refund_status === 'done' ? { amount: Number(t.refund_amount), at: t.refund_at, by: t.refund_by, id: t.refund_id } : null,
+        refund_done: t.refund_status === 'done' ? { amount: Number(t.refund_amount), at: t.refund_at, by: t.refund_by, id: t.refund_id, method: t.refund_method || 'razorpay', upi: t.refund_upi, utr: t.refund_utr } : null,
+        // COD orders have nothing to refund onto: the team pays by UPI, or sends a RazorpayX payout link.
+        upi_refund: {
+            payouts: require('../config/razorpay').payoutsReady,
+            link: t.refund_status === 'link_sent' ? { amount: Number(t.refund_amount), url: t.payout_link_url, id: t.payout_link_id, at: t.refund_at, by: t.refund_by } : null,
+            failed: t.refund_status === 'failed' && t.refund_method === 'payout_link' ? t.refund_error : null,
+            limit: money(Math.max(0, (Number(order?.total_price) || 0) - viaTickets)),
+        },
         cancel, reship, address, qc_at: t.qc_at,
         stage: { waiting_for: t.waiting_for, ready_at: t.ready_at },
         return_parcel: returnParcel && { awb: returnParcel.awb, bucket: returnParcel.bucket, label: returnParcel.label, back: returnParcel.bucket === 'return_done' },
@@ -229,7 +236,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
     let refunded = null;
     if (value > 0) {
         if (s.money_error) throw fail(`Couldn't read the payment from Shopify (${s.money_error})`, 502);
-        if (!s.money?.has_payment) throw fail('No Razorpay payment on this order (COD or paid another way): refund it by hand', 409);
+        if (!s.money?.has_payment) throw fail('No Razorpay payment on this order (COD or paid another way): use Refund by UPI', 409);
         if (value > s.money.refundable + 0.5) throw fail(`Only ₹${s.money.refundable} is left to refund on this order`);
         const order = (await db.query('SELECT shopify_id FROM orders WHERE order_number = $1', [orderKey(t.order_number)])).rows[0];
         const paymentId = (await require('./ticket-actions').moneyOf(order)).payment_id;   // cached from the read above
@@ -244,7 +251,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         }
         await db.query(
             `UPDATE support_tickets SET refund_kind = $2, refund_amount = $3, refund_payment_id = $4, refund_id = $5, refund_by = $6,
-                    refund_at = CURRENT_TIMESTAMP, refund_status = 'done', refund_error = NULL,
+                    refund_at = CURRENT_TIMESTAMP, refund_status = 'done', refund_error = NULL, refund_method = 'razorpay',
                     refund_basis = COALESCE(NULLIF($7, ''), refund_basis) WHERE id = $1`,
             [t.id, cancel_order ? 'cancel' : kind, value, paymentId, refunded.id, actor, clean(why) || (cancel_order ? s.cancel.basis : '')]);
         await note(t, `Refunded ₹${value} through Razorpay (${refunded.id})${why ? `: ${clean(why)}` : ''}.`, actor);
@@ -263,6 +270,105 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         ops_note: addNote(fresh, `${today()}: ${cancel_order ? 'Cancelled' : 'Refunded'}${value > 0 ? ` ₹${value} (Razorpay ${refunded.id})` : ''} by ${String(actor || '').split('@')[0]}.`),
     }, `${what}${value > 0 ? ' It reaches the account in 5 to 7 business days.' : ''}`, actor);
     return { refunded: value || 0, refund_id: refunded?.id || null, cancel: cancelled, ticket: after };
+}
+
+/**
+ * Refund by UPI, for an order with no online payment to refund onto (COD), or more than the online
+ * part. Two ways:
+ *  - mode 'paid': the team has paid the customer by UPI (GPay) and records the UPI ID and UTR. The
+ *    ticket closes and the customer is told, like a Razorpay refund.
+ *  - mode 'link': a RazorpayX payout link goes to the customer by SMS/email; they enter their own
+ *    UPI ID or bank account and RazorpayX pays them. The ticket stays in progress until the sweep
+ *    sees the link processed. Needs RazorpayX activated (RAZORPAYX_ACCOUNT_NUMBER).
+ */
+const UTR = /^[A-Za-z0-9]{6,30}$/;
+const UPI_ID = /^[\w.\-]{2,256}@[A-Za-z][A-Za-z0-9.]{1,64}$/;
+async function refundUpi(id, { amount, mode = 'paid', upi = '', utr = '', phone = '', email = '', kind = 'refund', cancel_order = false, note: why = '' } = {}, actor) {
+    const t = await ticketOf(id);
+    if (t.refund_status === 'done') throw fail(`₹${t.refund_amount} was already refunded on this ticket`, 409);
+    if (t.refund_status === 'link_sent') throw fail('A payout link is already out on this ticket: wait for the customer to claim it', 409);
+    const s = await state(id, { light: true });
+    if (cancel_order && !s.cancel.allowed) throw fail(s.cancel.why, 409);
+    const value = money(amount);
+    if (!(value > 0)) throw fail('Type the amount to refund');
+    if (value > s.upi_refund.limit + 0.5) throw fail(`That is more than the order is worth after earlier refunds (₹${s.upi_refund.limit})`);
+    const rz = require('../config/razorpay');
+    const reason = clean(why);
+    let customerLine;
+
+    if (mode === 'paid') {
+        const u = clean(utr).replace(/\s+/g, '');
+        if (!UTR.test(u)) throw fail('Type the UTR / UPI reference of the payment you made (6 to 30 letters or digits)');
+        const vpa = clean(upi);
+        if (vpa && !UPI_ID.test(vpa) && !/^\d{10}$/.test(vpa)) throw fail('That UPI ID looks wrong (name@bank, or the 10-digit number)');
+        await db.query(
+            `UPDATE support_tickets SET refund_kind = $2, refund_amount = $3, refund_method = 'upi', refund_upi = $4, refund_utr = $5, refund_id = $5,
+                    refund_by = $6, refund_at = CURRENT_TIMESTAMP, refund_status = 'done', refund_error = NULL,
+                    refund_basis = COALESCE(NULLIF($7, ''), refund_basis) WHERE id = $1`,
+            [t.id, cancel_order ? 'cancel' : kind, value, vpa || null, u, actor, reason]);
+        await note(t, `Refunded ₹${value} by UPI${vpa ? ` to ${vpa}` : ''} (UTR ${u})${reason ? `: ${reason}` : ''}.`, actor);
+        customerLine = `₹${value} is refunded to your UPI${vpa ? ` (${vpa})` : ''} for order ${t.order_number}. UPI reference (UTR): ${u}.`;
+    } else if (mode === 'link') {
+        if (!rz.payoutsReady) throw fail('Payout links need RazorpayX: activate it in the Razorpay dashboard and set RAZORPAYX_ACCOUNT_NUMBER on the server', 409);
+        const ph = phone10(phone) || await phoneOf(t);
+        const mail = clean(email) || clean(t.customer_email);
+        if (!ph && !mail) throw fail('Give the customer\'s phone or email, so the link reaches them');
+        let link;
+        try {
+            link = await rz.api('POST', '/payout-links', {
+                account_number: rz.payoutAccount,
+                contact: { name: clean(t.customer_name) || 'Customer', type: 'customer', ...(ph ? { contact: ph } : {}), ...(mail ? { email: mail } : {}) },
+                amount: Math.round(value * 100), currency: 'INR', purpose: 'refund',
+                description: `Normless refund ${t.order_number || ''} ${ref(t.ref_no)}`.trim().slice(0, 255),
+                receipt: ref(t.ref_no), send_sms: !!ph, send_email: !!mail,
+                notes: { ticket: ref(t.ref_no), order: t.order_number || '', by: actor || '' },
+            });
+        } catch (err) { throw fail(`Razorpay refused the payout link: ${err.message}`, 502); }
+        await db.query(
+            `UPDATE support_tickets SET refund_kind = $2, refund_amount = $3, refund_method = 'payout_link', payout_link_id = $4, payout_link_url = $5,
+                    refund_by = $6, refund_at = CURRENT_TIMESTAMP, refund_status = 'link_sent', refund_error = NULL,
+                    refund_basis = COALESCE(NULLIF($7, ''), refund_basis) WHERE id = $1`,
+            [t.id, cancel_order ? 'cancel' : kind, value, link.id, link.short_url || null, actor, reason]);
+        await note(t, `Sent a RazorpayX payout link for ₹${value} (${link.id})${reason ? `: ${reason}` : ''}. The ticket closes when the customer claims it.`, actor);
+        customerLine = `We have sent your refund of ₹${value} for order ${t.order_number} as a Razorpay link${ph ? ' by SMS' : ''}${mail ? `${ph ? ' and' : ' by'} email` : ''}${link.short_url ? `: ${link.short_url}` : ''}. Open it and enter your UPI ID or bank account to receive the money.`;
+    } else throw fail('Pick how the refund goes: paid by UPI, or a payout link');
+
+    let cancelled = null;
+    if (cancel_order) cancelled = await require('./ticket-actions').cancelOrderForTicket(t.id, actor);
+    const fresh = await ticketOf(t.id);
+    const done = mode === 'paid';
+    const after = await update(fresh, done
+        ? { action: cancel_order ? 'Cancelled' : 'Refunded', status: 'Closed', progress: 'Completed', ready_at: null, resolved_on: today(),
+            ops_note: addNote(fresh, `${today()}: ${cancel_order ? 'Cancelled and refunded' : 'Refunded'} ₹${value} by UPI (UTR ${clean(utr)}) by ${String(actor || '').split('@')[0]}.`) }
+        : { progress: 'In Progress', ops_note: addNote(fresh, `${today()}: payout link for ₹${value} sent by ${String(actor || '').split('@')[0]}.`) },
+        `${cancel_order ? `Your order ${t.order_number} is cancelled. ` : ''}${customerLine}`, actor);
+    return { refunded: done ? value : 0, link_sent: done ? null : value, cancel: cancelled, ticket: after };
+}
+
+/** Payout links out on tickets: close the ticket when the customer has been paid. */
+async function payoutSweep() {
+    const rz = require('../config/razorpay');
+    if (!rz.payoutsReady) return { skipped: true };
+    const out = [];
+    const rows = (await db.query(`SELECT * FROM support_tickets WHERE refund_status = 'link_sent' AND payout_link_id IS NOT NULL`)).rows;
+    for (const t of rows) {
+        let link;
+        try { link = await rz.api('GET', `/payout-links/${encodeURIComponent(t.payout_link_id)}`); } catch (err) { out.push({ ref: ref(t.ref_no), error: err.message }); continue; }
+        if (link.status === 'processed') {
+            await db.query(`UPDATE support_tickets SET refund_status = 'done', refund_id = $2, refund_at = CURRENT_TIMESTAMP WHERE id = $1`, [t.id, link.id]);
+            await note(t, `The customer claimed the payout link: ₹${t.refund_amount} paid out by RazorpayX (${link.id}).`, 'system');
+            const fresh = await ticketOf(t.id);
+            await update(fresh, { action: fresh.action || 'Refunded', status: 'Closed', progress: 'Completed', ready_at: null, resolved_on: today(),
+                ops_note: addNote(fresh, `${today()}: payout link claimed, ₹${t.refund_amount} paid.`) },
+                `Your refund of ₹${t.refund_amount} for order ${t.order_number} has been paid out. It can take up to a day to show in your account.`);
+            out.push({ ref: ref(t.ref_no), paid: true });
+        } else if (['cancelled', 'rejected', 'expired'].includes(link.status)) {
+            await db.query(`UPDATE support_tickets SET refund_status = 'failed', refund_error = $2 WHERE id = $1`, [t.id, `Payout link ${link.status}`]);
+            await note(t, `The payout link (${link.id}) is ${link.status}: refund again from the ticket.`, 'system');
+            out.push({ ref: ref(t.ref_no), status: link.status });
+        }
+    }
+    return out;
 }
 
 /* ── Return pickup: a replacement held until QC, or a 50% refund after QC ─────────────────── */
@@ -486,6 +592,7 @@ let staging = false;
 
 async function stageSweep() {
     if (staging) return { busy: true };
+    payoutSweep().catch(e => console.error('payout links:', e.message));
     staging = true;
     const moved = [];
     try {
@@ -665,4 +772,4 @@ function start() {
     setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
 }
 
-module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };
+module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, refundUpi, payoutSweep, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

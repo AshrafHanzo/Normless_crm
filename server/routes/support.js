@@ -617,6 +617,11 @@ router.get('/tickets/:id/desk', async (req, res) => {
 router.get('/tickets/:id/track', async (req, res) => {
     try { res.json(await desk().track(tid(req), { live: req.query.live === '1' })); } catch (err) { deskReply(res, err, 'track the parcels'); }
 });
+/** POST /tickets/:id/desk/refund-upi { amount, mode: 'paid'|'link', upi, utr, phone, email, kind, cancel_order, note } */
+router.post('/tickets/:id/desk/refund-upi', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().refundUpi(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'refund by UPI'); }
+});
+
 /** POST /tickets/:id/desk/refund { amount, kind, cancel_order, note } */
 router.post('/tickets/:id/desk/refund', canEdit, ownerOnly, async (req, res) => {
     try { res.json(await withTicket(await desk().refund(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'refund'); }

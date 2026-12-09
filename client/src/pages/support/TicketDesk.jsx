@@ -132,6 +132,9 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [busy, setBusy] = useState(false)
   const [amount, setAmount] = useState('')
   const [why, setWhy] = useState('')
+  const [byUpi, setByUpi] = useState(false)     // refund by UPI though the order has a Razorpay payment
+  const [upiHow, setUpiHow] = useState('paid')  // 'paid': we paid by GPay, record the UTR · 'link': RazorpayX payout link
+  const [upi, setUpi] = useState({ id: '', utr: '', phone: '' })
   const [lostWhy, setLostWhy] = useState('')
   const [pickup, setPickup] = useState({})
   const [items, setItems] = useState('')
@@ -280,7 +283,14 @@ export default function TicketDesk({ ticket, onSaved }) {
       )}
 
       {tab === 'refund' && (
-        d.refund_done ? <p className="packed-sub" style={sub}>{money(d.refund_done.amount)} already refunded on this ticket {dayTime(d.refund_done.at)} by {String(d.refund_done.by || '').split('@')[0]} (Razorpay {d.refund_done.id}).</p> : (
+        d.refund_done ? (
+          <p className="packed-sub" style={sub}>{money(d.refund_done.amount)} already refunded on this ticket {dayTime(d.refund_done.at)} by {String(d.refund_done.by || '').split('@')[0]}
+            {d.refund_done.method === 'upi' ? <> by UPI{d.refund_done.upi ? <> to <b>{d.refund_done.upi}</b></> : ''} (UTR <b className="ship-mono">{d.refund_done.utr}</b>)</>
+              : d.refund_done.method === 'payout_link' ? <> through a RazorpayX payout link ({d.refund_done.id})</> : <> (Razorpay {d.refund_done.id})</>}.</p>
+        ) : d.upi_refund?.link ? (
+          <p className="packed-sub" style={sub}>Payout link for <b>{money(d.upi_refund.link.amount)}</b> sent {dayTime(d.upi_refund.link.at)} by {String(d.upi_refund.link.by || '').split('@')[0]}: waiting for the customer to claim it.
+            {d.upi_refund.link.url && <> <a href={d.upi_refund.link.url} target="_blank" rel="noreferrer">Open link</a></>} The ticket closes by itself once they are paid.</p>
+        ) : m?.has_payment && !byUpi ? (
           <>
             <p className="packed-sub" style={sub}>Sends money back to the customer's original payment through Razorpay, closes the ticket and tells the customer. A return refunds 50% of the item price.</p>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -288,12 +298,49 @@ export default function TicketDesk({ ticket, onSaved }) {
                 <input className="input" type="number" min="1" step="0.01" style={{ width: 120 }} value={amount} disabled={ro} onChange={e => setAmount(e.target.value)} />
               </label>
               <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder="Why (goes on the ticket)" value={why} disabled={ro} onChange={e => setWhy(e.target.value)} />
-              <button type="button" className="btn btn-primary btn-sm" disabled={ro || !(Number(amount) > 0) || !m?.has_payment}
+              <button type="button" className="btn btn-primary btn-sm" disabled={ro || !(Number(amount) > 0)}
                 onClick={() => act('refund', { amount: Number(amount), kind: /return/i.test(ticket.nature || '') ? 'return' : 'refund', note: why },
                   `Send ${money(amount)} back to the customer through Razorpay? This can't be undone.`, (r) => `Refunded ${money(r.refunded)}. The customer is told.`)}>
                 {busy ? 'Working…' : 'Refund'}</button>
             </div>
-            {m && !m.has_payment && <p className="packed-sub" style={sub}>No Razorpay payment on this order: refund it by hand.</p>}
+            <button type="button" className="mini-btn" style={{ alignSelf: 'flex-start' }} disabled={ro} onClick={() => setByUpi(true)}>Refund by UPI instead</button>
+          </>
+        ) : (
+          <>
+            <p className="packed-sub" style={sub}>
+              {m && !m.has_payment ? 'COD order: there is no online payment to refund onto, so the money goes to the customer\'s UPI. ' : ''}
+              Pay them from GPay and record the UTR here, or send a Razorpay payout link where they enter their own UPI ID. The customer is told either way.
+              {d.upi_refund?.failed ? <> The last payout link failed ({d.upi_refund.failed}).</> : ''}
+            </p>
+            <div className="chip-picker" style={{ margin: 0 }}>
+              <button type="button" className={`chip ${upiHow === 'paid' ? 'chip-on' : ''}`} disabled={ro} onClick={() => setUpiHow('paid')}>I paid by UPI: record it</button>
+              <button type="button" className={`chip ${upiHow === 'link' ? 'chip-on' : ''}`} disabled={ro || !d.upi_refund?.payouts}
+                title={d.upi_refund?.payouts ? '' : 'Needs RazorpayX activated on the Razorpay account'} onClick={() => setUpiHow('link')}>
+                Send a payout link{d.upi_refund?.payouts ? '' : ' (needs RazorpayX)'}</button>
+              {m?.has_payment && <button type="button" className="chip" onClick={() => setByUpi(false)}>Back to Razorpay refund</button>}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>₹
+                <input className="input" type="number" min="1" step="0.01" style={{ width: 120 }} value={amount} disabled={ro} onChange={e => setAmount(e.target.value)} />
+              </label>
+              {upiHow === 'paid' ? (
+                <>
+                  <input className="input" style={{ width: 210 }} placeholder="Customer's UPI ID or GPay number" value={upi.id} disabled={ro} onChange={e => setUpi(u => ({ ...u, id: e.target.value }))} />
+                  <input className="input ship-mono" style={{ width: 190 }} placeholder="UTR / UPI reference" value={upi.utr} disabled={ro} onChange={e => setUpi(u => ({ ...u, utr: e.target.value }))} />
+                </>
+              ) : (
+                <input className="input" style={{ width: 190 }} placeholder={`Phone for the SMS${d.phone ? ` (${d.phone})` : ''}`} value={upi.phone} disabled={ro} onChange={e => setUpi(u => ({ ...u, phone: e.target.value }))} />
+              )}
+              <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Why (goes on the ticket)" value={why} disabled={ro} onChange={e => setWhy(e.target.value)} />
+            </div>
+            <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: 'flex-start' }}
+              disabled={ro || busy || !(Number(amount) > 0) || (upiHow === 'paid' && !upi.utr.trim())}
+              onClick={() => act('refund-upi', { amount: Number(amount), mode: upiHow, upi: upi.id, utr: upi.utr, phone: upi.phone, kind: /return/i.test(ticket.nature || '') ? 'return' : 'refund', note: why },
+                upiHow === 'paid'
+                  ? `Record that you paid ${money(amount)} by UPI${upi.id ? ` to ${upi.id}` : ''} (UTR ${upi.utr.trim()}), close the ticket and tell the customer?`
+                  : `Send a Razorpay payout link for ${money(amount)} to the customer? RazorpayX pays it out from your balance once they enter their UPI ID.`,
+                (r) => r.link_sent ? `Payout link for ${money(r.link_sent)} sent. The ticket closes when they claim it.` : `Refund of ${money(r.refunded)} recorded. The customer is told.`)}>
+              {busy ? 'Working…' : upiHow === 'paid' ? 'Record UPI refund' : 'Send payout link'}</button>
           </>
         )
       )}
