@@ -220,6 +220,24 @@ router.post('/packed', async (req, res) => {
         }
 
         const existing = await packedRow(orderNumber);
+        // The log has this order from an earlier label that is now dead (cancelled, returned, lost,
+        // or re-sent through Shiprocket): this is its new parcel, so the row moves to the new label.
+        const newAwb = parcel.ship?.awb || parcel.sr?.awb || null;
+        if (existing && newAwb && existing.awb && existing.awb !== newAwb && !parcel.warning && !parcel.order?.cancelled_at
+            && (!parcel.order?.on_hold || req.body?.force)) {
+            const old = (await db.query(`SELECT bucket FROM shipments WHERE awb = $1`, [existing.awb])).rows[0];
+            if (!old || ['cancelled', 'rto_returned', 'lost'].includes(old.bucket)) {
+                const r = await db.query(
+                    `UPDATE packed_orders SET awb = $1, courier = $2, tracking_url = $3, packed_at = now(), packed_by = $4,
+                            note = concat_ws(' · ', NULLIF(note, ''), $5::text), updated_at = CURRENT_TIMESTAMP
+                      WHERE id = $6 RETURNING *`,
+                    [newAwb, parcel.sr ? `Shiprocket${parcel.sr.courier ? ` · ${parcel.sr.courier}` : ''}` : 'Delhivery',
+                        parcel.sr ? `https://shiprocket.co/tracking/${encodeURIComponent(newAwb)}` : `https://www.delhivery.com/track-v2/package/${encodeURIComponent(newAwb)}`,
+                        req.user?.username || null, `new label, was AWB ${existing.awb}`, existing.id]);
+                console.log(`📦 ${orderNumber} re-packed with new AWB ${newAwb} (was ${existing.awb}) by ${req.user?.username || 'unknown'}`);
+                return res.status(201).json({ packed: hydrate(r.rows[0]), already: false, relabelled: existing.awb });
+            }
+        }
         if (existing) return res.json({ packed: existing, already: true });
 
         // Already picked up / delivered, or a dead label: refused unless the bench insists (force).

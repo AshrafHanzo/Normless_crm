@@ -4,7 +4,7 @@ import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
 import DetailsForm from './DetailsForm'
 import ShipmentFilterBar from './ShipmentFilterBar'
-import { day, dayTime, money, plural, openLabels } from './common'
+import { day, dayTime, money, plural, openLabels, parcelRef } from './common'
 
 /**
  * Shipments Delhivery cancelled because they weren't picked up in time. The parcel is still on
@@ -124,7 +124,7 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
                       <tr key={s.id}>
                         <td><input type="checkbox" checked={!!picked[s.id]} aria-label={`Select ${s.order_number}`}
                           onChange={() => setPicked(p => ({ ...p, [s.id]: !p[s.id] }))} /></td>
-                        <td data-label="Order · old AWB" className="cell-primary"><button className="mini-btn" onClick={() => open(s.id)}>{s.order_number || s.delhivery_order || '—'}</button>
+                        <td data-label="Order · old AWB" className="cell-primary"><button className="mini-btn" onClick={() => open(s.id)}>{parcelRef(s) || '—'}</button>
                           <div className="packed-sub ship-mono" style={{ textDecoration: 'line-through' }}>{s.awb}</div>
                           {s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
                           {s.ordered_at && <div className="packed-sub">ordered {day(s.ordered_at)}</div>}</td>

@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels, shipLabel } from './common'
+import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels, shipLabel, parcelRef, otherOrder } from './common'
 
 /** One shipment: where it is, every scan, and what can still be done to it. */
 export default function ShipmentDrawer({ id, canManage, settings, onClose, onChanged, onRecreate }) {
@@ -97,7 +97,7 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
         <div className="drawer-header">
           <div style={{ minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: 18, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-              {s.order_number || 'No order'} · {s.consignee_name || '—'}
+              {parcelRef(s) || 'No order'}{otherOrder(s) ? ` (${otherOrder(s)})` : ''} · {s.consignee_name || '—'}
               <span className={`status-badge ${BUCKET_BADGE[s.bucket] || 'pending'}`}>{shipLabel(s)}</span>
               {data.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title={`CS-${String(data.priority.ref_no).padStart(4, '0')} ${data.priority.reason || ''}`}>Top priority · CS-{String(data.priority.ref_no).padStart(4, '0')}</span>}
             </h2>

@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { dayTime, plural, openLabels } from './common'
+import { dayTime, plural, openLabels, parcelRef, otherOrder } from './common'
 
 const STAGE = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup', shiprocket: 'Shiprocket, not packed' }
 const STORE = 'ship_label_check'
@@ -106,9 +106,9 @@ export default function LabelCheck({ rev }) {
     const entries = []
     for (const c of list) {
       const p = index.get(c)
-      if (next.includes(c) || (p && seen.has(p.id))) { entries.push({ code: c, kind: 'dup', text: `${p?.order_number || c} was already scanned` }); continue }
+      if (next.includes(c) || (p && seen.has(p.id))) { entries.push({ code: c, kind: 'dup', text: `${p ? parcelRef(p) : c} was already scanned` }); continue }
       next.push(c)
-      if (p) { seen.add(p.id); entries.push({ code: c, kind: 'ok', text: `${p.order_number || p.delhivery_order} · ${STAGE[p.stage]}` }) }
+      if (p) { seen.add(p.id); entries.push({ code: c, kind: 'ok', text: `${parcelRef(p)} · ${STAGE[p.stage]}${p.logged ? ' · already in the packed log' : ''}` }) }
       else entries.push({ code: c, kind: 'stray', text: "Not waiting for pickup: take it out of the pile" })
     }
     codesRef.current = next
@@ -153,6 +153,7 @@ export default function LabelCheck({ rev }) {
   // Order (same checks: a held, cancelled or duplicate parcel is refused and listed). Ready for
   // pickup ones are logged too: their pickup is already booked, so only the log gets them.
   const toPack = found.filter(p => !p.logged)
+  const packedBefore = found.filter(p => p.logged)
   const packScanned = async () => {
     if (!toPack.length) return
     if (!(await toast.confirm({ title: `Move ${plural(toPack.length, 'scanned parcel')} to Packed?`,
@@ -165,8 +166,8 @@ export default function LabelCheck({ rev }) {
       while (queue.length) {
         const p = queue.shift()
         const r = await apiFetch('/api/scanner/packed', { method: 'POST', body: JSON.stringify({ code: p.awb }) })
-        if (!r || r.error) failed.push(`${p.order_number || p.awb}: ${r?.error || 'not saved'}`)
-        else if (r.already) { again.push(`${p.order_number || p.awb}${r.packed?.packed_by ? ` (by ${String(r.packed.packed_by).split('@')[0]})` : ''}`); done++ }
+        if (!r || r.error) failed.push(`${parcelRef(p) || p.awb}: ${r?.error || 'not saved'}`)
+        else if (r.already) { again.push(`${parcelRef(p) || p.awb}${r.packed?.packed_by ? ` (by ${String(r.packed.packed_by).split('@')[0]})` : ''}`); done++ }
         else done++
       }
     }
@@ -216,6 +217,11 @@ export default function LabelCheck({ rev }) {
         <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', fontSize: 14 }}>
           <span><b style={{ fontSize: 22 }}>{waiting.length}</b> waiting</span>
           <span style={{ color: 'var(--success)' }}><b style={{ fontSize: 22 }}>{found.length}</b> scanned</span>
+          {found.length > 0 && (
+            <span title="Scanned parcels already in Scan Order's packed log (packed earlier) are not logged again">
+              <b style={{ fontSize: 22 }}>{toPack.length}</b> to move to Packed{packedBefore.length > 0 && <> · <b style={{ fontSize: 22 }}>{packedBefore.length}</b> already packed</>}
+            </span>
+          )}
           <span style={{ color: missing.length ? 'var(--danger)' : 'var(--success)' }}><b style={{ fontSize: 22 }}>{missing.length}</b> missing</span>
           {stray.length > 0 && <span style={{ color: 'var(--warning)' }}><b style={{ fontSize: 22 }}>{stray.length}</b> shouldn't go</span>}
         </div>
@@ -281,9 +287,9 @@ export default function LabelCheck({ rev }) {
                 {missing.map(p => (
                   <tr key={p.id} onClick={() => toggle(p)} style={{ cursor: 'pointer' }}>
                     <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!picked[p.id]} onChange={() => toggle(p)} aria-label={`Select ${p.awb}`} /></td>
-                    <td data-label="Order · AWB" className="cell-primary">{p.order_number || p.delhivery_order || '—'}
+                    <td data-label="Order · AWB" className="cell-primary">{parcelRef(p) || '—'}
                       {p.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }}>Priority</span>}
-                      <div className="packed-sub ship-mono">{p.awb}{p.delhivery_order && p.delhivery_order !== p.order_number ? ` · ${p.delhivery_order}` : ''}</div></td>
+                      <div className="packed-sub ship-mono">{p.awb}{otherOrder(p) ? ` · ${otherOrder(p)}` : ''}</div></td>
                     <td data-label="Customer">{p.consignee_name || '—'}<div className="packed-sub">{p.consignee_city || ''}</div></td>
                     <td data-label="Items" style={{ maxWidth: 260 }}>{p.products_desc || '—'}</td>
                     <td data-label="Stage"><span className={`status-badge ${p.stage === 'ready_for_pickup' ? 'partial' : 'pending'}`}>{STAGE[p.stage]}</span></td>

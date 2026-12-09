@@ -184,7 +184,8 @@ function shipmentFilter(q) {
         const list = term.split(/[\s,]+/).filter(Boolean);
         if (list.length > 1) {
             vals.push(list); vals.push(list.map(x => (x.startsWith('#') ? x : `#${x}`)));
-            where.push(`(s.awb = ANY($${vals.length - 1}) OR s.order_number = ANY($${vals.length}))`);
+            where.push(`(s.awb = ANY($${vals.length - 1}) OR s.order_number = ANY($${vals.length})
+                         OR UPPER('#' || LTRIM(s.delhivery_order, '#')) = ANY(SELECT UPPER(x) FROM unnest($${vals.length}::text[]) x))`);
         } else {
             vals.push(`%${term}%`);
             where.push(`(s.awb ILIKE $${vals.length} OR s.order_number ILIKE $${vals.length} OR s.delhivery_order ILIKE $${vals.length}
@@ -520,16 +521,22 @@ router.get('/label-check', async (req, res) => {
                     s.payment_mode, s.status_code, s.packed_at, s.back_to_ready_at, COALESCE(s.manifested_at, s.created_at) AS made_at,
                     CASE WHEN ${PACKED} THEN 'packed' WHEN ${READY_TO_SHIP} THEN 'ready_to_ship' ELSE 'ready_for_pickup' END AS stage,
                     ${PRIORITY('s.order_number')} AS priority,
-                    EXISTS (SELECT 1 FROM packed_orders p WHERE p.awb = s.awb OR p.order_number IN (s.order_number, s.delhivery_order, '#' || s.delhivery_order)) AS logged
+                    -- In the packed log for THIS label: by its AWB, or a row with no AWB under its own id.
+                    -- A row for an older, dead label of the same order doesn't count (a re-made parcel).
+                    (SELECT p.packed_at FROM packed_orders p
+                      WHERE p.awb = s.awb OR (p.awb IS NULL AND p.order_number IN (s.order_number, s.delhivery_order, '#' || s.delhivery_order))
+                      ORDER BY p.packed_at DESC LIMIT 1) AS logged_at
                FROM shipments s
               WHERE s.bucket = 'waiting_pickup' AND COALESCE(s.direction, 'forward') = 'forward'
               ORDER BY COALESCE(s.manifested_at, s.created_at)`)).rows;
+        for (const r of rows) r.logged = !!r.logged_at;
         // Parcels Shiprocket has shipped and not yet picked up: their labels are in hand too. They are
         // packed here the same way (scanned by AWB, or by "SR" + the order number).
         const prefix = String((await shipping.getSettings()).shiprocket_order_prefix ?? 'SR');
         const sr = (await db.query(
             `SELECT x.order_number, x.awb, x.status, x.courier, x.seen_at, COALESCE(o.ship_name, '') AS name, COALESCE(o.ship_city, '') AS city, o.line_items_json,
-                    EXISTS (SELECT 1 FROM packed_orders p WHERE p.order_number = x.order_number) AS packed
+                    (SELECT p.packed_at FROM packed_orders p WHERE p.order_number = x.order_number
+                        AND (p.awb IS NULL OR x.awb IS NULL OR p.awb = x.awb) LIMIT 1) AS packed_at
                FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number
               WHERE x.state = 'shipped' AND COALESCE(x.status, '') !~* 'picked|transit|deliver|rto|out for|undeliver|lost|cancel'
                 AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.order_number = x.order_number AND COALESCE(s.direction, 'forward') = 'forward' AND s.bucket NOT IN ('cancelled'))
@@ -542,7 +549,7 @@ router.get('/label-check', async (req, res) => {
                 delhivery_order: `${prefix}${String(x.order_number).replace(/\D/g, '')}`, consignee_name: x.name, consignee_city: x.city,
                 products_desc: items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`).join(', '),
                 pieces: items.reduce((n, li) => n + (Number(li.quantity) || 0), 0), payment_mode: null, made_at: x.seen_at,
-                stage: x.packed ? 'packed' : 'shiprocket', logged: !!x.packed, priority: false, shiprocket: x.courier || true,
+                stage: x.packed_at ? 'packed' : 'shiprocket', logged: !!x.packed_at, logged_at: x.packed_at, priority: false, shiprocket: x.courier || true,
             });
         }
         res.json({ parcels: rows });
@@ -657,6 +664,61 @@ router.post('/recreate', manage, async (req, res) => {
 });
 
 /** Orders Delhivery won't deliver to (pincode not serviceable), open or sorted (?done=1). */
+/**
+ * GET /api/shipping/shiprocket?q=&state=&limit= - orders sent through Shiprocket (from its imported
+ * export): search by order number, Shiprocket order id (SR13737), AWB, customer, phone or city.
+ */
+router.get('/shiprocket', async (req, res) => {
+    try {
+        const prefix = String((await shipping.getSettings()).shiprocket_order_prefix ?? 'SR');
+        const lead = prefix.replace(/[^A-Za-z0-9]/g, '');
+        const vals = [];
+        const where = [];
+        const term = String(req.query.q || '').trim();
+        if (term) {
+            const list = term.split(/[\s,]+/).filter(Boolean)
+                .map(x => x.replace(/^#/, ''))
+                .map(x => (lead && x.toUpperCase().startsWith(lead.toUpperCase()) && /^\d/.test(x.slice(lead.length)) ? x.slice(lead.length) : x));
+            const ors = [];
+            for (const x of list) {
+                vals.push(`%${x}%`);
+                const i = vals.length;
+                ors.push(`(x.order_number ILIKE $${i} OR x.awb ILIKE $${i} OR x.courier ILIKE $${i} OR o.ship_name ILIKE $${i}
+                           OR o.ship_city ILIKE $${i} OR o.ship_phone ILIKE $${i} OR array_to_string(o.phones, ',') ILIKE $${i}
+                           OR o.ship_pincode ILIKE $${i})`);
+            }
+            where.push(`(${ors.join(' OR ')})`);
+        }
+        if (req.query.state === 'moving') where.push(`COALESCE(x.status, '') !~* 'deliver|rto|cancel|lost'`);
+        else if (req.query.state === 'delivered') where.push(`x.status ~* 'deliver' AND x.status !~* 'undeliver'`);
+        else if (req.query.state === 'problem') where.push(`x.status ~* 'rto|undeliver|cancel|lost'`);
+        const cond = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const limit = Math.min(Number(req.query.limit) || 200, 1000);
+        const rows = (await db.query(
+            `SELECT x.order_number, x.state, x.status, x.courier, x.awb, x.seen_at,
+                    o.ship_name, o.ship_city, o.ship_pincode, COALESCE(o.ship_phone, o.phones[1]) AS customer_phone, o.total_price, o.financial_status, o.line_items_json,
+                    (SELECT p.packed_at FROM packed_orders p WHERE p.order_number = x.order_number LIMIT 1) AS packed_at
+               FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number
+               ${cond}
+              ORDER BY x.seen_at DESC NULLS LAST, x.order_number DESC LIMIT ${limit}`, vals)).rows;
+        const total = (await db.query(
+            `SELECT count(*)::int n FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number ${cond}`, vals)).rows[0].n;
+        res.json({
+            total, prefix,
+            orders: rows.map(r => {
+                let items = [];
+                try { items = typeof r.line_items_json === 'string' ? JSON.parse(r.line_items_json || '[]') : (r.line_items_json || []); } catch { items = []; }
+                return {
+                    order_number: r.order_number, sr_id: `${prefix}${String(r.order_number).replace(/\D/g, '')}`, state: r.state, status: r.status,
+                    courier: r.courier, awb: r.awb, imported_at: r.seen_at, name: r.ship_name, city: r.ship_city, pincode: r.ship_pincode,
+                    phone: r.customer_phone, total: r.total_price, payment: r.financial_status, packed_at: r.packed_at,
+                    items: items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`),
+                };
+            }),
+        });
+    } catch (err) { fail(res, err, 'list Shiprocket orders'); }
+});
+
 router.get('/unserviceable', async (req, res) => {
     try { res.json({ orders: await shipping.unserviceableList({ done: req.query.done === '1' }) }); }
     catch (err) { fail(res, err, 'load non-serviceable orders'); }

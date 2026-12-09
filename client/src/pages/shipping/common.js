@@ -44,6 +44,20 @@ export const shipLabel = (s) => {
 }
 
 // Which status-badge colour each bucket wears.
+/**
+ * The parcel's own id. A re-made, reshipped or exchange parcel carries a suffix (#12923B) that the
+ * order number (#12923) doesn't, and that suffix is what is printed on its label.
+ */
+export const parcelRef = (s) => {
+  const d = String(s?.delhivery_order || '').replace(/^#/, '')
+  const o = String(s?.order_number || '')
+  const asRef = (x) => (/^\d/.test(x) ? `#${x}` : x)
+  if (d && d.toUpperCase() !== o.replace(/^#/, '').toUpperCase()) return asRef(d)
+  return o || (d ? asRef(d) : '')
+}
+/** "order #12923" under a parcel whose own id differs from its order number. */
+export const otherOrder = (s) => (s?.order_number && parcelRef(s) !== s.order_number ? `order ${s.order_number}` : '')
+
 export const BUCKET_BADGE = {
   waiting_pickup: 'pending', in_transit: 'partial', out_for_delivery: 'partial', ndr: 'on-hold',
   rto_transit: 'refunded', rto_returned: 'refunded', delivered: 'fulfilled', cancelled: 'cancelled', lost: 'error',

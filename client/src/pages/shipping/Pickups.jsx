@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
-import { day, dayTime, daysSince, statusText, plural, NOT_READY_CODES } from './common'
+import { day, dayTime, daysSince, statusText, plural, NOT_READY_CODES, parcelRef } from './common'
 
 const istToday = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10)
 
@@ -95,7 +95,7 @@ export default function Pickups({ canManage, changed, open, rev }) {
                   const d = daysSince(w.since)
                   return (
                     <tr key={w.id} onClick={() => open(w.id)} style={{ cursor: 'pointer' }}>
-                      <td data-label="Order · AWB" className="cell-primary">{w.order_number}<div className="packed-sub ship-mono">{w.awb}</div></td>
+                      <td data-label="Order · AWB" className="cell-primary">{parcelRef(w)}<div className="packed-sub ship-mono">{w.awb}</div></td>
                       <td data-label="Customer">{w.consignee_name || '—'}<div className="packed-sub">{w.consignee_city || ''}</div></td>
                       <td data-label="Delhivery says" style={NOT_READY_CODES.includes(w.status_code) ? { color: 'var(--warning)' } : undefined}>{statusText(w)}<div className="packed-sub">{dayTime(w.status_at)}</div></td>
                       <td data-label="Waiting" style={d >= data.risk_days ? { color: 'var(--danger)', fontWeight: 700 } : undefined}>{plural(d, 'day')}</td>

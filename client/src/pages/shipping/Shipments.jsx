@@ -6,7 +6,7 @@ import Pagination from '../../components/Pagination'
 import useServerTable from '../../hooks/useServerTable'
 import MultiSearchSelect from '../../components/MultiSearchSelect'
 import PickListExport from '../../components/PickListExport'
-import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, daysSince, plural, openLabels, shipLabel } from './common'
+import { BUCKETS, BUCKET_BADGE, BUCKET_LABEL, day, dayTime, money, statusText, daysSince, plural, openLabels, shipLabel, parcelRef, otherOrder } from './common'
 
 const countOf = (counts, key) => (key === 'pending' ? counts.pending_awb : counts[key])
 const ORDER_LISTS = ['pending', 'on_hold']
@@ -431,7 +431,7 @@ export default function Shipments({ counts, bucket, setBucket, canManage, ship, 
                     return (
                       <tr key={s.id} onClick={() => open(s.id)} style={{ cursor: 'pointer' }}>
                         <td onClick={e => e.stopPropagation()}><input type="checkbox" checked={!!picked[s.id]} onChange={() => toggle(s)} aria-label={`Select ${s.awb}`} /></td>
-                        <td data-label="Order · AWB" className="cell-primary">{s.order_number || s.delhivery_order || '—'}{s.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title="Top priority support ticket">Priority</span>}{s.shipping_mode === 'Express' && <span className="ship-mode-chip" style={{ marginLeft: 6 }}>Express</span>}<div className="packed-sub ship-mono">{s.awb}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
+                        <td data-label="Order · AWB" className="cell-primary">{parcelRef(s) || '—'}{s.priority && <span className="status-badge cancelled" style={{ marginLeft: 6 }} title="Top priority support ticket">Priority</span>}{s.shipping_mode === 'Express' && <span className="ship-mode-chip" style={{ marginLeft: 6 }}>Express</span>}<div className="packed-sub ship-mono">{s.awb}{otherOrder(s) ? ` · ${otherOrder(s)}` : ''}</div>{s.tags && <div className="ship-tags">Tags: {s.tags.split(/\s*,\s*/).join(' | ')}</div>}
                           {s.ordered_at && <div className="packed-sub">ordered {day(s.ordered_at)}</div>}</td>
                         <td data-label="Customer">{s.consignee_name || '—'}<div className="packed-sub">{[s.consignee_city || s.destination, s.consignee_pincode].filter(Boolean).join(' · ')}</div></td>
                         <td data-label="Items" style={{ maxWidth: 240 }}>{(s.items || []).slice(0, 2).join(', ') || '—'}{(s.items || []).length > 2 ? ` +${s.items.length - 2}` : ''}</td>

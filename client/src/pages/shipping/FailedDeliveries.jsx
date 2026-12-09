@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
-import { dayTime, money, plural } from './common'
+import { dayTime, money, plural, parcelRef } from './common'
 
 /**
  * Failed deliveries (NDR). Delhivery's API allows one action on a forward parcel: RE-ATTEMPT,
@@ -56,7 +56,7 @@ export default function FailedDeliveries({ canManage, changed, open, rev }) {
       ) : list.map(s => (
         <article key={s.id} className="ship-ndr">
           <div>
-            <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} onClick={() => open(s.id)}>{s.order_number || s.awb}</button>
+            <button className="mini-btn" style={{ alignSelf: 'flex-start', fontSize: 13 }} onClick={() => open(s.id)}>{parcelRef(s) || s.awb}</button>
             <span>{s.consignee_name || '—'}</span>
             <span className="packed-sub" style={{ margin: 0 }}>{[s.consignee_city || s.destination, s.payment_mode === 'COD' ? `COD ${money(s.cod_amount)}` : s.payment_mode].filter(Boolean).join(' · ')}</span>
           </div>

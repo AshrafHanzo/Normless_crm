@@ -17,6 +17,7 @@ import Recreated from './shipping/Recreated'
 import Unserviceable from './shipping/Unserviceable'
 import StockAllocation from './shipping/StockAllocation'
 import LabelCheck from './shipping/LabelCheck'
+import ShiprocketOrders from './shipping/ShiprocketOrders'
 import TeamGuide from '../components/TeamGuide'
 import { ago } from './shipping/common'
 
@@ -24,6 +25,7 @@ const TABS = [
   { key: 'overview', label: 'Overview' },
   { key: 'shipments', label: 'Shipments' },
   { key: 'labels', label: 'Label check' },
+  { key: 'shiprocket', label: 'Shiprocket' },
   { key: 'allocation', label: 'Stock allocation' },
   { key: 'cancelled', label: 'Auto-cancelled', count: 'cancelled_open', hot: true },
   { key: 'recreated', label: 'Re-created', count: 'recreated' },
@@ -120,6 +122,8 @@ export default function Shipping() {
       const h = await apiFetch(`/api/shipping/pending?${new URLSearchParams({ q: list.join(','), hold: 'only', limit: '5' })}`)
       if (h?.pagination?.total) { setSearchSeed(term); return go('shipments', 'on_hold') }
     }
+    const sr = await apiFetch(`/api/shipping/shiprocket?${new URLSearchParams({ q: list.join(','), limit: '5' })}`)
+    if (sr?.total) { setSearchSeed(term); return go('shiprocket') }
     toast.warning(`Nothing found for ${term}`)
   }
   const [searchSeed, setSearchSeed] = useState('')
@@ -214,6 +218,7 @@ export default function Shipping() {
       {tab === 'overview' && <Overview {...shared} settings={settings} />}
       {tab === 'shipments' && <Shipments key={`${bucket}|${searchSeed}`} {...shared} bucket={bucket} searchSeed={searchSeed} setBucket={(b) => { setSearchSeed(''); go('shipments', b) }} />}
       {tab === 'labels' && <LabelCheck {...shared} />}
+      {tab === 'shiprocket' && <ShiprocketOrders key={searchSeed} {...shared} searchSeed={searchSeed} />}
       {tab === 'allocation' && <StockAllocation {...shared} />}
       {tab === 'cancelled' && <AutoCancelled {...shared} />}
       {tab === 'recreated' && <Recreated {...shared} />}
