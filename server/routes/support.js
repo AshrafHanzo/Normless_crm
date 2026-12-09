@@ -36,7 +36,7 @@ const NATURES = [
 ];
 const REASONS = [
     'Size Change', 'Address update', 'Initiate Return', 'Initiate Replacement', 'Initiate Refund',
-    'Failed Shipment', 'Damaged product', 'Wrong product', 'Order Cancelled', 'Cancel & Refund', 'Hold order', 'Legal complaint', 'Store pickup', 'Return QC', 'Amount dispute', 'Other',
+    'Failed Shipment', 'Damaged product', 'Wrong product', 'Order Cancelled', 'Cancel & Refund', 'Hold order', 'Legal complaint', 'Store pickup', 'Return QC', 'Amount dispute', 'Priority order', 'Other',
 ];
 const PAYMENTS = ['Paid', 'Pending', 'Not applicable'];
 // Cancelled: the customer no longer wants it (the AI agent cancels a ticket when they say so).

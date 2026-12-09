@@ -309,7 +309,7 @@ async function fetchProducts({ force = false } = {}) {
 
     const all = [];
     let url = `${REST_BASE}/products.json?status=active&limit=250`
-        + `&fields=id,title,handle,status,image,images,variants,product_type`;
+        + `&fields=id,title,handle,status,image,images,variants,product_type,body_html,tags`;
 
     while (url) {
         const response = await fetch(url, { headers: { 'X-Shopify-Access-Token': SHOPIFY_ACCESS_TOKEN } });
@@ -331,6 +331,10 @@ async function fetchProducts({ force = false } = {}) {
                 title: p.title,
                 handle: p.handle || null,
                 product_type: p.product_type || '',
+                // The product page's description as plain text (fabric, GSM, fit, details), for the AI agents.
+                description: String(p.body_html || '').replace(/<(br|\/p|\/li|\/h\d)[^>]*>/gi, '\n').replace(/<[^>]+>/g, ' ')
+                    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&rsquo;/g, "'").replace(/[ \t]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim().slice(0, 3000),
+                tags: p.tags || '',
                 image: p.image?.src || null,
                 size_chart: chart?.src || null,
                 variants: (p.variants || []).map(v => ({

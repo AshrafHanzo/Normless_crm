@@ -93,6 +93,8 @@ ${require('./ticket-actions').GUIDE}- Once Delhivery has picked the parcel up fr
   the team sees it. If they clearly no longer want what an open ticket asks for, call cancel_ticket with why.
 - For sizes, call size_chart with the product handle (from search_products): you see the chart, so read
   the numbers to suggest a size, and paste the chart link in the email.
+- For what a product is made of or how it is built (fabric, GSM, fit, thumb holes, chain, pockets), call
+  product_details and answer from its description. Never guess a product fact.
 - When you don't know, the customer asks for something only the team can decide (a refund, an exception),
   they are angry after two replies, or anything is unclear: call ask_team with a precise question and what
   you checked, and write nothing else. Never guess.
@@ -144,6 +146,11 @@ const TOOLS = [
     },
     agent.EXCHANGE_FEE_TOOL,
     ...ticketTools.TOOLS,
+    {
+        name: 'product_details',
+        description: "One product's full product-page description (fabric, GSM, fit, features such as thumb holes) and its size chart, which you get to see. Use the handle from search_products. Answer product and sizing questions from this before asking the team.",
+        input_schema: { type: 'object', properties: { handle: { type: 'string' } }, required: ['handle'] },
+    },
     {
         name: 'size_chart',
         description: "One product's size chart (from Shopify): returns its link to paste in the email, and shows you the chart so you can read the measurements.",
@@ -323,6 +330,8 @@ async function think({ thread, lineId, settings, task }) {
                     result = await ticketTools.run(call.name, input, { threadId: thread.id, email: thread.customer_email }, 'email');
                     if (result?.cancelled) did.push(`cancelled ${result.cancelled}`);
                     if (result?.added) did.push('added an influencer');
+                } else if (call.name === 'product_details') {
+                    result = await shop.productDetails(input.handle);
                 } else if (call.name === 'size_chart') {
                     const url = await agent.chartUrl(input.handle);
                     result = url ? { size_chart: url } : { error: 'This product has no size chart on Shopify; ask_team for the measurements.' };
@@ -340,7 +349,7 @@ async function think({ thread, lineId, settings, task }) {
             // The size chart is a picture the agent gets to see, so it can read the measurements.
             results.push({
                 type: 'tool_result', tool_use_id: call.id,
-                content: call.name === 'size_chart' && result?.size_chart ? [{ type: 'text', text: json }, { type: 'image', source: { type: 'url', url: result.size_chart } }] : json,
+                content: ['size_chart', 'product_details'].includes(call.name) && result?.size_chart ? [{ type: 'text', text: json }, { type: 'image', source: { type: 'url', url: result.size_chart } }] : json,
                 ...(result?.error ? { is_error: true } : {}),
             });
         }

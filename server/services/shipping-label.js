@@ -194,7 +194,7 @@ async function labelsHtml(awbs, fetchSlips) {
                 EXISTS (SELECT 1 FROM shipping_overrides ov WHERE ov.order_number = s.order_number AND ov.products_desc IS NOT NULL) AS edited_items,
                 -- A Top priority support ticket on the order (open, or closed in the last 3 days): the
                 -- same rule as the Priority label in Shipping, so the packing bench sees it on the parcel.
-                EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = s.order_number AND pt.priority = 'Top'
+                EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = s.order_number AND (pt.priority = 'Top' OR pt.reason = 'Priority order')
                           AND pt.raised_on > CURRENT_DATE - 60 AND (pt.status NOT IN ('Closed', 'Cancelled') OR pt.resolved_on >= CURRENT_DATE - 3)) AS priority
            FROM shipments s LEFT JOIN orders o ON o.order_number = s.order_number WHERE s.awb = ANY($1)`, [list])).rows;
     const shipBy = new Map(ships.map(s => [String(s.awb), s]));

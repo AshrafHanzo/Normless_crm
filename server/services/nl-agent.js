@@ -73,6 +73,7 @@ const TICKET_REASONS = {
     // No 'Store pickup': collecting in person is paused (high volume); the playbook says so.
     'Return QC': 'Return & Replacement',                 // return reached us: team confirms QC, releases replacement/refund
     'Amount dispute': 'Refund',                          // the customer disputes a refund or payment amount: team checks and replies
+    'Priority order': 'Order Edits (Pre-fulfilment)',    // ship it first: the order shows Priority in Shipping for the next manifest
     'Other': 'Other',
 };
 // Reasons whose ticket also puts the order on hold, so it doesn't ship while the team decides.
@@ -260,11 +261,15 @@ How you work:
   not to promise something, don't.
 - You cannot refund, cancel, discount, change an order, or promise a delivery or dispatch date unless
   a lesson, the team's answer or one of your tools (change_size, change_address, propose_refund) says you can. Never say you have done any of these unless the tool did it.
+- For what a product is made of or how it is built (fabric, GSM, fit, thumb holes, chain, pockets) or
+  which size fits a measurement, call product_details and answer from its description and size chart
+  (you see the chart). Never guess a product fact; if it isn't there, ask_team.
 - Raise a support ticket with raise_ticket for: an address change before dispatch (get the full new
   address with pincode), a size change before dispatch (reason "Size Change", with the new size), a
   damaged or wrong item (after the unboxing video arrived), a failed delivery, a cancellation agreed
   with the customer, a hold the customer asked for (they want the order stopped; never for a customer who
-  wants it faster: that is not a hold). The customer is sent the ticket number automatically, so your reply only
+  wants it faster: that is not a hold; when a lesson or the team says to prioritise a delayed order,
+  raise reason "Priority order" instead, so it goes out in the next manifest). The customer is sent the ticket number automatically, so your reply only
   needs to say the team is on it and will update them here.
 ${AFTER_DELIVERY}${require('./ticket-actions').GUIDE}- Once Delhivery has picked the parcel up from our warehouse (tracking shows it picked up, in transit,
   out for delivery or later; check with track_shipment when you can't tell), its pincode and state can't
@@ -316,6 +321,11 @@ const TOOLS = [
                 email: { type: 'string', description: 'Email address the order was placed with' },
             },
         },
+    },
+    {
+        name: 'product_details',
+        description: "One product's full product-page description (fabric, GSM, fit, features such as thumb holes) and its size chart, which you get to see. Use the handle from search_products. Answer product and sizing questions from this before asking the team.",
+        input_schema: { type: 'object', properties: { handle: { type: 'string' } }, required: ['handle'] },
     },
     {
         name: 'track_shipment',
@@ -643,6 +653,7 @@ async function think({ c, lineId, settings, task = null, turns = null, dry = fal
             let result;
             try {
                 if (call.name === 'track_shipment') result = await trackShipment(call.input?.order_number);
+                else if (call.name === 'product_details') result = await shop.productDetails(call.input?.handle);
                 else if (call.name === 'find_orders') result = dry ? { orders: [], message: 'Test: no real orders.' } : await shop.ordersByContact(call.input || {});
                 else if (call.name === 'exchange_fee_link') {
                     result = dry ? { link: 'https://rzp.io/test', amount: exchangeFee.FEE, note: 'Test: no link made.' }
@@ -672,7 +683,8 @@ async function think({ c, lineId, settings, task = null, turns = null, dry = fal
             const json = JSON.stringify(result);
             seen += ` ${json}`;
             // A size chart is a picture: the agent gets to see it, so it can read the numbers and suggest a size.
-            const chart = call.name === 'send_size_chart' && result?.sent ? await chartUrl(call.input?.handle) : null;
+            const chart = call.name === 'send_size_chart' && result?.sent ? await chartUrl(call.input?.handle)
+                : call.name === 'product_details' ? result?.size_chart || null : null;
             results.push({
                 type: 'tool_result', tool_use_id: call.id,
                 content: chart ? [{ type: 'text', text: json }, { type: 'image', source: { type: 'url', url: chart } }] : json,

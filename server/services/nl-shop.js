@@ -268,4 +268,15 @@ async function productByHandle(handle) {
         || products.find(p => p.title.toLowerCase() === want) || null;
 }
 
-module.exports = { findCustomerId, recentShopifyOrders, customerFor, orderByNumber, ordersByContact, searchProducts, productByHandle, shapeProduct, productUrl, paymentKind, last10, STORE };
+/** Everything the product page says about one product, for the AI agents to answer from. */
+async function productDetails(handle) {
+    const p = await productByHandle(handle);
+    if (!p) return { error: 'No product with that handle: use search_products first' };
+    return {
+        ...shapeProduct(p), description: p.description || '(no description on the product page)',
+        size_chart: p.size_chart || null,
+        note: 'Answer only from this description and the size chart. If what they ask is not here, ask_team.',
+    };
+}
+
+module.exports = { productDetails, findCustomerId, recentShopifyOrders, customerFor, orderByNumber, ordersByContact, searchProducts, productByHandle, shapeProduct, productUrl, paymentKind, last10, STORE };

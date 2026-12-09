@@ -218,7 +218,7 @@ function pendingFilter(q) {
 }
 // Priority: the order has a support ticket marked Top priority that is open (or closed in the last
 // three days, so a ticket closed when its parcel was made still marks the parcel), raised in the last 60 days.
-const PRIORITY = (col) => `EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = ${col} AND pt.priority = 'Top'
+const PRIORITY = (col) => `EXISTS (SELECT 1 FROM support_tickets pt WHERE pt.order_number = ${col} AND (pt.priority = 'Top' OR pt.reason = 'Priority order')
     AND pt.raised_on > CURRENT_DATE - 60 AND (pt.status NOT IN ('Closed', 'Cancelled') OR pt.resolved_on >= CURRENT_DATE - 3))`;
 const PENDING_FROM = (where) => `FROM orders o
     LEFT JOIN customers c ON c.shopify_id = o.customer_shopify_id
@@ -586,7 +586,7 @@ router.get('/shipments/:id', async (req, res) => {
         const ticket = (await db.query(
             `SELECT id, ref_no, status FROM support_tickets WHERE order_number = $1 ORDER BY id DESC LIMIT 1`, [row.order_number])).rows[0] || null;
         const priority = row.order_number ? (await db.query(
-            `SELECT pt.id, pt.ref_no, pt.reason FROM support_tickets pt WHERE ${PRIORITY('$1')} AND pt.order_number = $1 AND pt.priority = 'Top'
+            `SELECT pt.id, pt.ref_no, pt.reason FROM support_tickets pt WHERE ${PRIORITY('$1')} AND pt.order_number = $1 AND (pt.priority = 'Top' OR pt.reason = 'Priority order')
               ORDER BY pt.id DESC LIMIT 1`, [row.order_number])).rows[0] || null : null;
         res.json({ shipment: { ...row, priority: !!priority }, ticket, priority, tracking_url: shipping.trackingUrl(row.awb) });
     } catch (err) { fail(res, err, 'load the shipment'); }
