@@ -85,6 +85,12 @@ export default function StockAllocation({ canManage, changed, open }) {
     toast.success(why === 'delay' ? 'Saved: ship it' : why === 'other' ? 'Saved: refund, no stock' : 'The AI decides again')
     runPreview()
   }
+  const setUrgent = async (ticketId, urgent) => {
+    const r = await apiFetch(`/api/stock-allocation/tickets/${ticketId}/urgent`, { method: 'PUT', body: JSON.stringify({ urgent }) })
+    if (!r || r.error) return toast.error(r?.error || 'Could not save')
+    toast.success(urgent === false ? 'Saved: not urgent' : 'The AI decides again')
+    runPreview()
+  }
   const saveBatch = async () => {
     setBusy('save')
     const r = await apiFetch('/api/stock-allocation/batches', { method: 'POST', body: JSON.stringify({ stock }) })
@@ -102,7 +108,7 @@ export default function StockAllocation({ canManage, changed, open }) {
           <h3 style={{ margin: 0, fontSize: 16 }}>New stock in hand</h3>
           <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>
             Enter what came in. The CRM gives it out in this order, oldest order first in each group:
-            top-priority tickets (and customers who wanted to cancel), other tickets, waiting labels, then orders with no AWB.
+            top-priority tickets (including ones the AI reads as urgent, and customers who wanted to cancel), other tickets, waiting labels, then orders with no AWB.
             Hoodie + mask orders go before single items. An order gets all its pieces or waits.
           </p>
           <p className="packed-sub" style={{ margin: '6px 0 0', maxWidth: 'none' }}>
@@ -184,7 +190,7 @@ export default function StockAllocation({ canManage, changed, open }) {
               <button className="btn btn-primary ship-alert-action" onClick={saveBatch} disabled={busy === 'save'}>{busy === 'save' ? 'Saving…' : 'Save batch'}</button>
             </div>
           )}
-          <Rows rows={preview.rows} tiers={preview.tiers} open={open} onWhy={canManage ? setWhy : null} />
+          <Rows rows={preview.rows} tiers={preview.tiers} open={open} onWhy={canManage ? setWhy : null} onUrgent={canManage ? setUrgent : null} />
         </>
       )}
 
@@ -245,7 +251,7 @@ function Summary({ summary, rows }) {
 }
 
 /** The ranked list, a table per group. `act` adds a last column (the batch's per-row actions). */
-function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
+function Rows({ rows, tiers, open, act, actLabel, onWhy, onUrgent }) {
   const [showShort, setShowShort] = useState(false)
   return (
     <>
@@ -281,6 +287,13 @@ function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
                             {r.combo && <span className="status-badge partial" style={{ marginTop: 4 }}>Combo</span>}
                             {r.note && <div className="packed-sub" style={{ color: 'var(--warning)' }}>{r.note}</div>}
                             {!r.allocated && r.short_reason && <div className="packed-sub" style={{ color: 'var(--danger)' }}>{r.short_reason}</div>}
+                            {onUrgent && r.urgent_check && r.ticket_id && (
+                              <div style={{ marginTop: 6 }}>
+                                {r.urgent_check.urgent
+                                  ? <button className="btn btn-secondary btn-sm" onClick={() => onUrgent(r.ticket_id, false)}>Not urgent</button>
+                                  : <button className="btn btn-secondary btn-sm" onClick={() => onUrgent(r.ticket_id, null)}>Let AI decide urgency</button>}
+                              </div>
+                            )}
                             {onWhy && r.cancel_check && r.ticket_id && (
                               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                                 {r.cancel_check.why !== 'delay' && <button className="btn btn-secondary btn-sm" onClick={() => onWhy(r.ticket_id, 'delay')}>Ship instead</button>}

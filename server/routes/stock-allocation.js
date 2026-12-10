@@ -50,6 +50,12 @@ router.post('/batches/:id/discard', manage, async (req, res) => {
     try { await alloc.discard(id(req.params.id)); res.json({ ok: true }); } catch (err) { fail(res, err, 'discard the batch'); }
 });
 
+/** PUT /tickets/:id/urgent { urgent: false | true | null } — the team overrules the AI on urgency. */
+router.put('/tickets/:id/urgent', manage, async (req, res) => {
+    try { await alloc.setUrgent(id(req.params.id), req.body?.urgent ?? null, me(req)); res.json({ ok: true }); }
+    catch (err) { fail(res, err, 'save the decision'); }
+});
+
 /** Undo a prepared batch: look first, then cancel its AWBs (runs in the background). */
 router.get('/batches/:id/undo', manage, async (req, res) => {
     try {
