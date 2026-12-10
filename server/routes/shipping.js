@@ -334,7 +334,10 @@ router.get('/filters', async (req, res) => {
         const q = { ...req.query };
         for (const k of ['product', 'color', 'variant_size', 'tags']) delete q[k];
         let from, vals;
-        if (q.list === 'pending' || q.list === 'on_hold') {
+        if (q.list === 'shiprocket') {
+            const f = await shiprocketFilter(q);
+            from = SR_FROM(f.where); vals = f.vals;
+        } else if (q.list === 'pending' || q.list === 'on_hold') {
             const f = pendingFilter({ ...q, hold: q.list === 'on_hold' ? 'only' : '' });
             from = PENDING_FROM(f.where); vals = f.vals;
         } else if (q.list === 'shipments') {
@@ -670,65 +673,122 @@ router.post('/recreate', manage, async (req, res) => {
  * GET /api/shipping/shiprocket?q=&state=&limit= - orders sent through Shiprocket (from its imported
  * export): search by order number, Shiprocket order id (SR13737), AWB, customer, phone or city.
  */
+// Shiprocket parcels split the way Delhivery's are: Ready to ship (AWB, not packed, no pickup),
+// Packed, Ready for pickup (pickup booked, not packed), then on its way.
+const SR_BEFORE = `COALESCE(x.status, '') !~* 'picked up|transit|deliver|rto|reached|shipped|lost|cancel|return|misrouted|destination'`;
+const SR_BOOKED = `COALESCE(x.status, '') ~* 'pickup'`;
+const SR_PACKED = `EXISTS (SELECT 1 FROM packed_orders p WHERE p.order_number = x.order_number)`;
+const SR_STAGES = {
+    ready_to_ship: `${SR_BEFORE} AND NOT (${SR_BOOKED}) AND NOT ${SR_PACKED}`,
+    packed: `${SR_BEFORE} AND ${SR_PACKED}`,
+    ready_for_pickup: `${SR_BEFORE} AND ${SR_BOOKED} AND NOT ${SR_PACKED}`,
+    in_transit: `NOT (${SR_BEFORE}) AND COALESCE(x.status, '') !~* 'delivered|rto|return|lost|cancel|undeliver'`,
+    delivered: `x.status ~* '^delivered'`,
+    problem: `x.status ~* 'rto|return|undeliver|lost|cancel'`,
+};
+const SR_FROM = (where) => `FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+
+/** WHERE for the Shiprocket list: search, stage, payment, order dates, tags, product/colour/size. */
+async function shiprocketFilter(q) {
+    const prefix = String((await shipping.getSettings()).shiprocket_order_prefix ?? 'SR');
+    const lead = prefix.replace(/[^A-Za-z0-9]/g, '');
+    const vals = [], where = [];
+    const list = String(q.q || '').trim().split(/[\s,]+/).filter(Boolean).map(x => x.replace(/^#/, ''))
+        .map(x => (lead && x.toUpperCase().startsWith(lead.toUpperCase()) && /^\d/.test(x.slice(lead.length)) ? x.slice(lead.length) : x));
+    if (list.length) {
+        where.push(`(${list.map(x => {
+            vals.push(`%${x}%`);
+            const i = vals.length;
+            return `x.order_number ILIKE $${i} OR x.awb ILIKE $${i} OR x.courier ILIKE $${i} OR o.ship_name ILIKE $${i}
+                    OR o.ship_city ILIKE $${i} OR o.ship_phone ILIKE $${i} OR array_to_string(o.phones, ',') ILIKE $${i} OR o.ship_pincode ILIKE $${i}`;
+        }).join(' OR ')})`);
+    }
+    if (SR_STAGES[q.stage]) where.push(SR_STAGES[q.stage]);
+    if (q.payment === 'COD') where.push(`LOWER(COALESCE(o.financial_status, '')) = 'pending'`);
+    if (q.payment === 'Prepaid') where.push(`LOWER(COALESCE(o.financial_status, '')) <> 'pending'`);
+    dateRange('o.created_at', q.ordered_from, q.ordered_to, vals, where);
+    const tagged = tagFilter(q, vals);
+    if (tagged) where.push(tagged);
+    const items = itemFilter(q, vals);
+    if (items) where.push(items);
+    return { vals, where, prefix };
+}
+
+const srItems = (j) => {
+    let items = [];
+    try { items = typeof j === 'string' ? JSON.parse(j || '[]') : (j || []); } catch { items = []; }
+    return items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`);
+};
+const shiprocketRows = async (vals, where, limit) => (await db.query(
+    `SELECT x.order_number, x.state, x.status, x.courier, x.awb, x.seen_at, x.shipment_id,
+            o.ship_name, o.ship_city, o.ship_pincode, COALESCE(o.ship_phone, o.phones[1]) AS customer_phone, o.total_price, o.financial_status, o.line_items_json,
+            (SELECT p.packed_at FROM packed_orders p WHERE p.order_number = x.order_number LIMIT 1) AS packed_at,
+            (SELECT ov.products_desc FROM shipping_overrides ov WHERE ov.order_number = x.order_number) AS edited
+       ${SR_FROM(where)} ORDER BY x.seen_at DESC NULLS LAST, x.order_number DESC LIMIT ${limit}`, vals)).rows;
+
 router.get('/shiprocket', async (req, res) => {
     try {
-        const prefix = String((await shipping.getSettings()).shiprocket_order_prefix ?? 'SR');
-        const lead = prefix.replace(/[^A-Za-z0-9]/g, '');
-        const vals = [];
-        const where = [];
-        const term = String(req.query.q || '').trim();
-        if (term) {
-            const list = term.split(/[\s,]+/).filter(Boolean)
-                .map(x => x.replace(/^#/, ''))
-                .map(x => (lead && x.toUpperCase().startsWith(lead.toUpperCase()) && /^\d/.test(x.slice(lead.length)) ? x.slice(lead.length) : x));
-            const ors = [];
-            for (const x of list) {
-                vals.push(`%${x}%`);
-                const i = vals.length;
-                ors.push(`(x.order_number ILIKE $${i} OR x.awb ILIKE $${i} OR x.courier ILIKE $${i} OR o.ship_name ILIKE $${i}
-                           OR o.ship_city ILIKE $${i} OR o.ship_phone ILIKE $${i} OR array_to_string(o.phones, ',') ILIKE $${i}
-                           OR o.ship_pincode ILIKE $${i})`);
-            }
-            where.push(`(${ors.join(' OR ')})`);
-        }
-        if (req.query.state === 'moving') where.push(`COALESCE(x.status, '') !~* 'deliver|rto|cancel|lost'`);
-        else if (req.query.state === 'delivered') where.push(`x.status ~* 'deliver' AND x.status !~* 'undeliver'`);
-        else if (req.query.state === 'problem') where.push(`x.status ~* 'rto|undeliver|cancel|lost'`);
-        const cond = where.length ? `WHERE ${where.join(' AND ')}` : '';
-        const limit = Math.min(Number(req.query.limit) || 200, 1000);
-        const rows = (await db.query(
-            `SELECT x.order_number, x.state, x.status, x.courier, x.awb, x.seen_at,
-                    o.ship_name, o.ship_city, o.ship_pincode, COALESCE(o.ship_phone, o.phones[1]) AS customer_phone, o.total_price, o.financial_status, o.line_items_json,
-                    (SELECT p.packed_at FROM packed_orders p WHERE p.order_number = x.order_number LIMIT 1) AS packed_at
-               FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number
-               ${cond}
-              ORDER BY x.seen_at DESC NULLS LAST, x.order_number DESC LIMIT ${limit}`, vals)).rows;
-        const total = (await db.query(
-            `SELECT count(*)::int n FROM shiprocket_orders x LEFT JOIN orders o ON o.order_number = x.order_number ${cond}`, vals)).rows[0].n;
+        const { vals, where, prefix } = await shiprocketFilter(req.query);
+        const rows = await shiprocketRows(vals, where, Math.min(Number(req.query.limit) || 200, 1000));
+        const total = (await db.query(`SELECT count(*)::int n ${SR_FROM(where)}`, vals)).rows[0].n;
+        // The stage chips count with the other filters applied.
+        const rest = await shiprocketFilter({ ...req.query, stage: '' });
+        const counts = (await db.query(
+            `SELECT count(*)::int AS "", ${Object.entries(SR_STAGES).map(([k, c]) => `count(*) FILTER (WHERE ${c})::int AS ${k}`).join(', ')}
+               ${SR_FROM(rest.where)}`.replace('AS ""', 'AS everything'), rest.vals)).rows[0];
         res.json({
-            total, prefix,
-            orders: rows.map(r => {
-                let items = [];
-                try { items = typeof r.line_items_json === 'string' ? JSON.parse(r.line_items_json || '[]') : (r.line_items_json || []); } catch { items = []; }
-                return {
-                    order_number: r.order_number, sr_id: `${prefix}${String(r.order_number).replace(/\D/g, '')}`, state: r.state, status: r.status,
-                    courier: r.courier, awb: r.awb, imported_at: r.seen_at, name: r.ship_name, city: r.ship_city, pincode: r.ship_pincode,
-                    phone: r.customer_phone, total: r.total_price, payment: r.financial_status, packed_at: r.packed_at,
-                    items: items.map(li => `${li.title}${li.variant ? ` - ${li.variant}` : ''} x${li.quantity}`),
-                };
-            }),
+            total, prefix, counts,
+            orders: rows.map(r => ({
+                order_number: r.order_number, sr_id: `${prefix}${String(r.order_number).replace(/\D/g, '')}`, state: r.state, status: r.status,
+                courier: r.courier, awb: r.awb, imported_at: r.seen_at, name: r.ship_name, city: r.ship_city, pincode: r.ship_pincode,
+                phone: r.customer_phone, total: r.total_price, payment: r.financial_status, packed_at: r.packed_at, has_label: !!r.shipment_id,
+                items: srItems(r.line_items_json),
+            })),
         });
     } catch (err) { fail(res, err, 'list Shiprocket orders'); }
 });
 
-router.get('/unserviceable', async (req, res) => {
-    try { res.json({ orders: await shipping.unserviceableList({ done: req.query.done === '1' }) }); }
-    catch (err) { fail(res, err, 'load non-serviceable orders'); }
+router.get('/shiprocket.csv', async (req, res) => {
+    try {
+        const { vals, where, prefix } = await shiprocketFilter(req.query);
+        const rows = await shiprocketRows(vals, where, 5000);
+        csvOut(res, `shiprocket-${req.query.stage || 'orders'}-${stamp()}.csv`, rows.map(r => ({
+            order: r.order_number, sr: `${prefix}${String(r.order_number).replace(/\D/g, '')}`, awb: r.awb, courier: r.courier, status: r.status,
+            name: r.ship_name, phone: r.customer_phone, city: r.ship_city, pincode: r.ship_pincode, payment: r.financial_status, total: r.total_price,
+            items: srItems(r.line_items_json).join('; '), packed: r.packed_at ? new Date(r.packed_at).toISOString() : '',
+        })), [['order', 'Order'], ['sr', 'Shiprocket id'], ['awb', 'AWB'], ['courier', 'Courier'], ['status', 'Status'], ['name', 'Customer'], ['phone', 'Phone'],
+            ['city', 'City'], ['pincode', 'Pincode'], ['payment', 'Payment'], ['total', 'Total'], ['items', 'Items'], ['packed', 'Packed at']].map(([key, label]) => ({ key, label })));
+    } catch (err) { fail(res, err, 'make the CSV'); }
 });
-router.post('/unserviceable/:num/resolve', manage, async (req, res) => {
-    try { res.json({ ok: await shipping.resolveUnserviceable(req.params.num, req.body?.note, me(req)) }); }
-    catch (err) { fail(res, err, 'update the order'); }
+
+const SR_NAMES = { ready_to_ship: 'Ready to ship', packed: 'Packed', ready_for_pickup: 'Ready for pickup', in_transit: 'In transit', delivered: 'Delivered', problem: 'RTO / problems' };
+async function shiprocketPickList(q) {
+    const { vals, where } = await shiprocketFilter(q);
+    const rows = await shiprocketRows(vals, where, 5000);
+    const what = SR_NAMES[q.stage] || 'All';
+    return require('../services/pick-list').buildForShipments(rows, {
+        label: `Shiprocket · ${what} · ${rows.length} parcel${rows.length === 1 ? '' : 's'}`,
+        note: `Parcels in Shipping > Shiprocket orders > ${what}, as filtered.`,
+    });
+}
+router.get('/shiprocket-pick-list.csv', async (req, res) => {
+    try {
+        const { rows } = await shiprocketPickList(req.query);
+        csvOut(res, `pick-list-shiprocket-${stamp()}.csv`, rows.map(r => ({
+            type: r.type, edition: r.edition, color: r.color, size: r.size, qty: r.qty, rto: r.rto, print: r.qty - r.rto, orders: r.orders.join(' '),
+        })), [{ key: 'type', label: 'Product type' }, { key: 'edition', label: 'Edition' }, { key: 'color', label: 'Colour' }, { key: 'size', label: 'Size' }, { key: 'qty', label: 'Qty' }, { key: 'rto', label: 'From RTO shelf' }, { key: 'print', label: 'To print' }, { key: 'orders', label: 'Orders' }]);
+    } catch (err) { fail(res, err, 'make the pick list'); }
 });
+router.get('/shiprocket-pick-list.pdf', async (req, res) => {
+    try {
+        const { rows, summary, period } = await shiprocketPickList(req.query);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="pick-list-shiprocket-${stamp()}.pdf"`);
+        require('../services/pick-list-pdf')({ rows, summary, period }).pipe(res);
+    } catch (err) { if (!res.headersSent) fail(res, err, 'make the pick list'); }
+});
+
+
 /** POST /unserviceable/check-pending — ask Delhivery about every Pending AWB pincode now (follow it on Jobs). */
 router.post('/unserviceable/check-pending', manage, async (req, res) => {
     shipping.checkPendingPincodes({ by: me(req) }).catch(err => console.error('pincode check:', err.message));

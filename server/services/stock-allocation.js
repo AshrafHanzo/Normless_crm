@@ -7,8 +7,10 @@
  *   1. Support tickets marked Top, or where the customer wanted to cancel or be refunded
  *      (Cancelled tickets too, as long as no refund went out). Singles count here.
  *   2. Other open support tickets: orders with two or more of the stocked products first.
- *   3. Waiting labels: AWBs not yet picked up, and auto-cancelled ones waiting to be re-made.
- *   4. Orders still waiting for an AWB.
+ *   3. Auto-cancelled parcels waiting to be re-made (back in, even if an earlier batch gave them stock).
+ *   4. Waiting labels: AWBs not yet picked up.
+ *   5. Orders still waiting for an AWB.
+ * (The stored group numbers are 1, 2, 5, 3, 4 in that order: 5 was added later.)
  * An order gets all of its stocked pieces or none of them: a parcel is never split. Other items
  * on the order are listed for the packer and don't hold the order back.
  *
@@ -74,7 +76,9 @@ const CANCEL_WORDS = /cancel|refund/i;
 // Tickets that, once the order has already gone out, mean sending something again.
 const RESEND = /replacement|reship|damaged|wrong product|size change|failed shipment|exchange/i;
 const REFUNDED = ['refunded', 'voided'];
-const TIER_LABEL = { 1: 'Top priority tickets', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' };
+const TIER_LABEL = { 1: 'Top priority tickets', 2: 'Support tickets', 5: 'Auto-cancelled', 3: 'Waiting labels', 4: 'Pending AWB' };
+const TIER_ORDER = [1, 2, 5, 3, 4];
+const tierPos = (t) => TIER_ORDER.indexOf(t);
 
 let ready = null;
 function ensureSchema() {
@@ -444,9 +448,13 @@ async function candidates(stocked) {
         taken.add(t.order_number);
     }
 
-    /* 3. Waiting labels and auto-cancelled ones */
+    /* 3–4. Auto-cancelled ones and waiting labels */
+    // An auto-cancel after the batch that gave it stock: the parcel never left, so it is back in.
+    const givenAt = new Map((await db.query(
+        `SELECT r.order_number, b.id, b.created_at FROM stock_batch_rows r JOIN stock_batches b ON b.id = r.batch_id
+          WHERE r.allocated AND b.status <> 'discarded' ORDER BY b.id`)).rows.map(r => [r.order_number, r]));
     const waiting = (await db.query(
-        `SELECT s.id AS shipment_id, s.awb, s.bucket, s.cancel_kind, s.cancel_handled, s.consignee_name, s.consignee_city, s.consignee_pincode, s.payment_mode,
+        `SELECT s.id AS shipment_id, s.awb, s.bucket, s.cancel_kind, s.cancel_handled, s.cancelled_at AS parcel_cancelled_at, s.consignee_name, s.consignee_city, s.consignee_pincode, s.payment_mode,
                 ${ORDER_COLS}
            FROM shipments s
            JOIN orders o ON o.order_number = s.order_number
@@ -456,9 +464,11 @@ async function candidates(stocked) {
           ORDER BY o.created_at, s.id`)).rows;
     const wShips = await shipmentsByOrder([...new Set(waiting.map(w => w.order_number))]);
     for (const w of waiting) {
-        if (taken.has(w.order_number) || given.orders.has(w.order_number)) continue;
-        if (w.cancelled_at || REFUNDED.includes(String(w.financial_status || '').toLowerCase())) continue;
         const isCancel = w.bucket === 'cancelled';
+        const earlier = givenAt.get(w.order_number);
+        const droppedOut = isCancel && earlier && new Date(w.parcel_cancelled_at) > new Date(earlier.created_at);
+        if (taken.has(w.order_number) || (given.orders.has(w.order_number) && !droppedOut)) continue;
+        if (w.cancelled_at || REFUNDED.includes(String(w.financial_status || '').toLowerCase())) continue;
         // An auto-cancel whose order already has a live parcel (re-made in the portal) is done.
         if (isCancel && (wShips.get(w.order_number) || []).some(s => (s.direction || 'forward') === 'forward' && LIVE(s))) continue;
         const { needs, others } = split(orderLines(w));
@@ -467,8 +477,8 @@ async function candidates(stocked) {
             ...base(w), customer: clean(w.customer) || clean(w.consignee_name) || null,
             city: w.city || w.consignee_city, pincode: w.pincode || w.consignee_pincode,
             payment: w.payment_mode || base(w).payment,
-            tier: 3, how: isCancel ? 'recreate' : 'label', shipment_id: w.shipment_id, awb_before: w.awb,
-            needs, others, note: isCancel ? 'Auto-cancelled by Delhivery: gets a new AWB' : null,
+            tier: isCancel ? 5 : 3, how: isCancel ? 'recreate' : 'label', shipment_id: w.shipment_id, awb_before: w.awb,
+            needs, others, note: isCancel ? `Auto-cancelled by Delhivery: gets a new AWB${droppedOut ? `. Had stock in batch #${earlier.id}: check whether its packed parcel is still on the shelf` : ''}` : null,
             on_hold: w.on_hold, shopify_hold: w.shopify_hold, held_by: w.held_by,
         });
         taken.add(w.order_number);
@@ -530,7 +540,7 @@ function allocate(units, stock) {
         u.combo = new Set(u.needs.map(n => n.product.toLowerCase())).size >= 2;
     }
     const sorted = [...units].sort((a, b) =>
-        a.tier - b.tier
+        tierPos(a.tier) - tierPos(b.tier)
         // Top-priority tickets go strictly by age; below that, hoodie + mask orders come first.
         || (a.tier === 1 ? 0 : Number(b.combo) - Number(a.combo))
         || new Date(a.ordered_at || 0) - new Date(b.ordered_at || 0)
@@ -788,7 +798,7 @@ const running = new Set();
  */
 /** [1, 3] / "1,3" → [1, 3]; nothing or junk → null (every group). */
 function tiersOf(v) {
-    const list = (Array.isArray(v) ? v : String(v ?? '').split(/[\s,]+/)).map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 4);
+    const list = (Array.isArray(v) ? v : String(v ?? '').split(/[\s,]+/)).map(x => parseInt(x, 10)).filter(x => x >= 1 && x <= 5);
     return list.length ? [...new Set(list)] : null;
 }
 
@@ -1127,8 +1137,8 @@ async function pickSheet(batchId, tiers = null) {
         title: li.title, variant: variantOf(li), quantity: Number(li.quantity) || 1, price: Number(li.price) || 0, shopify_product_id: li.shopify_product_id || null,
     }))]));
     const parcels = given.map(r => ({ order_number: r.order_number, items: labelItems(r, byOrder.get(r.order_number) || []) }));
-    const names = { 1: 'Top priority', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' };
-    const groups = [...new Set(given.map(r => r.tier))].sort().map(x => names[x]).join(', ');
+    const names = { 1: 'Top priority', 2: 'Support tickets', 5: 'Auto-cancelled', 3: 'Waiting labels', 4: 'Pending AWB' };
+    const groups = [...new Set(given.map(r => r.tier))].sort((a, b) => tierPos(a) - tierPos(b)).map(x => names[x]).join(', ');
     return require('./pick-list').buildForItems(parcels, {
         label: `Stock batch #${batch.id} · ${given.length} parcel${given.length === 1 ? '' : 's'}`,
         note: `${groups || 'No parcels'}${t ? ' (the groups chosen)' : ''}. Items as on each parcel, size changes included.`,

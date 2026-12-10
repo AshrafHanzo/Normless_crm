@@ -15,6 +15,8 @@ const HOW = {
 const STATE = {
   waiting: ['pending', 'Not prepared'], prepared: ['partial', 'AWB ready'], failed: ['cancelled', 'Failed'], closed: ['fulfilled', 'Ticket closed'],
 }
+// Group numbers in the order they are served; 5 is auto-cancelled.
+const TIERS = [1, 2, 5, 3, 4]
 const ticketRef = (n) => (n ? `CS-${String(n).padStart(4, '0')}` : '')
 
 /**
@@ -174,7 +176,7 @@ export default function StockAllocation({ canManage, changed, open }) {
 
 /** Stock, given and left per size, and how many in each group got their pieces. */
 function Summary({ summary, rows }) {
-  const groups = [1, 2, 3, 4].map(t => ({ t, all: rows.filter(r => r.tier === t), given: rows.filter(r => r.tier === t && r.allocated) }))
+  const groups = TIERS.map(t => ({ t, all: rows.filter(r => r.tier === t), given: rows.filter(r => r.tier === t && r.allocated) }))
   return (
     <section className="ship-card">
       <div style={{ overflowX: 'auto' }}>
@@ -210,7 +212,7 @@ function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
       <label style={{ display: 'flex', gap: 6, alignItems: 'center', margin: '6px 0 12px', fontSize: 13 }}>
         <input type="checkbox" checked={showShort} onChange={e => setShowShort(e.target.checked)} /> Also show who doesn't get stock this time
       </label>
-      {[1, 2, 3, 4].map(t => {
+      {TIERS.map(t => {
         const list = rows.filter(r => r.tier === t && (showShort || r.allocated))
         const all = rows.filter(r => r.tier === t)
         if (!all.length) return null
@@ -224,7 +226,7 @@ function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
                     <thead><tr><th>#</th><th>Order</th><th>Customer</th><th>Pieces</th><th>Other items</th><th>Action</th>{act && <th>{actLabel || 'Status'}</th>}</tr></thead>
                     <tbody>
                       {list.map(r => (
-                        <tr key={`${r.rank}-${r.order_number}`} style={r.allocated ? undefined : { opacity: 0.55 }}>
+                        <tr key={`${r.rank}-${r.order_number}`} style={{ opacity: r.allocated ? 1 : 0.55, background: r.how === 'recreate' ? 'rgba(239, 68, 68, 0.14)' : undefined }}>
                           <td data-label="#">{r.rank}</td>
                           <td data-label="Order" className="cell-primary">
                             {r.order_number}
@@ -249,7 +251,7 @@ function Rows({ rows, tiers, open, act, actLabel, onWhy }) {
                           </td>
                           <td data-label="Other items">{(r.others || []).length ? (r.others || []).map((o, i) => <div key={i} className="packed-sub" style={{ margin: 0 }}>{o}</div>) : '—'}</td>
                           <td data-label="Action">
-                            <span title={HOW[r.how]?.title}>{HOW[r.how]?.text || r.how}</span>
+                            {r.how === 'recreate' ? <span className="status-badge cancelled" title={HOW.recreate.title}>Auto-cancelled · re-create</span> : <span title={HOW[r.how]?.title}>{HOW[r.how]?.text || r.how}</span>}
                             {(r.awb || r.awb_before) && (
                               <div className="packed-sub ship-mono" style={{ cursor: open && (r.awb_shipment_id || r.shipment_id) ? 'pointer' : undefined }}
                                 onClick={() => open && (r.awb_shipment_id || r.shipment_id) && open(r.awb_shipment_id || r.shipment_id)}>{r.awb || r.awb_before}</div>
@@ -308,7 +310,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
   const isOpen = batch.status === 'open'
   // Which groups to work on: untick the one you already have in hand (waiting labels, say) and it is
   // not prepared, printed or moved again.
-  const present = [1, 2, 3, 4].filter(t => given.some(r => r.tier === t))
+  const present = TIERS.filter(t => given.some(r => r.tier === t))
   const sel = groups ? present.filter(t => groups.includes(t)) : present
   const inSel = (r) => sel.includes(r.tier)
   const allSel = sel.length === present.length
@@ -422,7 +424,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
             {present.map(t => (
               <label key={t} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer', margin: 0 }}>
                 <input type="checkbox" checked={sel.includes(t)} onChange={() => toggleGroup(t)} />
-                {({ 1: 'Top priority', 2: 'Support tickets', 3: 'Waiting labels', 4: 'Pending AWB' })[t]} ({given.filter(r => r.tier === t).length})
+                {({ 1: 'Top priority', 2: 'Support tickets', 5: 'Auto-cancelled', 3: 'Waiting labels', 4: 'Pending AWB' })[t]} ({given.filter(r => r.tier === t).length})
               </label>
             ))}
             <span className="packed-sub" style={{ margin: 0, flex: '1 1 260px' }}>

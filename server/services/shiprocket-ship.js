@@ -50,10 +50,10 @@ async function parcelOf(num, s) {
     return { ...d, box, weight: Math.round(pack.weight_g) / 1000, itemsTotal, total };
 }
 
-function listed(orderNumbers) {
+function listed(orderNumbers, max = MAX) {
     const list = [...new Set((orderNumbers || []).map(String))];
     if (!list.length) throw fail('Pick the orders for Shiprocket first');
-    if (list.length > MAX) throw fail(`At most ${MAX} orders at a time`);
+    if (list.length > max) throw fail(`At most ${max} orders at a time`);
     return list;
 }
 
@@ -135,12 +135,14 @@ async function shipOne(num, courier, s, pickup, actor) {
     let warning = '';
     try { await api.post('/courier/generate/pickup', { shipment_id: [ids.shipmentId] }); }
     catch (e) { if (!/already/i.test(e.message)) warning = `AWB made, but the pickup wasn’t booked: ${e.message}`; }
+    // Booked: it is Ready for pickup, without waiting for the next sync.
+    if (!warning) await db.query(`UPDATE shiprocket_orders SET status = 'PICKUP SCHEDULED' WHERE order_number = $1`, [num]);
     return { order: num, awb, courier: name, shipment_id: ids.shipmentId, warning };
 }
 
 /** One PDF of labels for these orders' Shiprocket shipments. */
 async function labels(orderNumbers) {
-    const rows = (await db.query('SELECT shipment_id FROM shiprocket_orders WHERE order_number = ANY($1) AND shipment_id IS NOT NULL', [listed(orderNumbers)])).rows;
+    const rows = (await db.query('SELECT shipment_id FROM shiprocket_orders WHERE order_number = ANY($1) AND shipment_id IS NOT NULL', [listed(orderNumbers, 200)])).rows;
     if (!rows.length) throw fail('No Shiprocket shipment on record for these orders. Press “Sync from Shiprocket” and try again');
     const res = await api.post('/courier/generate/label', { shipment_id: rows.map(r => Number(r.shipment_id)) });
     if (!res?.label_url) throw fail(res?.response || res?.message || 'Shiprocket made no label', 502);

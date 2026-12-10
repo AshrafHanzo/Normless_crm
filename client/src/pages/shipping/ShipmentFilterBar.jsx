@@ -11,11 +11,11 @@ const NO_FILTERS = { manifested_from: '', manifested_to: '', ordered_from: '', o
  * CSV for one shipments list (`bucket`), the same as the Shipments tab offers. The choices in the
  * panel come from the list itself. `onChange(params)` gets the server query for the list.
  */
-export default function ShipmentFilterBar({ bucket, onChange, csvName }) {
+export default function ShipmentFilterBar({ bucket, onChange, csvName, list = 'shipments', csvPath = '/api/shipping/shipments.csv', extra = null, initialSearch = '' }) {
   const apiFetch = useApi()
   const toast = useToast()
-  const [search, setSearch] = useState('')
-  const [term, setTerm] = useState('')
+  const [search, setSearch] = useState(initialSearch)
+  const [term, setTerm] = useState(initialSearch)
   const [payment, setPayment] = useState('')
   const [filters, setFilters] = useState(NO_FILTERS)
   const [show, setShow] = useState(false)
@@ -26,18 +26,18 @@ export default function ShipmentFilterBar({ bucket, onChange, csvName }) {
   const tags = filters.tags ? filters.tags.split('|') : []
   const active = Object.values(filters).filter(Boolean).length
   const setF = (patch) => setFilters(f => ({ ...f, ...patch }))
-  const params = () => Object.fromEntries(Object.entries({ q: term, ...filters, bucket, payment }).filter(([, v]) => v))
+  const params = () => Object.fromEntries(Object.entries({ q: term, ...filters, bucket, payment, ...extra }).filter(([, v]) => v))
 
   useEffect(() => { const x = setTimeout(() => setTerm(search.trim()), 350); return () => clearTimeout(x) }, [search])
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { onChange(params()) }, [term, payment, filters, bucket])
+  useEffect(() => { onChange(params()) }, [term, payment, filters, bucket, JSON.stringify(extra)])
 
   // Choices from this list (its search, dates and payment), not the whole catalogue.
   const { product: _p, color: _c, variant_size: _s, tags: _t, ...listFilters } = filters // eslint-disable-line no-unused-vars
-  const listKey = JSON.stringify([bucket, term, payment, listFilters])
+  const listKey = JSON.stringify([bucket, term, payment, listFilters, extra])
   useEffect(() => {
     if (!show) return
-    const q = Object.entries({ q: term, ...listFilters, bucket, payment, list: 'shipments' }).filter(([, v]) => v)
+    const q = Object.entries({ q: term, ...listFilters, bucket, payment, ...extra, list }).filter(([, v]) => v)
     const x = setTimeout(() => {
       apiFetch(`/api/shipping/filters?${new URLSearchParams(q).toString()}`).then(r => { if (r && !r.error) setFacets({ tags: [], ...r }) })
     }, 250)
@@ -46,7 +46,7 @@ export default function ShipmentFilterBar({ bucket, onChange, csvName }) {
 
   const download = async () => {
     setBusy(true)
-    const r = await apiFetch(`/api/shipping/shipments.csv?${new URLSearchParams(params()).toString()}`, { responseType: 'blob' })
+    const r = await apiFetch(`${csvPath}?${new URLSearchParams(params()).toString()}`, { responseType: 'blob' })
     setBusy(false)
     if (!r || r.error) return toast.error(r?.error || 'Download failed')
     const href = URL.createObjectURL(r.blob)
@@ -74,12 +74,12 @@ export default function ShipmentFilterBar({ bucket, onChange, csvName }) {
 
       {show && (
         <div className="ship-filter-panel">
-          <div className="input-group"><span className="ship-field-label">Manifested</span>
+          {list === 'shipments' && <div className="input-group"><span className="ship-field-label">Manifested</span>
             <div className="ship-range">
               <input type="date" aria-label="Manifested from" value={filters.manifested_from} onChange={e => setF({ manifested_from: e.target.value })} />
               <span>to</span>
               <input type="date" aria-label="Manifested to" value={filters.manifested_to} onChange={e => setF({ manifested_to: e.target.value })} />
-            </div></div>
+            </div></div>}
           <div className="input-group"><span className="ship-field-label">Order received</span>
             <div className="ship-range">
               <input type="date" aria-label="Ordered from" value={filters.ordered_from} onChange={e => setF({ ordered_from: e.target.value })} />
