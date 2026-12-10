@@ -55,13 +55,19 @@ export default function StockAllocation({ canManage, changed, open }) {
     const sizes = sizesOf(product).map(s => s.size)
     setLines(ls => {
       const mine = ls.filter(x => x.product === product)
-      const rest = ls.filter(x => x.product !== product && x.product)
+      const rest = ls.filter(x => x.combo || (x.product !== product && x.product))
       return [...rest, ...sizes.map(size => ({ product, size, qty: mine.find(x => x.size === size)?.qty || '' }))]
     })
     setPreview(null)
   }
-  const multiSize = [...new Set(lines.map(l => l.product))].filter(p => sizesOf(p).length > 1)
-  const stock = lines.filter(l => l.product && Number(l.qty) > 0).map(l => ({ product: l.product, size: l.size || 'One size', qty: Number(l.qty) }))
+  const multiSize = [...new Set(lines.filter(l => !l.combo).map(l => l.product))].filter(p => sizesOf(p).length > 1)
+  const stock = lines.filter(l => Number(l.qty) > 0 && (l.combo ? l.combo.filter(p => p.product).length > 1 : l.product))
+    .map(l => (l.combo
+      ? { combo: l.combo.filter(p => p.product).map(p => ({ product: p.product, size: p.size || 'One size' })), qty: Number(l.qty) }
+      : { product: l.product, size: l.size || 'One size', qty: Number(l.qty) }))
+  const blankPart = () => ({ product: '', size: '' })
+  const setPart = (i, k, patch) => setLine(i, { combo: lines[i].combo.map((p, j) => (j === k ? { ...p, ...patch } : p)) })
+  const removeLine = (i) => { setLines(ls => ls.filter((_, j) => j !== i)); setPreview(null) }
 
   const runPreview = async () => {
     if (!stock.length) return toast.warning('Enter a product and how many pieces came in')
@@ -104,7 +110,39 @@ export default function StockAllocation({ canManage, changed, open }) {
           </p>
         </div>
         <datalist id="sa-products">{products.map(p => <option key={p.product} value={p.product}>{`${p.waiting} waiting`}</option>)}</datalist>
-        {lines.map((l, i) => (
+        {lines.map((l, i) => (l.combo ? (
+          <div key={i} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 12, marginBottom: 12 }}>
+            <strong style={{ display: 'block', marginBottom: 8, fontSize: 14 }}>Combo: only orders with all of these get it</strong>
+            {l.combo.map((part, k) => (
+              <div className="form-item-row item-cols-3" key={k}>
+                <div className="form-row">
+                  <div className="input-group">
+                    <label htmlFor={`sa-p-${i}-${k}`}>Product {k + 1}</label>
+                    <input id={`sa-p-${i}-${k}`} list="sa-products" value={part.product} placeholder={k ? 'e.g. Doom Mask' : 'e.g. Doom Hoodie'} onChange={e => setPart(i, k, { product: e.target.value })} />
+                  </div>
+                  <div className="input-group">
+                    <label htmlFor={`sa-s-${i}-${k}`}>Size</label>
+                    <input id={`sa-s-${i}-${k}`} list={`sa-sizes-${i}-${k}`} value={part.size} placeholder="Blank if one size" onChange={e => setPart(i, k, { size: e.target.value })} />
+                    <datalist id={`sa-sizes-${i}-${k}`}>{sizesOf(part.product).map(s => <option key={s.size} value={s.size}>{`${s.waiting} waiting`}</option>)}</datalist>
+                  </div>
+                  {k === 0 ? (
+                    <div className="input-group">
+                      <label htmlFor={`sa-q-${i}`}>Sets</label>
+                      <input id={`sa-q-${i}`} type="number" min="0" value={l.qty} onChange={e => setLine(i, { qty: e.target.value })} />
+                    </div>
+                  ) : <span />}
+                </div>
+                {l.combo.length > 2
+                  ? <button className="btn-icon" aria-label="Remove product from combo" onClick={() => setLine(i, { combo: l.combo.filter((_, j) => j !== k) })}><Icon name="close" size={16} /></button>
+                  : <span style={{ width: 32 }} />}
+              </div>
+            ))}
+            <div style={{ display: 'flex', gap: 8 }}>
+              {l.combo.length < 5 && <button className="btn btn-secondary btn-sm" onClick={() => setLine(i, { combo: [...l.combo, blankPart()] })}>Add a product</button>}
+              <button className="btn btn-secondary btn-sm" onClick={() => (lines.length > 1 ? removeLine(i) : setLines([{ product: '', size: '', qty: '' }]))}>Remove combo</button>
+            </div>
+          </div>
+        ) : (
           <div className="form-item-row item-cols-3" key={i}>
             <div className="form-row">
               <div className="input-group">
@@ -125,9 +163,10 @@ export default function StockAllocation({ canManage, changed, open }) {
               ? <button className="btn-icon" aria-label="Remove line" onClick={() => { setLines(ls => ls.filter((_, j) => j !== i)); setPreview(null) }}><Icon name="close" size={16} /></button>
               : <span style={{ width: 32 }} />}
           </div>
-        ))}
+        )))}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button className="btn btn-secondary" onClick={() => setLines(ls => [...ls, { product: ls[ls.length - 1]?.product || '', size: '', qty: '' }])}><Icon name="plus" size={15} /> Add a line</button>
+          <button className="btn btn-secondary" onClick={() => setLines(ls => [...ls.filter(x => x.combo || x.product || x.qty), { combo: [blankPart(), blankPart()], qty: '' }])}><Icon name="plus" size={15} /> Add a combo</button>
           {multiSize.map(p => (
             <button key={p} className="btn btn-secondary" onClick={() => addSizes(p)}>A line per size: {p}</button>
           ))}
@@ -187,7 +226,7 @@ function Summary({ summary, rows }) {
               <tr key={`${s.product}|${s.size}`}>
                 <td data-label="Product" className="cell-primary">{s.product}</td>
                 <td data-label="Size">{s.size}
-                  {s.split && <div className="packed-sub" style={{ margin: 0 }}>{s.split.filter(z => z.given || z.waiting).map(z => `${z.size}: ${z.given} given, ${z.waiting} wanted`).join(' · ')}</div>}</td>
+                  {s.split && <div className="packed-sub" style={{ margin: 0 }}>{s.split.filter(z => z.given || z.waiting).map(z => `${z.size}: ${z.given} given${z.waiting ? `, ${z.waiting} wanted` : ''}`).join(' · ')}</div>}</td>
                 <td data-label="In hand">{s.stock}</td>
                 <td data-label="Given">{s.given}</td>
                 <td data-label="Left" style={s.left ? { color: 'var(--success)', fontWeight: 600 } : undefined}>{s.left}</td>
@@ -198,7 +237,7 @@ function Summary({ summary, rows }) {
         </table>
       </div>
       <p className="packed-sub" style={{ margin: 0, maxWidth: 'none' }}>
-        {groups.filter(g => g.all.length).map(g => `${['', 'Top priority', 'Tickets', 'Waiting labels', 'Pending AWB'][g.t]}: ${g.given.length} of ${g.all.length}`).join(' · ')}
+        {groups.filter(g => g.all.length).map(g => `${['', 'Top priority', 'Tickets', 'Waiting labels', 'Pending AWB', 'Auto-cancelled'][g.t]}: ${g.given.length} of ${g.all.length}`).join(' · ')}
       </p>
     </section>
   )

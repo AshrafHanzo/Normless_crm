@@ -57,15 +57,63 @@ function parseSizes(text) {
  *   stockKey(entry)      the pool key of a stock line
  */
 function poolsOf(stock) {
+    // Combo lines ("Hoodie M + Mask") are counted apart, as sets: see takeFrom.
+    const singles = stock.filter(s => !s.combo);
     const own = new Map();
     const poolKey = (s) => (Array.isArray(s.sizes) && s.sizes.length > 1
         ? `${clean(s.product).toLowerCase()}|${[...s.sizes].map(x => clean(x).toUpperCase()).sort().join('+')}` : keyOf(s.product, s.size));
-    for (const s of stock) {
+    for (const s of singles) {
         const k = poolKey(s);
         for (const z of (Array.isArray(s.sizes) && s.sizes.length > 1 ? s.sizes : [s.size])) own.set(keyOf(s.product, z), k);
     }
     return { need: (product, size) => own.get(keyOf(product, size)) || keyOf(product, size), stockKey: poolKey };
 }
+/** The product titles a stock list covers, lower-cased: single lines and combo parts. */
+const productsOf = (stock) => new Set(stock.flatMap(s => (s.combo || [s]).map(x => clean(x.product).toLowerCase())));
+const sizesOfPart = (p) => (Array.isArray(p.sizes) && p.sizes.length ? p.sizes : [p.size]).map(z => clean(z).toUpperCase());
+
+/** One whole set of a combo out of `rest` (the order's pieces still to be filled), or null if it hasn't them all. */
+function oneSet(parts, rest) {
+    const trial = rest.map(r => ({ ...r }));
+    const picked = [];
+    for (const p of parts) {
+        const hit = trial.find(r => r.qty > 0 && clean(r.product).toLowerCase() === clean(p.product).toLowerCase() && sizesOfPart(p).includes(clean(r.size).toUpperCase()));
+        if (!hit) return null;
+        hit.qty -= 1;
+        picked.push({ product: p.product, size: hit.size });
+    }
+    return { trial, picked };
+}
+
+/**
+ * Fill an order's pieces: whole combo sets first (only an order with every part can draw on them),
+ * what is left from the single lines. All or nothing: `state` changes only when everything fits.
+ */
+function takeFrom(needs, state) {
+    let rest = needs.map(n => ({ product: n.product, size: n.size, qty: Number(n.qty) || 0 }));
+    const sets = [];
+    state.combos.forEach((c, i) => {
+        let free = c.left;
+        for (let one; free > 0 && (one = oneSet(c.parts, rest)); free--) { rest = one.trial; sets.push({ i, picked: one.picked }); }
+    });
+    const want = new Map();
+    for (const n of rest) {
+        if (!n.qty) continue;
+        const k = state.pools.need(n.product, n.size);
+        want.set(k, (want.get(k) || 0) + n.qty);
+    }
+    const missing = [...want].filter(([k, q]) => (state.left.get(k) || 0) < q);
+    if (missing.length) return { missing, rest };
+    for (const [k, q] of want) state.left.set(k, state.left.get(k) - q);
+    for (const x of sets) state.combos[x.i].left -= 1;
+    return { sets, rest };
+}
+const stockState = (stock) => {
+    const pools = poolsOf(stock);
+    const left = new Map();
+    for (const s of stock.filter(x => !x.combo)) left.set(pools.stockKey(s), (left.get(pools.stockKey(s)) || 0) + (Number(s.qty) || 0));
+    return { pools, left, combos: stock.filter(x => x.combo).map(s => ({ parts: s.combo, left: Number(s.qty) || 0, line: s })) };
+};
 const parseLines = (j) => {
     try { const a = typeof j === 'string' ? JSON.parse(j || '[]') : (j || []); return Array.isArray(a) ? a.filter(li => (Number(li.quantity) || 0) > 0) : []; } catch { return []; }
 };
@@ -523,12 +571,14 @@ async function candidates(stocked) {
  * Returns { rows, summary } where every row says whether it got its pieces and, if not, why.
  */
 function allocate(units, stock) {
-    const pools = poolsOf(stock);
-    const left = new Map();
+    const state = stockState(stock);
+    const { pools, left } = state;
+    const singles = stock.filter(s => !s.combo);
+    const setsGiven = state.combos.map(() => []);     // per combo line: the pieces of each set given
+    const setsWanted = state.combos.map(() => 0);
     const names = new Map();      // pool key → "Dr Doom Hoodie XL / 2XL / 3XL"
-    for (const s of stock) {
+    for (const s of singles) {
         const k = pools.stockKey(s);
-        left.set(k, (left.get(k) || 0) + (Number(s.qty) || 0));
         names.set(k, `${clean(s.product)} ${clean(s.size)}`);
     }
     const start = new Map(left);
@@ -548,27 +598,33 @@ function allocate(units, stock) {
 
     sorted.forEach((u, i) => {
         u.rank = i + 1;
-        const want = new Map();
-        for (const n of u.needs) {
+        // What it would draw on, counted whether or not it gets it.
+        let rest = u.needs.map(n => ({ product: n.product, size: n.size, qty: n.qty }));
+        state.combos.forEach((c, j) => { for (let one; (one = oneSet(c.parts, rest));) { rest = one.trial; setsWanted[j]++; } });
+        for (const n of rest) {
+            if (!n.qty) continue;
             const pk = pools.need(n.product, n.size);
-            want.set(pk, (want.get(pk) || 0) + n.qty);
+            demand.set(pk, (demand.get(pk) || 0) + n.qty);
             bump(wantedBySize, pk, clean(n.size), n.qty);
         }
-        for (const [k, q] of want) demand.set(k, (demand.get(k) || 0) + q);
         // What the ticket or the chat says comes first: it holds the order whatever the stock.
         if (u.blocked || u.wait_return) {
             u.allocated = false;
             u.short_reason = u.blocked || u.wait_return;
             return;
         }
-        const missing = [...want].filter(([k, q]) => (left.get(k) || 0) < q);
-        if (missing.length) {
+        // Tried on a copy first: an order held below mustn't use up any stock.
+        const trial = { pools, left: new Map(left), combos: state.combos.map(c => ({ ...c })) };
+        const got = takeFrom(u.needs, trial);
+        if (got.missing) {
             u.allocated = false;
-            u.short_reason = missing.map(([k]) => {
+            u.short_reason = got.missing.map(([k]) => {
                 const [p, s] = k.split('|');
-                const n = u.needs.find(x => pools.need(x.product, x.size) === k);
+                const n = got.rest.find(x => x.qty && pools.need(x.product, x.size) === k);
                 const name = names.get(k) || `${n?.product || p} ${n?.size || s}`;
-                return start.has(k) ? `${name} ran out` : `${name} not in this stock`;
+                if (start.has(k)) return `${name} ran out`;
+                const inCombo = state.combos.some(c => c.parts.some(x => clean(x.product).toLowerCase() === p && sizesOfPart(x).includes(String(n?.size || '').toUpperCase())));
+                return inCombo ? `${name} is only in a combo: no set left, or the order hasn't the whole combo` : `${name} not in this stock`;
             }).join('; ');
             return;
         }
@@ -588,13 +644,26 @@ function allocate(units, stock) {
             u.short_reason = 'On hold in the CRM';
             return;
         }
-        for (const [k, q] of want) left.set(k, left.get(k) - q);
-        for (const n of u.needs) bump(givenBySize, pools.need(n.product, n.size), clean(n.size), n.qty);
+        for (const [k, v] of trial.left) left.set(k, v);
+        trial.combos.forEach((c, j) => { state.combos[j].left = c.left; });
+        for (const x of got.sets) setsGiven[x.i].push(x.picked);
+        for (const n of got.rest) if (n.qty) bump(givenBySize, pools.need(n.product, n.size), clean(n.size), n.qty);
         u.allocated = true;
         u.short_reason = null;
     });
 
-    const summary = stock.map(s => {
+    const comboRows = state.combos.map((c, j) => {
+        const row = { product: c.line.product, size: c.line.size, stock: c.line.qty, given: c.line.qty - c.left, left: c.left, waiting: setsWanted[j] };
+        // A part counted as a mix: how many of each size to pull.
+        const split = [];
+        c.parts.forEach((p, k) => {
+            if (!Array.isArray(p.sizes) || p.sizes.length < 2) return;
+            for (const z of p.sizes) split.push({ size: `${p.product} ${z}`, given: setsGiven[j].filter(g => String(g[k].size).toUpperCase() === z.toUpperCase()).length, waiting: 0 });
+        });
+        if (split.length) row.split = split;
+        return row;
+    });
+    const summary = singles.map(s => {
         const k = pools.stockKey(s);
         const qty = start.get(k) || 0;
         const row = { product: clean(s.product), size: clean(s.size), stock: qty, given: qty - (left.get(k) || 0), left: left.get(k) || 0, waiting: demand.get(k) || 0 };
@@ -608,12 +677,22 @@ function allocate(units, stock) {
         return row;
     }).filter((x, i, a) => a.findIndex(y => keyOf(y.product, y.size) === keyOf(x.product, x.size)) === i)
         .sort((a, b) => a.product.localeCompare(b.product) || sizeRank(a.size) - sizeRank(b.size));
-    return { rows: sorted, summary };
+    return { rows: sorted, summary: [...comboRows, ...summary] };
 }
 
 function cleanStock(stock) {
     const list = (Array.isArray(stock) ? stock : [])
         .map(s => {
+            if (Array.isArray(s.combo)) {
+                const parts = s.combo.slice(0, 5).map(p => {
+                    const sizes = (Array.isArray(p.sizes) && p.sizes.length ? p.sizes.map(clean) : parseSizes(p.size)).slice(0, 12);
+                    const product = clean(p.product).slice(0, 200);
+                    return sizes.length > 1 ? { product, size: sizes.join(' / '), sizes } : { product, size: sizes[0] || ONE };
+                }).filter(p => p.product);
+                if (parts.length < 2) throw Object.assign(new Error('A combo needs at least two products'), { status: 400 });
+                const label = parts.map(p => `${p.product}${p.size === ONE ? '' : ` ${p.size}`}`).join(' + ');
+                return { combo: parts, product: label, size: 'set', qty: Math.max(0, parseInt(s.qty, 10) || 0) };
+            }
             // "XL, 2XL, 3XL" on one line is a pool: those sizes share the count.
             const sizes = (Array.isArray(s.sizes) && s.sizes.length ? s.sizes.map(clean) : parseSizes(s.size)).slice(0, 12);
             const base = { product: clean(s.product).slice(0, 200), qty: Math.max(0, parseInt(s.qty, 10) || 0) };
@@ -623,7 +702,7 @@ function cleanStock(stock) {
     if (!list.length) throw Object.assign(new Error('Enter at least one product and how many pieces came in'), { status: 400 });
     // A size can sit in one pool (or one single line), not two: its pieces would be counted twice.
     const seen = new Map();
-    for (const s of list) {
+    for (const s of list.filter(x => !x.combo)) {
         for (const z of (s.sizes || [s.size])) {
             const k = keyOf(s.product, z);
             const other = seen.get(k);
@@ -639,7 +718,7 @@ function cleanStock(stock) {
 async function preview(stock) {
     await ensureSchema();
     const list = cleanStock(stock);
-    const units = await candidates(new Set(list.map(s => s.product.toLowerCase())));
+    const units = await candidates(productsOf(list));
     const out = allocate(units, list);
     return { stock: list, summary: out.summary, rows: out.rows.map(publicRow), tiers: TIER_LABEL };
 }
@@ -728,19 +807,15 @@ async function setRowNeeds(batchId, rowId, items) {
     if (r.allocated) {
         const b = (await db.query('SELECT stock FROM stock_batches WHERE id = $1', [batchId])).rows[0];
         const others = (await db.query('SELECT needs FROM stock_batch_rows WHERE batch_id = $1 AND allocated AND id <> $2', [batchId, rowId])).rows;
-        const pools = poolsOf(b.stock || []);
-        const used = new Map();
-        for (const o of others) for (const n of o.needs || []) { const pk = pools.need(n.product, n.size); used.set(pk, (used.get(pk) || 0) + (Number(n.qty) || 0)); }
-        const stocked = new Set((b.stock || []).map(s => s.product.toLowerCase()));
-        for (const n of needs) {
-            if (!stocked.has(n.product.toLowerCase())) continue;
-            const k = pools.need(n.product, n.size);
-            const have = (b.stock || []).filter(s => pools.stockKey(s) === k).reduce((x, s) => x + s.qty, 0);
-            const take = needs.filter(x => pools.need(x.product, x.size) === k).reduce((x, y) => x + y.qty, 0);
-            if ((used.get(k) || 0) + take > have) {
-                const label = (b.stock || []).find(s => pools.stockKey(s) === k)?.size || n.size;
-                throw Object.assign(new Error(`Not enough ${n.product} ${label} left in this batch (${Math.max(0, have - (used.get(k) || 0))} free)`), { status: 409 });
-            }
+        const stock = b.stock || [];
+        const state = stockState(stock);
+        for (const o of others) takeFrom(o.needs || [], state);
+        const stocked = productsOf(stock);
+        const short = takeFrom(needs.filter(n => stocked.has(n.product.toLowerCase())), state);
+        if (short.missing) {
+            const [k] = short.missing[0];
+            const n = short.rest.find(x => x.qty && state.pools.need(x.product, x.size) === k);
+            throw Object.assign(new Error(`Not enough ${n?.product} ${n?.size} left in this batch (${Math.max(0, state.left.get(k) || 0)} free)`), { status: 409 });
         }
     }
     await db.query(`UPDATE stock_batch_rows SET needs = $2 WHERE id = $1`, [rowId, JSON.stringify(needs)]);
