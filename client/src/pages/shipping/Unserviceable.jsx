@@ -8,11 +8,13 @@ import { dayTime, money, plural } from './common'
  * the AWB was made or re-made. They sit here until they go out another way (noted by the team),
  * get a new AWB, or are cancelled in Shopify.
  */
-export default function Unserviceable({ canManage, changed, open, rev }) {
+export default function Unserviceable({ canManage, changed, open, rev, counts }) {
   const apiFetch = useApi()
   const toast = useToast()
   const [view, setView] = useState('open')
   const [rows, setRows] = useState(null)
+  const [loadError, setLoadError] = useState('')     // the list couldn't be read: not the same as an empty one
+  const [retry, setRetry] = useState(0)
   const [busy, setBusy] = useState(null)
   const [checks, setChecks] = useState({})     // order → Delhivery's answer now
   const [noting, setNoting] = useState(null)   // order whose "sent another way" box is open
@@ -28,9 +30,13 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
 
   useEffect(() => {
     setRows(null)
-    apiFetch(`/api/shipping/unserviceable${view === 'done' ? '?done=1' : ''}`).then(r => setRows(r && !r.error ? r.orders : []))
+    apiFetch(`/api/shipping/unserviceable${view === 'done' ? '?done=1' : ''}`).then(r => {
+      setLoadError(r && !r.error ? '' : r?.error || 'Could not reach the server')
+      setRows(r && !r.error ? r.orders : [])
+    })
+    // The tab's count changes when a background job adds orders: read the list again then.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rev, view])
+  }, [rev, view, retry, counts?.unserviceable])
 
   const check = async (u) => {
     setBusy(u.order_number)
@@ -277,7 +283,10 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
         </div>
       )}
 
-      {!rows ? <div className="loader"><div className="spinner" /></div> : !rows.length ? (
+      {!rows ? <div className="loader"><div className="spinner" /></div> : loadError ? (
+        <div className="data-table-wrapper"><div className="empty-state"><h3>Couldn't load the list</h3><p>{loadError}</p>
+          <button className="btn btn-secondary btn-sm" onClick={() => setRetry(n => n + 1)}>Try again</button></div></div>
+      ) : !rows.length ? (
         <div className="data-table-wrapper"><div className="empty-state"><div className="empty-icon">📍</div>
           <h3>{view === 'open' ? 'Every order has a courier' : 'Nothing sorted yet'}</h3></div></div>
       ) : !shown.length ? (
