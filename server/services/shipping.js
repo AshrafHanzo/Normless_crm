@@ -597,6 +597,21 @@ async function shopifyFulfil(shopifyId, awb, { replacingAwb } = {}) {
     return 'created';
 }
 
+/** Take back the fulfilment carrying this AWB, so the order is unfulfilled in Shopify again (nothing is emailed). */
+async function shopifyUnfulfil(shopifyId, awb) {
+    const gid = `gid://shopify/Order/${restId(shopifyId)}`;
+    const d = await shopifyGql(`query($id: ID!) { order(id: $id) { fulfillments(first: 20) { id status trackingInfo { number } } } }`, { id: gid });
+    if (!d?.order) throw new Error('Order not found in Shopify');
+    const live = (d.order.fulfillments || []).filter(f => f.status !== 'CANCELLED');
+    const mine = live.filter(f => (f.trackingInfo || []).some(t => t.number === String(awb)));
+    for (const f of mine) {
+        const r = await shopifyGql(`mutation($id: ID!) { fulfillmentCancel(id: $id) { userErrors { message } } }`, { id: f.id });
+        const ue = r?.fulfillmentCancel?.userErrors || [];
+        if (ue.length) throw new Error(ue.map(e => e.message).join('; '));
+    }
+    return { stillFulfilled: live.length > mine.length };
+}
+
 /**
  * Send the customer the "Shipped with tracking" WhatsApp again, with the new AWB. Returns a note
  * when it couldn't go (null when it went, or the message isn't set up).
@@ -1910,7 +1925,7 @@ function start() {
 
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
-    getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
+    shopifyUnfulfil, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     moveToUnserviceable, labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };

@@ -13,6 +13,7 @@ const HOW = {
   support: { text: 'Re-send', title: 'A support parcel (<order>S) is made for the ticket' },
 }
 const STATE = {
+  unfulfil: ['cancelled', 'AWB cancelled, Shopify not yet'], undone: ['cancelled', 'Undone'],
   waiting: ['pending', 'Not prepared'], prepared: ['partial', 'AWB ready'], failed: ['cancelled', 'Failed'], closed: ['fulfilled', 'Ticket closed'],
 }
 // Group numbers in the order they are served; 5 is auto-cancelled.
@@ -334,7 +335,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
     if (data?.batch?.prepare_state !== 'running') return undefined
     const t = setInterval(async () => {
       const r = await load()
-      if (r?.batch?.prepare_state !== 'running') { changed(); if (r?.batch?.prepare_state === 'done') toast.success(`Prepared: ${r.batch.prepare_note}`) }
+      if (r?.batch?.prepare_state !== 'running') { changed(); if (r?.batch?.prepare_state === 'done') toast.success(/^Undone|undone,/.test(r.batch.prepare_note || '') ? r.batch.prepare_note : `Prepared: ${r.batch.prepare_note}`) }
     }, 4000)
     return () => clearInterval(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -416,6 +417,18 @@ function Batch({ id, canManage, changed, open, onBack }) {
     toast.success(`AWB ${awb} cancelled`)
     qc(); changed()
   }
+  const undo = async () => {
+    setBusy('undo')
+    const p = await apiFetch(`/api/stock-allocation/batches/${id}/undo`)
+    setBusy('')
+    if (!p || p.error) return toast.error(p?.error || 'Could not check the batch')
+    if (p.blockers.length) return toast.error(p.blockers.join('. '))
+    if (!await toast.confirm({ title: `Undo batch ${id}?`, danger: true, message: `${plural(p.awbs, 'AWB')} made by this batch are cancelled with Delhivery and ${plural(p.orders, 'order')} go back to Pending AWB, unfulfilled in Shopify. Throw away their printed labels. This can't be reversed.` })) return
+    const r = await apiFetch(`/api/stock-allocation/batches/${id}/undo`, { method: 'POST' })
+    if (!r || r.error) return toast.error(r?.error || 'Could not undo')
+    toast.success(`Undoing ${plural(r.started, 'AWB')}. This takes a few minutes.`)
+    load(); changed()
+  }
   const discard = async () => {
     if (!await toast.confirm({ title: `Discard batch ${id}?`, danger: true, message: 'Its orders become free for the next allocation. Only possible before any AWB was made from it.' })) return
     const r = await apiFetch(`/api/stock-allocation/batches/${id}/discard`, { method: 'POST' })
@@ -451,7 +464,7 @@ function Batch({ id, canManage, changed, open, onBack }) {
 
       <section className="ship-card" style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <div style={{ flex: '1 1 260px' }}>
-          <strong>{batch.status === 'discarded' ? 'Discarded' : batch.status === 'ready' ? 'Handed to Delhivery' : batch.prepare_state === 'running' ? 'Preparing…' : todo.length ? `${plural(todo.length, 'parcel')} to prepare` : 'All parcels have AWBs'}</strong>
+          <strong>{batch.status === 'discarded' ? 'Discarded' : batch.status === 'ready' ? 'Handed to Delhivery' : batch.prepare_state === 'running' ? (/^Undoing/.test(batch.prepare_note || '') ? batch.prepare_note : 'Preparing…') : todo.length ? `${plural(todo.length, 'parcel')} to prepare` : 'All parcels have AWBs'}</strong>
           <div className="packed-sub" style={{ margin: 0 }}>
             {plural(withAwb.length, 'AWB')} ready of {given.length} given{failed.length ? ` · ${failed.length} failed` : ''}
             {batch.prepare_note ? ` · last run: ${batch.prepare_note}` : ''}
@@ -487,6 +500,9 @@ function Batch({ id, canManage, changed, open, onBack }) {
         <button className="btn btn-secondary" onClick={() => csv()} title="Each order in the order to pack it, with its AWB"><Icon name="download" size={15} /> Packing order (CSV)</button>
         {canManage && batch.status !== 'discarded' && withAwbSel.length > 0 && batch.prepare_state !== 'running' && !pickup && batch.status === 'open' && (
           <button className="btn btn-primary" onClick={() => setPickup({ date: istToday(), time: '18:00' })}>Move to Ready for pickup{allSel ? '' : ` (${withAwbSel.length})`}</button>
+        )}
+        {canManage && batch.status === 'open' && !batch.pickup && batch.prepare_state !== 'running' && rows.some(r => r.how !== 'label' && ['prepared', 'unfulfil'].includes(r.state)) && (
+          <button className="btn btn-danger" onClick={undo} disabled={busy === 'undo'}>{busy === 'undo' ? 'Checking…' : 'Undo batch'}</button>
         )}
         {canManage && isOpen && !withAwb.some(r => r.how !== 'label') && <button className="btn btn-secondary" onClick={discard}>Discard</button>}
         {pickup && (

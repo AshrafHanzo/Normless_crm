@@ -50,6 +50,17 @@ router.post('/batches/:id/discard', manage, async (req, res) => {
     try { await alloc.discard(id(req.params.id)); res.json({ ok: true }); } catch (err) { fail(res, err, 'discard the batch'); }
 });
 
+/** Undo a prepared batch: look first, then cancel its AWBs (runs in the background). */
+router.get('/batches/:id/undo', manage, async (req, res) => {
+    try {
+        const p = await alloc.undoPreview(id(req.params.id));
+        res.json({ awbs: p.rows.length, orders: p.rows.filter(r => r.how === 'create').length, blockers: p.blockers });
+    } catch (err) { fail(res, err, 'check the batch'); }
+});
+router.post('/batches/:id/undo', manage, async (req, res) => {
+    try { res.json(await alloc.undo(id(req.params.id), me(req))); } catch (err) { fail(res, err, 'undo the batch'); }
+});
+
 /** PUT /batches/:id/rows/:row/needs { items } — correct what a row needs (a ticket's new size). */
 router.put('/batches/:id/rows/:row/needs', manage, async (req, res) => {
     try { res.json({ needs: await alloc.setRowNeeds(id(req.params.id), id(req.params.row), req.body?.items) }); } catch (err) { fail(res, err, 'save the items'); }

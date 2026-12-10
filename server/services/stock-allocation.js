@@ -781,7 +781,7 @@ async function discard(id) {
     await ensureSchema();
     const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [id])).rows[0];
     if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
-    const done = (await db.query(`SELECT COUNT(*)::int AS n FROM stock_batch_rows WHERE batch_id = $1 AND state IN ('prepared','closed') AND how <> 'label'`, [id])).rows[0].n;
+    const done = (await db.query(`SELECT COUNT(*)::int AS n FROM stock_batch_rows WHERE batch_id = $1 AND state IN ('prepared','closed','unfulfil') AND how <> 'label'`, [id])).rows[0].n;
     if (done) throw Object.assign(new Error(`${done} AWBs were already made from this batch, so it can't be discarded`), { status: 409 });
     await db.query(`UPDATE stock_batches SET status = 'discarded', updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [id]);
 }
@@ -986,6 +986,85 @@ async function settle(rows, res, ok, bad) {
         const f = (res.failed || []).find(x => x.order_number === r.order_number);
         await bad(r, f?.error || 'Delhivery returned no AWB for this order');
     }
+}
+
+/* ───────────────────────────── undoing a prepared batch ───────────────────────────── */
+
+// The rows whose AWB this batch made ('label' rows kept the one they already had).
+const MADE = `r.batch_id = $1 AND r.allocated AND r.how <> 'label' AND r.state IN ('prepared', 'unfulfil') AND r.awb IS NOT NULL`;
+
+/** What Undo would do, and what stops it. Reads only. */
+async function undoPreview(batchId) {
+    await ensureSchema();
+    const b = (await db.query('SELECT * FROM stock_batches WHERE id = $1', [batchId])).rows[0];
+    if (!b) throw Object.assign(new Error('That batch is gone'), { status: 404 });
+    const rows = (await db.query(
+        `SELECT r.*, s.id AS parcel_id, s.bucket, s.status, s.packed_at, o.shopify_id
+           FROM stock_batch_rows r LEFT JOIN shipments s ON s.awb = r.awb LEFT JOIN orders o ON o.order_number = r.order_number
+          WHERE ${MADE} ORDER BY r.rank`, [batchId])).rows;
+    const blockers = [];
+    const list = (xs) => `${xs.slice(0, 6).map(r => r.order_number).join(', ')}${xs.length > 6 ? ` and ${xs.length - 6} more` : ''}`;
+    if (b.status !== 'open' || b.pickup) blockers.push('A pickup was already booked or its tickets closed for this batch');
+    if (b.prepare_state === 'running' && running.has(batchId)) blockers.push('The batch is still being worked on');
+    const gone = rows.filter(r => r.parcel_id && !['waiting_pickup', 'cancelled'].includes(r.bucket));
+    if (gone.length) blockers.push(`${gone.length} parcels have already left: ${list(gone)}`);
+    const packed = rows.filter(r => r.packed_at);
+    if (packed.length) blockers.push(`${packed.length} parcels are scanned as packed: ${list(packed)}`);
+    if (!rows.length) blockers.push('This batch has no AWB of its own to cancel');
+    return { batch: b, rows, blockers };
+}
+
+/** Cancel one row's AWB and put its order back where it was. Safe to run again after a failure. */
+async function undoRow(r, actor) {
+    if (r.state === 'prepared') {
+        if (r.bucket !== 'cancelled') {
+            const res = await require('./delhivery').cancel(r.awb);
+            if (res && res.status === false) throw new Error(res.remark || res.error || 'Delhivery refused to cancel');
+        }
+        // 'batch_undone', not 'not_shipping': the order goes back to Pending AWB.
+        await db.query(`UPDATE shipments SET bucket = 'cancelled', cancel_kind = 'manual', cancelled_at = CURRENT_TIMESTAMP, cancel_handled = $2,
+                               cancel_handled_by = $3, cancel_handled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE awb = $1`,
+            [r.awb, r.how === 'support' ? 'not_shipping' : 'batch_undone', actor || null]);
+        // An auto-cancelled parcel that was re-made is waiting to be re-made again.
+        if (r.how === 'recreate' && r.shipment_id) {
+            await db.query(`UPDATE shipments SET cancel_handled = NULL, cancel_handled_by = NULL, cancel_handled_at = NULL, recreated_as = NULL WHERE id = $1`, [r.shipment_id]);
+        }
+        if (r.ticket_id) await db.query('UPDATE support_tickets SET forward_awb = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND forward_awb = $2', [r.ticket_id, r.awb]);
+        await markRow(r.id, { state: 'unfulfil', error: null });
+    }
+    if (r.how === 'create' && r.shopify_id) {
+        const x = await shipping.shopifyUnfulfil(r.shopify_id, r.awb);
+        if (!x.stillFulfilled) await db.query(`UPDATE orders SET fulfillment_status = NULL, fulfilled_at = NULL WHERE order_number = $1`, [r.order_number]);
+    }
+    await markRow(r.id, { state: 'undone', awb: null, error: null });
+}
+
+/** Undo a prepared batch in the background; it is discarded once every row is undone. */
+async function undo(batchId, actor) {
+    if (running.has(batchId)) throw Object.assign(new Error('Already working on this batch'), { status: 409 });
+    const p = await undoPreview(batchId);
+    if (p.blockers.length) throw Object.assign(new Error(p.blockers.join('. ')), { status: 409 });
+    running.add(batchId);
+    const note = (text, state = 'running') => db.query('UPDATE stock_batches SET prepare_state = $2, prepare_note = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [batchId, state, text]);
+    await note(`Undoing ${p.rows.length} AWBs…`);
+    (async () => {
+        let ok = 0;
+        const failed = [];
+        for (const r of p.rows) {
+            try { await undoRow(r, actor); ok++; }
+            catch (err) {
+                failed.push(r.order_number);
+                console.error(`stock batch ${batchId} undo ${r.order_number}:`, err.message);
+                await db.query('UPDATE stock_batch_rows SET error = $2 WHERE id = $1', [r.id, String(err.message).slice(0, 500)]);
+            }
+            if ((ok + failed.length) % 10 === 0) await note(`Undoing… ${ok + failed.length} of ${p.rows.length}`);
+        }
+        if (failed.length) return note(`${ok} undone, ${failed.length} not: ${failed.slice(0, 8).join(', ')}. Press Undo batch again.`, 'done');
+        await db.query(`UPDATE stock_batches SET status = 'discarded' WHERE id = $1`, [batchId]);
+        return note(`Undone: ${ok} AWBs cancelled, their orders are waiting for stock again`, 'done');
+    })().catch(err => note(`Undo stopped: ${String(err.message).slice(0, 400)}`, 'failed'))
+        .finally(() => running.delete(batchId));
+    return { started: p.rows.length };
 }
 
 /* ───────────────────────────── ready for pickup, tickets, QC ───────────────────────────── */
@@ -1221,7 +1300,7 @@ async function pickSheet(batchId, tiers = null) {
 }
 
 module.exports = {
-    pickSheet,
+    pickSheet, undo, undoPreview,
     ensureSchema, preview, save, setCancelWhy, failReason, failFix, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
     // for tests
     _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },
