@@ -1010,7 +1010,7 @@ async function runPrepare(batchId, rows, actor) {
     if (remakes.length) {
         for (const r of remakes.filter(x => swapped(x.needs))) {
             const rest = (await orderLinesOf(r.order_number)).filter(li => !r.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())).map(lineText);
-            await shipping.saveOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
+            await shipping.patchOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
         }
         try {
             const res = await shipping.recreate(remakes.map(r => r.shipment_id), {}, { actor });
@@ -1023,7 +1023,7 @@ async function runPrepare(batchId, rows, actor) {
     if (creates.length) {
         for (const r of creates.filter(x => swapped(x.needs))) {
             const rest = (await orderLinesOf(r.order_number)).filter(li => !r.needs.some(n => clean(n.product).toLowerCase() === clean(li.title).toLowerCase())).map(lineText);
-            await shipping.saveOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
+            await shipping.patchOverride(r.order_number, { products_desc: descOf(r.needs, rest), note: 'Stock allocation: size changed on the support ticket' }, actor).catch(() => {});
         }
         try {
             const res = await shipping.createMany(creates.map(r => ({ order_number: r.order_number })), { actor });

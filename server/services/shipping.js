@@ -741,6 +741,20 @@ async function saveOverride(orderNumber, fields = {}, actor) {
 }
 
 /**
+ * Change only the given fields of an order's saved details: a new size keeps an address changed
+ * earlier, and the other way round. A field sent blank is cleared; a new address doesn't keep the
+ * old one's city, state or pincode.
+ */
+async function patchOverride(orderNumber, fields = {}, actor) {
+    const had = await overrideFor(orderNumber) || {};
+    const moved = clean(fields.address ?? fields.add);
+    const keep = ['name', 'phone', 'products_desc', ...(moved ? [] : ['address', 'city', 'state', 'pincode'])];
+    const next = { ...fields };
+    for (const k of keep) if (next[k] === undefined && !(k === 'address' && next.add !== undefined)) next[k] = had[k] ?? undefined;
+    return saveOverride(orderNumber, next, actor);
+}
+
+/**
  * A customer asked to change their delivery details (address, phone, size…). Before an AWB the
  * change is kept in the CRM and used when the AWB is made; with an AWB still waiting for pickup it
  * goes to Delhivery; once Delhivery has picked the parcel up it is too late, and this says so.
@@ -752,7 +766,7 @@ async function changeForCustomer(orderNumber, fields = {}, actor) {
         `SELECT * FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
     if (!live) {
-        const saved = await saveOverride(num, fields, actor);
+        const saved = await patchOverride(num, fields, actor);
         return { applied: 'crm', message: saved ? `Saved. ${num} has no AWB yet, so these details are used when it is shipped.` : 'Changes removed.' };
     }
     if (live.bucket !== 'waiting_pickup') {
@@ -1979,7 +1993,7 @@ function start() {
 
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
-    shopifyUnfulfil, estimate, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
+    shopifyUnfulfil, estimate, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, patchOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     moveToUnserviceable, labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };

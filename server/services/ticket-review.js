@@ -58,7 +58,7 @@ How to read the shipments (bucket):
   new piece (exchange) or the refund.
 
 Dates: the "Dispatch dates" announcement in the lessons is the latest word and overrides any older date
-in the comments or previous updates. An order with a Dr Doom Hoodie is dispatched by 8 December.
+in the comments or previous updates.
 If the customer was earlier told a date that is now out of date, include the correct one in your message.
 
 Policy: cancellation refunds 80% before the AWB, 50% after the AWB and before pickup; no cancellation
@@ -67,9 +67,11 @@ the bank in 5 to 7 business days. No full refunds for delays. No calls. Never in
 that isn't in the facts.
 
 You can also make two changes yourself, before Delhivery picks the parcel up, with "do":
-- {"tool":"change_size","product":"<product on the order>","from_size":"S","to_size":"L"} for a Size Change ticket
-- {"tool":"change_address","address":"house, street, area","city":"...","state":"...","pincode":"6 digits","name":"only if it changes","phone":"only if it changes"} for an Address update ticket
-Take the values from the ticket's request and comments only. If the shipment details already show the
+- {"tool":"change_size","product":"<product on the order>","from_size":"S","to_size":"L"} when a ticket asks for another size (or the size first ordered back)
+- {"tool":"change_address","address":"house, street, area","city":"...","state":"...","pincode":"6 digits","name":"only if it changes","phone":"only if it changes"} when a ticket asks for another address
+They work on any ticket with an order. Nothing is changed unless it is in "do": never write that a size or
+address was changed, in the message or the note, when "do" is empty and the shipment details don't show it.
+Take the values from the ticket's request and comments only; from_size is the size that ships now. If the shipment details already show the
 change ("Changed in the shipment details" below), don't do it again: "close" the ticket, because the stock
 allocation, the label and the packers all go by the shipment details, so nothing is left for the team. In
 that case send a short confirmation only if the customer hasn't been told yet (else customer_message null). After a change is done, "close" with
@@ -162,6 +164,13 @@ async function decide(model, facts, lineId) {
     if (!v && json) {
         const pick = (k) => json.match(new RegExp(`"${k}"\\s*:\\s*"([\\s\\S]*?)"\\s*(,\\s*"[a-z_]+"\\s*:|\\})`))?.[1] ?? null;
         v = { decision: pick('decision'), customer_message: pick('customer_message'), team_note: pick('team_note'), action: pick('action') };
+        // A change it asked for must not get lost: run it, or leave the ticket for the team.
+        const asked = json.match(/"do"\s*:\s*(\[[\s\S]*?\])/)?.[1];
+        if (asked && asked.replace(/\s/g, '') !== '[]') {
+            try { v.do = JSON.parse(asked); } catch {
+                Object.assign(v, { decision: 'keep', customer_message: null, team_note: `Couldn't read the change it wanted to make; please do it by hand. ${v.team_note || ''}`.trim() });
+            }
+        }
     }
     if (!v || !['close', 'update', 'keep'].includes(v.decision)) throw new Error(`Unreadable review: ${out.slice(0, 200)}`);
     return v;
@@ -208,8 +217,7 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
             if (decision === 'close' && (NEVER_CLOSE.includes(t.reason) || t.refund_status === 'proposed'
                 || (t.reason === 'Legal complaint' && !delivered))) decision = v.customer_message ? 'update' : 'keep';
             let msg = String(v.customer_message || '').trim();
-            const todoChanges = (Array.isArray(v.do) ? v.do : []).filter(d => ['change_size', 'change_address'].includes(d?.tool)
-                && ['Size Change', 'Address update'].includes(t.reason));
+            const todoChanges = (Array.isArray(v.do) ? v.do : []).filter(d => ['change_size', 'change_address'].includes(d?.tool));
             results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null, do: todoChanges.length ? todoChanges : undefined });
             if (dry) continue;
             // The changes it decided to make, in the shipment details, on the ticket's own order.

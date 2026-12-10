@@ -54,7 +54,7 @@ async function ownOrder(orderNumber, owner) {
 /** The live forward parcel for an order: null (no AWB yet), or its row with `picked` set. */
 async function parcelOf(num) {
     const s = (await db.query(
-        `SELECT id, awb, bucket, status, picked_up_at, consignee_pincode FROM shipments
+        `SELECT id, awb, bucket, status, picked_up_at, consignee_pincode, products_desc FROM shipments
           WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
     if (!s) return null;
@@ -94,6 +94,30 @@ async function ticketFor(num, reason, request, owner, { extra = {}, checkRepeat 
     return { ticket: t, created: true };
 }
 
+/**
+ * The items as they will ship, in the shape of `ordered` ([{ title, variant, quantity }]): the order's
+ * lines with any earlier change to the shipment details. The Shopify order is never edited, so after
+ * one size change it still shows the old size; a second change (or changing back) starts from here.
+ * Falls back to the order when the details can't be matched to it line by line.
+ */
+async function shippingLines(num, ordered, parcel) {
+    const desc = clean(parcel ? parcel.products_desc
+        : (await db.query('SELECT products_desc FROM shipping_overrides WHERE order_number = $1', [num])).rows[0]?.products_desc);
+    if (!desc) return ordered;
+    const parts = desc.split(/,\s*(?=[^,]+ x\d+\s*(?:,|$))/).map(clean).filter(Boolean);
+    if (parts.length !== ordered.length) return ordered;
+    const left = [...parts];
+    const out = ordered.map(l => {
+        const same = descOf([l]).toLowerCase();
+        let i = left.findIndex(p => p.toLowerCase() === same);
+        if (i < 0) i = left.findIndex(p => p.toLowerCase().startsWith(`${l.title.toLowerCase()} `));
+        if (i < 0) return null;
+        const m = left.splice(i, 1)[0].slice(l.title.length).match(/^(?:\s+-\s+(.*?))?\s+x(\d+)$/);
+        return m ? { title: l.title, variant: m[1] ? clean(m[1]) : l.variant, quantity: Number(m[2]) || l.quantity } : null;
+    });
+    return out.some(x => !x) ? ordered : out;
+}
+
 async function note(t, body) {
     await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
         [t.id, String(body).slice(0, 2000)]);
@@ -112,14 +136,15 @@ async function changeSize(input, owner) {
         return { error: `${num} has already been picked up by Delhivery (AWB ${parcel.awb}), so the size can't be changed now. After delivery it is a size exchange (see the exchange lessons).` };
     }
 
-    const ls = lines(order.line_items_json).map(li => ({ title: clean(li.title), variant: variantOf(li), quantity: Number(li.quantity) || 1 }));
+    const ordered = lines(order.line_items_json).map(li => ({ title: clean(li.title), variant: variantOf(li), quantity: Number(li.quantity) || 1 }));
+    const ls = await shippingLines(num, ordered, parcel);
     const words = clean(input.product).toLowerCase();
     const from = input.from_size ? normSize(input.from_size) : null;
     const fits = ls.filter(l => (!from || sameSize(sizeOf(l.variant), from)) && (!words || l.title.toLowerCase().includes(words.split(/\s+/)[0] || '')));
     const line = fits.length === 1 ? fits[0] : fits.find(l => words && l.title.toLowerCase().includes(words));
-    if (!line) return { error: `Couldn't tell which item on ${num} to change. Its items: ${ls.map(l => `${l.title} / ${l.variant}`).join('; ')}. Give the product and its current size.` };
+    if (!line) return { error: `Couldn't tell which item on ${num} to change. What ships now: ${ls.map(l => `${l.title} / ${l.variant}`).join('; ')}. Give the product and its current size.` };
     const old = sizeOf(line.variant);
-    if (sameSize(old, to)) return { error: `${line.title} on ${num} is already ${old}` };
+    if (sameSize(old, to)) return { error: `${line.title} on ${num} is already ${old} in the shipment details, so it ships in ${old}. Nothing to change; tell the customer that.` };
 
     // The new size must be in stock on the website.
     const product = (await shop.searchProducts(line.title, 5)).find(p => clean(p.title).toLowerCase() === line.title.toLowerCase())
@@ -537,13 +562,13 @@ const TOOLS = [
     },
     {
         name: 'change_size',
-        description: 'Change the size of an item on the customer\'s order before Delhivery picks it up. Checks the new size is in stock, changes it in the shipment details, and records it on a Size Change ticket. The Shopify order is not edited, so tell the customer the size is changed in their shipment details. Use this instead of raising a Size Change ticket.',
+        description: 'Change the size of an item on the customer\'s order before Delhivery picks it up. Also use it to change a size again, or back to the size first ordered (the order page still shows the first size; the tool goes by the shipment details). Checks the new size is in stock, changes it in the shipment details, and records it on a Size Change ticket. The Shopify order is not edited, so tell the customer the size is changed in their shipment details. Use this instead of raising a Size Change ticket.',
         input_schema: {
             type: 'object',
             properties: {
                 order_number: { type: 'string' },
                 product: { type: 'string', description: 'The product name as on the order, e.g. Dr Doom Hoodie' },
-                from_size: { type: 'string', description: 'The size on the order now' },
+                from_size: { type: 'string', description: 'The size that ships now (after any earlier change)' },
                 to_size: { type: 'string', description: 'The size they want' },
             },
             required: ['order_number', 'product', 'to_size'],
