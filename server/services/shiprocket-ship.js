@@ -155,6 +155,10 @@ async function ship(picks, actor) {
     const list = listed([...byOrder.keys()]);
     const s = await shipping.getSettings();
     const pickup = await pickupOf(s);
+    // Nothing is made unless the wallet covers the whole lot.
+    const need = money((picks || []).reduce((t, p) => t + (byOrder.has(String(p?.order)) ? Number(p.rate) || 0 : 0), 0));
+    const have = await wallet();
+    if (have < need || have <= 0) throw fail(`Shiprocket wallet has ₹${have.toFixed(2)}, these AWBs need about ₹${need.toFixed(2)}. Recharge at least ₹${Math.ceil(Math.max(need - have, 1))} in Shiprocket, then try again.`, 402);
     const done = [], failed = [];
     for (const num of list) {
         if (busy.has(num)) { failed.push({ order: num, error: 'being shipped already' }); continue; }

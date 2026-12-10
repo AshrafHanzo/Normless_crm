@@ -100,7 +100,7 @@ export default function Unserviceable({ canManage, changed, open, rev, counts })
   const shipCost = toShip.reduce((t, o) => t + (o.couriers.find(c => c.id === quoted.choice[o.order])?.rate || 0), 0)
   const doShip = async () => {
     setBusy('ship')
-    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-ship', { method: 'POST', body: JSON.stringify({ picks: toShip.map(o => ({ order: o.order, courier_id: quoted.choice[o.order] })) }) })
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-ship', { method: 'POST', body: JSON.stringify({ picks: toShip.map(o => ({ order: o.order, courier_id: quoted.choice[o.order], rate: o.couriers.find(c => c.id === quoted.choice[o.order])?.rate || 0 })) }) })
     setBusy(null)
     if (!r || r.error) return toast.error(r?.error || 'Could not ship. Press “Sync from Shiprocket” before trying again.')
     setQuoted(null); setResult(r); setSel(new Set()); changed()
@@ -258,12 +258,13 @@ export default function Unserviceable({ canManage, changed, open, rev, counts })
           </div>
           <p style={{ fontSize: 14 }}>
             Shiprocket wallet ₹{quoted.wallet.toFixed(2)} · these AWBs about ₹{shipCost.toFixed(2)}
-            {shipCost > quoted.wallet && <span style={{ color: 'var(--danger)' }}> · not enough in the wallet, recharge first</span>}
+            {shipCost > quoted.wallet && <strong style={{ color: 'var(--danger)' }}> · recharge at least ₹{Math.ceil(shipCost - quoted.wallet)} in Shiprocket, then press Check again</strong>}
           </p>
           <div style={{ display: 'flex', gap: 8 }}>
             <button className="btn btn-primary btn-sm" disabled={busy === 'ship' || !toShip.length || shipCost > quoted.wallet} onClick={doShip}>
               {busy === 'ship' ? 'Making AWBs…' : `Make ${plural(toShip.length, 'AWB')} and book pickup · ₹${shipCost.toFixed(2)}`}
             </button>
+            {shipCost > quoted.wallet && <button className="btn btn-secondary btn-sm" disabled={busy === 'rates'} onClick={getRates}>{busy === 'rates' ? 'Checking…' : 'Check again'}</button>}
             <button className="btn btn-secondary btn-sm" disabled={busy === 'ship'} onClick={() => setQuoted(null)}>Back</button>
           </div>
         </div>
