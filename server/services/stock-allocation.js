@@ -307,7 +307,7 @@ async function ticketStory(t) {
  * chasing, everyone wanting it before the film) keep their place by date. Cached on the ticket
  * until something new is said; the team can say it isn't urgent. Unreadable = not urgent.
  */
-const URGENT_REASONS = { legal: 'threatens a complaint or chargeback', own_date: 'needs it for their own date', our_mistake: 'replacing our mistake' };
+const URGENT_REASONS = { legal: 'threatens a complaint or chargeback', own_date: 'needs it for their own date', our_mistake: 'replacing our mistake', promised: 'the team promised priority or a date' };
 
 async function urgency(t) {
     if (t.urgent_key === 'team') return { urgent: !!t.urgent, note: t.urgent_note, team: true };
