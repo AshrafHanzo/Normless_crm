@@ -1580,7 +1580,8 @@ async function noteUnserviceable(jobId, errors, actor) {
 const UNSERVICEABLE_OPEN = `u.resolved_at IS NULL
     AND NOT EXISTS (SELECT 1 FROM shipments n WHERE n.order_number = u.order_number AND COALESCE(n.direction, 'forward') = 'forward'
                      AND n.created_at > u.last_at AND n.bucket <> 'cancelled')
-    AND NOT EXISTS (SELECT 1 FROM orders o2 WHERE o2.order_number = u.order_number AND o2.cancelled_at IS NOT NULL)`;
+    AND NOT EXISTS (SELECT 1 FROM orders o2 WHERE o2.order_number = u.order_number AND o2.cancelled_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM shiprocket_orders so WHERE so.order_number = u.order_number AND so.state = 'shipped')`;
 
 async function unserviceableList({ done = false } = {}) {
     // Sorted by a new AWB: say so, so the "done" view shows how each one ended.
@@ -1589,6 +1590,10 @@ async function unserviceableList({ done = false } = {}) {
                        AND COALESCE(n.direction, 'forward') = 'forward' AND n.created_at > u.last_at AND n.bucket <> 'cancelled'`);
     await db.query(`UPDATE shipping_unserviceable u SET resolved_at = CURRENT_TIMESTAMP, resolution = 'Order cancelled in Shopify'
                       FROM orders o WHERE u.resolved_at IS NULL AND o.order_number = u.order_number AND o.cancelled_at IS NOT NULL`);
+    // Shipped through Shiprocket, even if a later Delhivery try put it back on the list.
+    await db.query(`UPDATE shipping_unserviceable u SET resolved_at = CURRENT_TIMESTAMP,
+                           resolution = CONCAT_WS(' · ', 'Shiprocket', NULLIF(so.courier, ''), 'AWB ' || NULLIF(so.awb, ''), LOWER(so.status))
+                      FROM shiprocket_orders so WHERE u.resolved_at IS NULL AND so.order_number = u.order_number AND so.state = 'shipped'`);
     const rows = (await db.query(
         `SELECT u.*, s.awb AS old_awb, s.bucket AS old_bucket, s.cancel_handled,
                 COALESCE(ov.name, s.consignee_name, o.ship_name, NULLIF(TRIM(CONCAT(c.first_name, ' ', c.last_name)), '')) AS name,
