@@ -256,6 +256,8 @@ async function ensureShippingSchema() {
                 awb TEXT,
                 seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
+            -- Shiprocket's shipment id: what its label call takes.
+            ALTER TABLE shiprocket_orders ADD COLUMN IF NOT EXISTS shipment_id BIGINT;
             -- Cancelled and refunded from this list: running (claimed, so it can't be done twice) · done.
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_state TEXT;
             ALTER TABLE shipping_unserviceable ADD COLUMN IF NOT EXISTS cancel_refund_amount NUMERIC(12,2);

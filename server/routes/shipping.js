@@ -757,6 +757,25 @@ router.post('/unserviceable/shiprocket-import', manage, srUpload.single('file'),
     } catch (err) { fail(res, err, 'read the Shiprocket export'); }
 });
 
+/** Shiprocket by API: quote (reads only), ship (spends wallet money), labels, and sync of where orders stand. */
+const srShip = () => require('../services/shiprocket-ship');
+router.post('/unserviceable/shiprocket-quote', manage, async (req, res) => {
+    try { res.json(await srShip().quote(req.body?.orders)); }
+    catch (err) { fail(res, err, 'get Shiprocket rates'); }
+});
+router.post('/unserviceable/shiprocket-ship', manage, async (req, res) => {
+    try { res.json(await srShip().ship(Array.isArray(req.body?.picks) ? req.body.picks : [], me(req))); }
+    catch (err) { fail(res, err, 'ship with Shiprocket'); }
+});
+router.post('/unserviceable/shiprocket-label', manage, async (req, res) => {
+    try { res.json(await srShip().labels(req.body?.orders)); }
+    catch (err) { fail(res, err, 'make the Shiprocket label'); }
+});
+router.post('/unserviceable/shiprocket-sync', manage, async (req, res) => {
+    try { res.json(await srShip().sync(me(req))); }
+    catch (err) { fail(res, err, 'sync from Shiprocket'); }
+});
+
 /** Cancel and refund an order no courier can deliver: what it would do, then do it, or tell the customer again. */
 router.get('/unserviceable/:num/cancel-preview', manage, async (req, res) => {
     try { res.json(await require('../services/unserviceable-cancel').preview(req.params.num)); }

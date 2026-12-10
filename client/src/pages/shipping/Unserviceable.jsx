@@ -23,6 +23,8 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
   const [srState, setSrState] = useState('any')   // any · none (not in Shiprocket) · new (fetched, not shipped) · self (fulfilled outside)
   const fileRef = useRef(null)
   const [cancelling, setCancelling] = useState(null)   // { order, p } — the cancel-and-refund confirmation open on a card
+  const [quoted, setQuoted] = useState(null)   // Shiprocket rates waiting for "ship": { orders, wallet, choice }
+  const [result, setResult] = useState(null)   // what the last Shiprocket ship made
 
   useEffect(() => {
     setRows(null)
@@ -76,6 +78,41 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
     if (r.skipped?.length) toast.info(`${r.skipped.length} left out: ${r.skipped.slice(0, 3).map(x => `${x.order_number} (${x.why})`).join(', ')}${r.skipped.length > 3 ? '…' : ''}`)
     if (r.count) toast.success(`${plural(r.count, 'order')} in the Shiprocket sheet. Upload it on Shiprocket → Orders → Bulk Orders.`)
     setSel(new Set()); changed()
+  }
+  // Shiprocket by API: rates first (nothing is made), then the AWBs on a second press.
+  const getRates = async () => {
+    const list = (picked.length ? picked : shown).map(u => u.order_number)
+    if (!list.length) return
+    if (list.length > 50) return toast.error('Tick at most 50 orders at a time')
+    setBusy('rates'); setResult(null)
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-quote', { method: 'POST', body: JSON.stringify({ orders: list }) })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not get the rates')
+    setQuoted({ ...r, choice: Object.fromEntries(r.orders.filter(o => o.couriers).map(o => [o.order, o.couriers[0].id])) })
+  }
+  const toShip = (quoted?.orders || []).filter(o => o.couriers && quoted.choice[o.order])
+  const shipCost = toShip.reduce((t, o) => t + (o.couriers.find(c => c.id === quoted.choice[o.order])?.rate || 0), 0)
+  const doShip = async () => {
+    setBusy('ship')
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-ship', { method: 'POST', body: JSON.stringify({ picks: toShip.map(o => ({ order: o.order, courier_id: quoted.choice[o.order] })) }) })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not ship. Press “Sync from Shiprocket” before trying again.')
+    setQuoted(null); setResult(r); setSel(new Set()); changed()
+  }
+  const printLabels = async (orders) => {
+    setBusy('label')
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-label', { method: 'POST', body: JSON.stringify({ orders }) })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not make the label')
+    window.open(r.url, '_blank', 'noopener')
+  }
+  const syncShiprocket = async () => {
+    setBusy('sync')
+    const r = await apiFetch('/api/shipping/unserviceable/shiprocket-sync', { method: 'POST' })
+    setBusy(null)
+    if (!r || r.error) return toast.error(r?.error || 'Could not sync')
+    toast.success(`${r.in_shiprocket} orders shipped through Shiprocket are out of Pending AWB · ${r.shipped} of them were on this list · ${r.new} fetched, not shipped`)
+    changed()
   }
   // Cancel and refund: look first (what is paid, what stops it), then do it on a second press.
   const startCancel = async (u) => {
@@ -131,8 +168,8 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
   return (
     <>
       <p style={{ color: 'var(--text-secondary)', marginTop: 0, maxWidth: 820, fontSize: 14 }}>
-        Delhivery doesn't deliver to these pincodes, so no AWB could be made. Send them with Shiprocket (tick them and download its sheet, then upload it on Shiprocket → Orders → Bulk Orders) or another courier,
-        and note it here, or check again — Delhivery adds pincodes now and then, and once it serves one you can re-create the shipment.
+        Delhivery doesn't deliver to these pincodes, so no AWB could be made. Tick them and press Ship with Shiprocket (you see the rates before anything is made), or use another courier
+        and note it here. Or check again — Delhivery adds pincodes now and then, and once it serves one you can re-create the shipment.
       </p>
       {canManage && (
         <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12 }} onClick={async () => {
@@ -144,6 +181,9 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
       {canManage && (
         <>
           <input ref={fileRef} type="file" accept=".csv,text/csv" hidden onChange={e => importExport(e.target.files?.[0])} />
+          <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12, marginLeft: 8 }} disabled={busy === 'sync'} onClick={syncShiprocket}>
+            {busy === 'sync' ? 'Syncing…' : 'Sync from Shiprocket'}
+          </button>
           <button className="btn btn-secondary btn-sm" style={{ marginBottom: 12, marginLeft: 8 }} disabled={busy === 'import'} onClick={() => fileRef.current?.click()}>
             {busy === 'import' ? 'Reading…' : 'Import Shiprocket export'}
           </button>
@@ -178,12 +218,62 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
                 <input type="checkbox" checked={allShown} onChange={() => setSel(allShown ? new Set() : new Set(shown.map(u => u.order_number)))} />
                 {picked.length ? `${picked.length} ticked` : `Select all ${shown.length}`}
               </label>
-              <button className="btn btn-primary btn-sm" disabled={busy === 'shiprocket' || !shown.length} onClick={toShiprocket}>
+              <button className="btn btn-primary btn-sm" disabled={busy === 'rates' || busy === 'ship' || !shown.length} onClick={getRates}>
+                {busy === 'rates' ? 'Getting rates…' : `Ship with Shiprocket (${picked.length || shown.length})`}
+              </button>
+              <button className="btn btn-secondary btn-sm" disabled={busy === 'shiprocket' || !shown.length} onClick={toShiprocket}>
                 {busy === 'shiprocket' ? 'Working…' : `Download for Shiprocket (${picked.length || shown.length})`}
               </button>
               <button className="btn btn-secondary btn-sm" disabled={busy === 'shiprocket' || !picked.length} onClick={markSent}>Mark ticked as sent with Shiprocket</button>
             </>
           )}
+        </div>
+      )}
+
+      {quoted && (
+        <div className="data-table-wrapper" style={{ marginBottom: 14, padding: 14 }}>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead><tr><th>Order</th><th>Pincode</th><th>Collect</th><th>Courier</th></tr></thead>
+              <tbody>
+                {quoted.orders.map(o => (
+                  <tr key={o.order}>
+                    <td>{o.order}</td><td>{o.pin || '—'}</td><td>{o.couriers ? (o.cod ? `COD ${money(o.amount)}` : 'Prepaid') : '—'}</td>
+                    <td>{o.couriers ? (
+                      <select aria-label={`Courier for ${o.order}`} value={quoted.choice[o.order] || ''} onChange={e => setQuoted(q => ({ ...q, choice: { ...q.choice, [o.order]: Number(e.target.value) } }))}>
+                        <option value="">Don't ship</option>
+                        {o.couriers.map(c => <option key={c.id} value={c.id}>{c.name} · ₹{c.rate}{c.etd ? ` · by ${c.etd}` : ''}</option>)}
+                      </select>
+                    ) : <span style={{ color: 'var(--danger)' }}>{o.error}</span>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p style={{ fontSize: 14 }}>
+            Shiprocket wallet ₹{quoted.wallet.toFixed(2)} · these AWBs about ₹{shipCost.toFixed(2)}
+            {shipCost > quoted.wallet && <span style={{ color: 'var(--danger)' }}> · not enough in the wallet, recharge first</span>}
+          </p>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn btn-primary btn-sm" disabled={busy === 'ship' || !toShip.length || shipCost > quoted.wallet} onClick={doShip}>
+              {busy === 'ship' ? 'Making AWBs…' : `Make ${plural(toShip.length, 'AWB')} and book pickup · ₹${shipCost.toFixed(2)}`}
+            </button>
+            <button className="btn btn-secondary btn-sm" disabled={busy === 'ship'} onClick={() => setQuoted(null)}>Back</button>
+          </div>
+        </div>
+      )}
+
+      {result && (
+        <div className="data-table-wrapper" style={{ marginBottom: 14, padding: 14, fontSize: 14 }}>
+          <strong>{plural(result.done.length, 'AWB')} made{result.failed.length ? `, ${result.failed.length} not shipped` : ''}</strong>
+          {result.done.map(d => <div key={d.order}>{d.order} · {d.courier} · {d.awb}{d.warning && <span style={{ color: 'var(--warning)' }}> · {d.warning}</span>}</div>)}
+          {result.failed.map(f => <div key={f.order} style={{ color: 'var(--danger)' }}>{f.order}: {f.error}</div>)}
+          <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+            {result.label_url
+              ? <a className="btn btn-primary btn-sm" href={result.label_url} target="_blank" rel="noreferrer">Open labels</a>
+              : result.done.length > 0 && <button className="btn btn-primary btn-sm" disabled={busy === 'label'} onClick={() => printLabels(result.done.map(d => d.order))}>Make labels</button>}
+            <button className="btn btn-secondary btn-sm" onClick={() => setResult(null)}>Close</button>
+          </div>
         </div>
       )}
 
@@ -232,6 +322,9 @@ export default function Unserviceable({ canManage, changed, open, rev }) {
               <span className="ship-section-title">{view === 'open' ? 'Delhivery said' : 'Sorted'}</span>
               <span>{view === 'open' ? u.error : u.resolution}</span>
               {view === 'done' && <span className="packed-sub" style={{ margin: 0 }}>{dayTime(u.resolved_at)}{u.resolved_by ? ` · ${u.resolved_by.split('@')[0]}` : ''}</span>}
+              {canManage && view === 'done' && u.sr_state === 'shipped' && (
+                <div><button className="mini-btn" disabled={busy === 'label'} onClick={() => printLabels([u.order_number])}>Shiprocket label</button></div>
+              )}
               {view === 'done' && u.cancel_state === 'done' && (
                 <span className="packed-sub" style={{ margin: 0 }}>
                   {u.cancel_refund_id ? `Refund ${u.cancel_refund_id}` : 'No refund needed'}

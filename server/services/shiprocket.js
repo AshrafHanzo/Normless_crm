@@ -158,20 +158,34 @@ async function importExport(text, actor) {
     const col = (name) => head.indexOf(name);
     const [cId, cStatus, cCourier, cAwb] = ['order id', 'status', 'courier company', 'awb code'].map(col);
     if (cId < 0 || cStatus < 0) throw Object.assign(new Error('That doesn\u2019t look like Shiprocket\u2019s orders export (no "Order ID" and "Status" columns). Export All orders from Shiprocket → Orders.'), { status: 400 });
+    return applyStates(rows.slice(1).map(r => ({ id: r[cId], status: r[cStatus], courier: r[cCourier], awb: r[cAwb] })), actor);
+}
+
+/** Shiprocket's status words (CSV export or API) → new · self · canceled · shipped. */
+function stateOf(status) {
+    const raw = String(status || '').trim().toUpperCase();
+    if (raw === 'NEW' || raw === 'NEW ORDER' || raw === 'INVOICED') return 'new';
+    if (raw.startsWith('CANCEL')) return 'canceled';
+    if (raw === 'SELF FULFILED' || raw === 'SELF FULFILLED') return 'self';
+    return 'shipped';
+}
+
+/** Note where each order stands in Shiprocket: entries are { id, status, courier, awb, shipmentId }. */
+async function applyStates(entries, actor) {
     const s = await shipping.getSettings();
     const prefix = String(s.shiprocket_order_prefix ?? 'SR');
     const rank = { shipped: 4, self: 3, new: 2, canceled: 1 };
     const best = new Map();
-    for (const r of rows.slice(1)) {
-        const raw = String(r[cStatus] || '').trim().toUpperCase();
+    for (const e of entries) {
+        const raw = String(e.status || '').trim().toUpperCase();
         if (!raw) continue;
-        const state = raw === 'NEW ORDER' ? 'new' : raw === 'CANCELED' || raw === 'CANCELLED' ? 'canceled' : raw === 'SELF FULFILED' || raw === 'SELF FULFILLED' ? 'self' : 'shipped';
-        const id = String(r[cId] || '').replace(/[^A-Za-z0-9]/g, '');
+        const state = stateOf(raw);
+        const id = String(e.id || '').replace(/[^A-Za-z0-9]/g, '');
         const key = prefix && id.startsWith(prefix) && id.length > prefix.length ? id.slice(prefix.length) : id;
         const cur = best.get(key);
         if (cur && rank[cur.state] >= rank[state]) continue;
-        const awb = clean(r[cAwb]);
-        best.set(key, { state, status: raw, courier: /^(other|n\/a)$/i.test(clean(r[cCourier])) ? '' : clean(r[cCourier]), awb: /^n\/a$/i.test(awb) ? '' : awb });
+        const awb = clean(e.awb);
+        best.set(key, { state, status: raw, courier: /^(other|n\/a)$/i.test(clean(e.courier)) ? '' : clean(e.courier), awb: /^n\/a$/i.test(awb) ? '' : awb, shipmentId: Number(e.shipmentId) || null });
     }
     // Every order the export shows as shipped, whether or not it is on the list: out of Pending AWB.
     // An order the export now shows as not shipped (cancelled there, say) comes back.
@@ -180,9 +194,10 @@ async function importExport(text, actor) {
         if (!/^\d+$/.test(key)) continue;
         const num = `#${key}`;
         if (f.state === 'shipped') {
-            await db.query(`INSERT INTO shiprocket_orders (order_number, state, status, courier, awb, seen_at) VALUES ($1,'shipped',$2,$3,$4,CURRENT_TIMESTAMP)
-                            ON CONFLICT (order_number) DO UPDATE SET status = EXCLUDED.status, courier = EXCLUDED.courier, awb = EXCLUDED.awb, seen_at = CURRENT_TIMESTAMP`,
-                [num, f.status, f.courier || null, f.awb || null]);
+            await db.query(`INSERT INTO shiprocket_orders (order_number, state, status, courier, awb, shipment_id, seen_at) VALUES ($1,'shipped',$2,$3,$4,$5,CURRENT_TIMESTAMP)
+                            ON CONFLICT (order_number) DO UPDATE SET status = EXCLUDED.status, courier = EXCLUDED.courier, awb = EXCLUDED.awb,
+                                shipment_id = COALESCE(EXCLUDED.shipment_id, shiprocket_orders.shipment_id), seen_at = CURRENT_TIMESTAMP`,
+                [num, f.status, f.courier || null, f.awb || null, f.shipmentId]);
             stored++;
         } else {
             await db.query('DELETE FROM shiprocket_orders WHERE order_number = $1', [num]);
@@ -204,4 +219,4 @@ async function importExport(text, actor) {
     return tally;
 }
 
-module.exports = { build, sheetFor, importExport, describe };
+module.exports = { build, sheetFor, importExport, applyStates, stateOf, describe };
