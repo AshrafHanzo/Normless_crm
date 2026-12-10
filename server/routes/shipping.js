@@ -789,6 +789,14 @@ router.get('/shiprocket-pick-list.pdf', async (req, res) => {
 });
 
 
+router.get('/unserviceable', async (req, res) => {
+    try { res.json({ orders: await shipping.unserviceableList({ done: req.query.done === '1' }) }); }
+    catch (err) { fail(res, err, 'load non-serviceable orders'); }
+});
+router.post('/unserviceable/:num/resolve', manage, async (req, res) => {
+    try { res.json({ ok: await shipping.resolveUnserviceable(req.params.num, req.body?.note, me(req)) }); }
+    catch (err) { fail(res, err, 'update the order'); }
+});
 /** POST /unserviceable/check-pending — ask Delhivery about every Pending AWB pincode now (follow it on Jobs). */
 router.post('/unserviceable/check-pending', manage, async (req, res) => {
     shipping.checkPendingPincodes({ by: me(req) }).catch(err => console.error('pincode check:', err.message));
