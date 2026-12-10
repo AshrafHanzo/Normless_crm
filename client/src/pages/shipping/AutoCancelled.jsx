@@ -4,7 +4,7 @@ import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
 import DetailsForm from './DetailsForm'
 import ShipmentFilterBar from './ShipmentFilterBar'
-import { day, dayTime, money, plural, openLabels, parcelRef } from './common'
+import { day, dayTime, money, plural, openLabels, parcelRef, confirmWallet } from './common'
 
 /**
  * Shipments Delhivery cancelled because they weren't picked up in time. The parcel is still on
@@ -46,7 +46,7 @@ export default function AutoCancelled({ canManage, settings, changed, open, go, 
   const all = rows.length > 0 && ids.length === rows.length
 
   const recreate = async () => {
-    if (!await toast.confirm({ title: `Re-create ${plural(ids.length, 'shipment')}?`, message: 'Each gets a new AWB from Delhivery, charged to the wallet. Print the new labels and swap them for the old ones.' })) return
+    if (!await confirmWallet(apiFetch, toast, { shipments: ids }, 'Each gets a new AWB: print the new labels and swap them for the old ones.')) return
     setBusy(true)
     const r = await apiFetch('/api/shipping/recreate', { method: 'POST', body: JSON.stringify({ ids, box: box || undefined }) })
     setBusy(false)

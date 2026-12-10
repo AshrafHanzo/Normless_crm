@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { money, plural, openLabels } from './common'
+import { money, plural, openLabels, confirmWallet } from './common'
 import DetailsForm from './DetailsForm'
 
 /**
@@ -65,6 +65,7 @@ export default function ShipDrawer({ orders, settings, onClose, onDone, editFirs
 
   const submit = async () => {
     setBusy(true)
+    if (!await confirmWallet(apiFetch, toast, { orders: orders.map(o => o.order_number), weight_g: Number(weight) || undefined })) return setBusy(false)
     const items = orders.map(o => ({
       order_number: o.order_number, box: box || undefined, weight_g: weight === '' ? undefined : Number(weight) || undefined, ...dimsOut, shipping_mode: mode || undefined,
       ...(single && payment ? { payment_mode: payment } : {}),

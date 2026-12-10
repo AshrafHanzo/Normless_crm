@@ -114,3 +114,21 @@ export async function openLabels(apiFetch, toast, which) {
   setTimeout(() => URL.revokeObjectURL(url), 120000)
   return true
 }
+
+/**
+ * Before any Delhivery AWB is made: show what the wallet needs and go on only when the team says the
+ * balance covers it. Delhivery's API can't tell us the balance, so a person checks it.
+ * `what` = { orders } | { shipments } | { parcels }.
+ */
+export async function confirmWallet(apiFetch, toast, what, note = '') {
+  const r = await apiFetch('/api/shipping/estimate', { method: 'POST', body: JSON.stringify(what) })
+  const rupees = (n) => `₹${Number(n).toLocaleString('en-IN')}`
+  const need = r && !r.error && r.known
+    ? `Delhivery wallet needs about ${rupees(r.total)} for ${plural(r.count, 'parcel')}${r.unknown ? ` (${r.unknown} priced at the average)` : ''}.`
+    : `The charge couldn't be estimated${r?.error ? `: ${r.error}` : ''}.`
+  return toast.confirm({
+    title: r && !r.error && r.known ? `Recharge check: about ${rupees(r.total)}` : 'Recharge check',
+    message: `${need} Check the balance on Delhivery (Finances → Wallet). If it is short, press Cancel, recharge, then manifest again.${note ? ` ${note}` : ''}`,
+    confirmLabel: 'Balance is enough, manifest',
+  })
+}

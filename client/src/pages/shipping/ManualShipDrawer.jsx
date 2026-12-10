@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { openLabels } from './common'
+import { openLabels, confirmWallet } from './common'
 
 const pinOf = (text) => (String(text || '').match(/\b[1-9]\d{5}\b/) || [])[0] || ''
 
@@ -58,6 +58,7 @@ export default function ManualShipDrawer({ prefill = {}, onClose, onDone }) {
 
   const submit = async () => {
     setBusy(true)
+    if (!await confirmWallet(apiFetch, toast, { parcels: [{ pin: f.pincode, weight_g: Number(f.weight_g) || undefined, cod: f.payment_mode === 'COD' ? Number(f.cod_amount) : 0 }] })) return setBusy(false)
     const r = await apiFetch('/api/shipping/manual', { method: 'POST', body: JSON.stringify({ ...f, source_ref: prefill.source_ref }) })
     setBusy(false)
     if (!r || r.error) return toast.error(r?.error || 'Delhivery refused the shipment')

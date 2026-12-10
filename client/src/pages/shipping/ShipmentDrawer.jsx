@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels, shipLabel, parcelRef, otherOrder } from './common'
+import { BUCKET_BADGE, BUCKET_LABEL, dayTime, money, statusText, trackingUrl, openLabels, shipLabel, parcelRef, otherOrder, confirmWallet } from './common'
 
 /** One shipment: where it is, every scan, and what can still be done to it. */
 export default function ShipmentDrawer({ id, canManage, settings, onClose, onChanged, onRecreate }) {
@@ -70,6 +70,7 @@ export default function ShipmentDrawer({ id, canManage, settings, onClose, onCha
         message: `Delhivery can't change the items or number of pieces on AWB ${s.awb}. It is cancelled and a new AWB is made with ${editing.products_desc} (${editing.pieces} piece${Number(editing.pieces) === 1 ? '' : 's'}). Shopify gets the new tracking, the customer is sent it, and the new label opens to print.`,
         confirmLabel: 'Cancel & make new AWB', danger: true,
       }))) return
+      if (!await confirmWallet(apiFetch, toast, { shipments: [s.id] })) return
       const r = await apiFetch(`/api/shipping/shipments/${s.id}/remake`, { method: 'POST', body: JSON.stringify({ products_desc: editing.products_desc, quantity: Number(editing.pieces) || undefined, name: changed.name, phone: changed.phone, add: changed.add }) })
       if (!r || r.error) return toast.error(r?.error || 'Could not make the new AWB')
       toast.success(`New AWB ${r.awb} made (replaces ${r.old_awb}). Swap the label on the parcel.`)

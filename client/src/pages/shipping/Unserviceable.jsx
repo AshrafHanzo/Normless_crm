@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
-import { dayTime, money, plural } from './common'
+import { dayTime, money, plural, confirmWallet } from './common'
 
 /**
  * Orders Delhivery won't deliver to: it answered "<pincode> is non serviceable pincode" when
@@ -46,6 +46,7 @@ export default function Unserviceable({ canManage, changed, open, rev, counts })
     setChecks(c => ({ ...c, [u.order_number]: r }))
   }
   const recreate = async (u) => {
+    if (!await confirmWallet(apiFetch, toast, { shipments: [u.shipment_id] })) return
     setBusy(u.order_number)
     const r = await apiFetch('/api/shipping/recreate', { method: 'POST', body: JSON.stringify({ ids: [u.shipment_id] }) })
     setBusy(null)

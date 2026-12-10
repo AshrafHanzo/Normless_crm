@@ -620,6 +620,12 @@ router.post('/quote', async (req, res) => {
 
 /* ── actions ── */
 
+/** What these AWBs will cost, to compare with the Delhivery wallet before making them. Reads only. */
+router.post('/estimate', manage, async (req, res) => {
+    try { res.json(await shipping.estimate(req.body || {})); }
+    catch (err) { fail(res, err, 'estimate the charges'); }
+});
+
 router.post('/create', manage, async (req, res) => {
     try {
         const items = (Array.isArray(req.body?.items) ? req.body.items : []).filter(x => x?.order_number).slice(0, 200);

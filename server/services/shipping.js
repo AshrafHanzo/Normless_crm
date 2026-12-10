@@ -1032,6 +1032,60 @@ async function quote(orderNumber, choice = {}) {
     return out;
 }
 
+/**
+ * What making these AWBs will take from the Delhivery wallet, by Delhivery's own rate call. The API
+ * has no wallet balance, so the team checks it on Delhivery against this figure. Uses the CRM's
+ * copy of the orders. `orders` = order numbers, `shipments` = parcel ids being re-made,
+ * `parcels` = [{ pin, weight_g, cod }] for manual ones.
+ */
+async function estimate({ orders = [], shipments = [], parcels = [], weight_g } = {}) {
+    const s = await getSettings();
+    if (!/^\d{6}$/.test(String(s.origin_pincode || ''))) throw Object.assign(new Error('Set the origin pincode in Shipping settings to estimate charges'), { status: 400 });
+    const jobs = parcels.slice(0, 50).map(p => ({ pin: clean(p.pin), grams: Number(p.weight_g) || s.default_item_g, mode: 'Surface', cod: Number(p.cod) || 0 }));
+
+    if (shipments.length) {
+        const rows = (await db.query('SELECT consignee_pincode, weight_g, payment_mode, cod_amount, shipping_mode FROM shipments WHERE id = ANY($1)', [shipments.slice(0, 500)])).rows;
+        for (const r of rows) jobs.push({ pin: r.consignee_pincode, grams: Number(r.weight_g) || s.default_item_g, mode: r.shipping_mode, cod: r.payment_mode === 'COD' ? Number(r.cod_amount) || 0 : 0 });
+    }
+
+    const nums = [...new Set(orders.map(clean).filter(Boolean))].slice(0, 500);
+    if (nums.length) {
+        const rows = (await db.query(
+            `SELECT o.order_number, o.ship_pincode, o.financial_status, o.total_price, o.line_items_json, ov.pincode,
+                    (SELECT x.consignee_pincode FROM shipments x WHERE x.order_number = o.order_number ORDER BY x.id DESC LIMIT 1) AS old_pin
+               FROM orders o LEFT JOIN shipping_overrides ov ON ov.order_number = o.order_number WHERE o.order_number = ANY($1)`, [nums])).rows;
+        const modes = await modesForOrders(rows);
+        for (const o of rows) {
+            let li = [];
+            try { li = JSON.parse(o.line_items_json || '[]') || []; } catch { li = []; }
+            const lines = li.filter(x => Number(x.quantity) > 0).map(x => ({ product_id: x.shopify_product_id ? String(x.shopify_product_id) : null, title: x.title, qty: Number(x.quantity) || 1, grams: 0 }));
+            const pack = await packFor({ lines }, s);
+            const cod = String(o.financial_status || '').toLowerCase() === 'pending' ? Number(o.total_price) || 0 : 0;
+            jobs.push({ pin: clean(o.pincode || o.ship_pincode || o.old_pin), grams: Number(weight_g) || pack.weight_g, mode: modes.get(o.order_number)?.mode, cod });
+        }
+    }
+
+    // Many parcels share a pincode and weight: ask once for each.
+    const asked = new Map();
+    const rate = (j) => {
+        const key = [j.pin, j.grams, j.mode, j.cod ? 1 : 0].join('|');
+        if (!asked.has(key)) {
+            asked.set(key, !/^\d{6}$/.test(j.pin || '') ? Promise.resolve(null)
+                : dlv.charges({ originPin: s.origin_pincode, destPin: j.pin, grams: Math.round(j.grams), mode: j.mode === 'Express' ? 'E' : 'S', paymentType: j.cod ? 'COD' : 'Pre-paid', cod: j.cod }).catch(() => null));
+        }
+        return asked.get(key);
+    };
+    let total = 0, known = 0;
+    for (let i = 0; i < jobs.length; i += 5) {
+        for (const c of await Promise.all(jobs.slice(i, i + 5).map(rate))) if (c?.total) { total += c.total; known++; }
+    }
+    // Parcels it couldn't price count as the average of the others.
+    const count = Math.max(jobs.length, nums.length + shipments.length + parcels.length);
+    const unknown = count - known;
+    if (known && unknown) total += (total / known) * unknown;
+    return { count, known, unknown, total: Math.ceil(total) };
+}
+
 /** Why an order on hold can't ship, and who can release it. */
 function holdText(o) {
     if (o.held_by || o.hold_reason) {
@@ -1925,7 +1979,7 @@ function start() {
 
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
-    shopifyUnfulfil, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
+    shopifyUnfulfil, estimate, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     moveToUnserviceable, labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };

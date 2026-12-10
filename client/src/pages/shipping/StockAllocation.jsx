@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { useApi } from '../../App'
 import { useToast } from '../../components/Toast'
 import Icon from '../../components/Icon'
-import { day, plural, openLabels, statusText } from './common'
+import { day, plural, openLabels, statusText, confirmWallet } from './common'
 import PickListExport from '../../components/PickListExport'
 
 const istToday = () => new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10)
@@ -367,7 +367,13 @@ function Batch({ id, canManage, changed, open, onBack }) {
       count('support') && `${plural(count('support'), 'support re-send')} (<order>S)`,
       count('label') && `${plural(count('label'), 'waiting label')} kept${todo.some(r => r.how === 'label' && r.needs.some(n => n.from_size)) ? ' (sizes changed with Delhivery)' : ''}`,
     ].filter(Boolean)
-    if (!await toast.confirm({ title: `Prepare ${plural(todoSel.length, 'parcel')}?`, message: `${parts.join(', ')}. New AWBs are charged to the Delhivery wallet. Each order is checked with Delhivery first so none gets a second AWB.` })) return
+    // Waiting labels are already paid for; everything else makes an AWB.
+    const making = todoSel.filter(r => r.how !== 'label').map(r => r.order_number)
+    setBusy('prepare')
+    const go = making.length
+      ? await confirmWallet(apiFetch, toast, { orders: making }, `${parts.join(', ')}.`)
+      : await toast.confirm({ title: `Prepare ${plural(todoSel.length, 'parcel')}?`, message: `${parts.join(', ')}. Each order is checked with Delhivery first so none gets a second AWB.` })
+    if (!go) return setBusy('')
     setBusy('prepare')
     const r = await apiFetch(`/api/stock-allocation/batches/${id}/prepare`, { method: 'POST', body: JSON.stringify({ tiers: tiersOut }) })
     setBusy('')
