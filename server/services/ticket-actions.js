@@ -57,7 +57,11 @@ async function parcelOf(num) {
         `SELECT id, awb, bucket, status, picked_up_at, consignee_pincode, products_desc FROM shipments
           WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
-    if (!s) return null;
+    if (!s) {
+        // A Shiprocket label can't be edited from here, so the parcel counts as gone.
+        const sr = await require('./sr-parcel').srParcel(num);
+        return sr && { ...sr, id: null, picked: true };
+    }
     return { ...s, picked: s.bucket !== 'waiting_pickup' || !!s.picked_up_at };
 }
 
@@ -513,6 +517,9 @@ async function cancelOrderForTicket(ticketId, actor) {
             awbNote = `AWB ${sh.awb} is already ${sh.bucket.replace(/_/g, ' ')}, so it was left alone: the customer refuses it at the door and it comes back to us.`;
         }
     }
+
+    const sr = await require('./sr-parcel').srParcel(num);
+    if (sr && sr.bucket === 'waiting_pickup') awbNote = [awbNote, `AWB ${sr.awb} (${sr.label}) is not cancelled from here: cancel it in Shiprocket before it is picked up.`].filter(Boolean).join(' ');
 
     // 2. Shopify, without a second refund.
     let shopify = 'already';

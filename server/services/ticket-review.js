@@ -21,6 +21,7 @@ const crypto = require('crypto');
 const Anthropic = require('@anthropic-ai/sdk');
 const db = require('../db/connection');
 const usage = require('./ai-usage');
+const { srParcel } = require('./sr-parcel');
 
 const EVERY_MS = 60 * 60_000;
 const ref = (n) => `CS-${String(n).padStart(4, '0')}`;
@@ -38,41 +39,62 @@ const WAIT_REASONS = ['Priority order', 'Cancel & Refund', 'Order Cancelled'];
 // These may be about waiting too; the model says whether that is all they are about.
 const MAYBE_WAIT = ['Other', 'Legal complaint'];
 const MOVING = ['in_transit', 'dispatched', 'pending', 'out_for_delivery'];
-const SR_MOVING = /^(PICKED UP|SHIPPED|IN TRANSIT|REACHED AT DESTINATION|OUT FOR DELIVERY)/i;
 // A refund under way is the team's to finish or withdraw.
 const refundOpen = (t) => !!t.refund_status && !['rejected', 'withdrawn'].includes(t.refund_status);
+// Before pickup an order can still be cancelled (for half back), so a booked parcel doesn't settle these.
+const wantsCancel = (t) => /cancel/i.test(`${t.reason} ${t.request || ''}`);
 
 /**
- * The order's parcel, if the courier has it (or has delivered it since the ticket was raised), else
- * null. Parcels coming back or lost don't count, and neither does one delivered before the ticket:
- * that ticket is about something after delivery.
+ * The order's parcel, once it is booked with a courier (AWB made), on its way, or delivered since the
+ * ticket was raised; else null. Parcels coming back or lost don't count, and neither does one delivered
+ * before the ticket: that ticket is about something after delivery.
  */
 async function parcelGone(t) {
     if (!t.order_number) return null;
-    const s = (await db.query(
+    const own = (await db.query(
         `SELECT awb, bucket, delivered_at, picked_up_at FROM shipments
           WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [t.order_number])).rows[0];
-    if (s) {
-        if (s.bucket === 'delivered') {
-            return s.delivered_at && new Date(s.delivered_at) > new Date(t.created_at) ? { awb: s.awb, bucket: 'delivered', at: s.delivered_at, url: track(s.awb) } : null;
-        }
-        const moving = MOVING.includes(s.bucket) || (s.bucket === 'waiting_pickup' && !!s.picked_up_at);
-        return moving ? { awb: s.awb, bucket: s.bucket, url: track(s.awb) } : null;
+    const s = own ? { ...own, url: track(own.awb) } : await srParcel(t.order_number).then(p => p && { ...p, url: p.tracking_url });
+    if (!s) return null;
+    if (s.bucket === 'delivered') {
+        return s.delivered_at && new Date(s.delivered_at) > new Date(t.created_at) ? { awb: s.awb, bucket: 'delivered', at: s.delivered_at, url: s.url } : null;
     }
-    const sr = (await db.query('SELECT awb, status FROM shiprocket_orders WHERE order_number = $1', [t.order_number]).catch(() => ({ rows: [] }))).rows[0];
-    if (!sr?.awb || !SR_MOVING.test(String(sr.status || '').trim())) return null;
-    return { awb: sr.awb, bucket: /^OUT FOR DELIVERY/i.test(sr.status) ? 'out_for_delivery' : 'in_transit', url: `https://shiprocket.co/tracking/${sr.awb}` };
+    if (MOVING.includes(s.bucket) || (s.bucket === 'waiting_pickup' && !!s.picked_up_at)) return { awb: s.awb, bucket: s.bucket, url: s.url };
+    return s.bucket === 'waiting_pickup' && !wantsCancel(t) ? { awb: s.awb, bucket: 'booked', url: s.url } : null;
 }
 
-/** What the customer is told when a ticket about waiting closes because the parcel left. */
+/** What the customer is told when a ticket about waiting closes because the parcel is booked or gone. */
 function shippedMessage(t, p) {
-    const cancel = /cancel/i.test(`${t.reason} ${t.request || ''}`);
+    const cancel = wantsCancel(t);
+    if (p.bucket === 'booked') {
+        return `Your order ${t.order_number} is booked with the courier and will be picked up soon. Tracking ID ${p.awb}: ${p.url} It will show movement once the courier collects it. Sorry for the wait.`;
+    }
     if (p.bucket === 'delivered') {
         return `Your order ${t.order_number} was delivered on ${day(p.at)}.${cancel ? ' Since it has already reached you, it can no longer be cancelled.' : ''} Sorry for the wait.`;
     }
     const where = p.bucket === 'out_for_delivery' ? 'is out for delivery' : 'has been picked up by the courier and is on its way';
     return `Your order ${t.order_number} ${where}. Track it here: ${p.url}${cancel ? ' Since it has shipped, it can no longer be cancelled.' : ''} Sorry for the wait.`;
+}
+
+/**
+ * A ticket closed when the parcel was only booked opens again if that AWB is cancelled before pickup
+ * and nothing has replaced it: the customer is still waiting.
+ */
+async function reopenCancelled() {
+    const rows = (await db.query(
+        `UPDATE support_tickets t SET status = 'Open', progress = 'Pending', action = NULL, resolved_on = NULL,
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(REPLACE(t.ops_note, 'Closed: booked', 'Booked, then cancelled'), ' [AI agent] Reopened: that AWB was cancelled.')),
+                updated_at = CURRENT_TIMESTAMP
+           FROM shipments s
+          WHERE t.status = 'Closed' AND t.ops_note LIKE '%Closed: booked (AWB ' || s.awb || ')%' AND s.bucket = 'cancelled'
+            AND NOT EXISTS (SELECT 1 FROM shipments n WHERE n.order_number = t.order_number AND COALESCE(n.direction, 'forward') = 'forward' AND n.bucket <> 'cancelled')
+          RETURNING t.id, t.ref_no, t.order_number`)).rows;
+    for (const t of rows) {
+        await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+            [t.id, `Reopened by the AI agent: the AWB was cancelled before pickup, so ${t.order_number} has not shipped.`]);
+    }
+    return rows.length;
 }
 
 /**
@@ -82,14 +104,14 @@ function shippedMessage(t, p) {
 async function closeShipped(t, p, { quiet = false } = {}) {
     const msg = quiet || String(t.customer_message || '').includes(p.awb) ? null : shippedMessage(t, p);
     const done = await db.query(
-        `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = COALESCE(action, 'Shipped'),
+        `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = ${p.bucket === 'booked' ? 'action' : "COALESCE(action, 'Shipped')"},
                 resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
                 ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $2::text)), updated_at = CURRENT_TIMESTAMP
           WHERE id = $1 AND status NOT IN ('Closed','Cancelled') RETURNING *`,
-        [t.id, `[AI agent] Closed: shipped (AWB ${p.awb}).`]);
+        [t.id, `[AI agent] Closed: ${p.bucket === 'booked' ? 'booked' : 'shipped'} (AWB ${p.awb}).`]);
     if (!done.rows[0]) return null;
     await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
-        [t.id, `Closed by the AI agent: the parcel has left (AWB ${p.awb}), so nothing is left to do.${msg ? `\nTold the customer: "${msg}"` : ''}`]);
+        [t.id, `Closed by the AI agent: the parcel is ${p.bucket === 'booked' ? 'booked with the courier' : 'on its way'} (AWB ${p.awb}).${msg ? `\nTold the customer: "${msg}"` : ''}`]);
     if (msg) {
         await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
         const row = { ...done.rows[0], customer_message: msg };
@@ -180,6 +202,8 @@ async function factsOf(t) {
                 picked_up_at, expected_delivery, delivered_at, rto_started_at, ndr_reason, ndr_attempts, consignee_city, consignee_pincode, products_desc
            FROM shipments WHERE order_number = $1 OR awb = ANY($2)
           ORDER BY COALESCE(manifested_at, created_at)`, [t.order_number || '', awbs])).rows;
+    const sr = await srParcel(t.order_number);
+    if (sr) ships.push(sr);
     const order = t.order_number ? (await db.query(
         `SELECT order_number, created_at, total_price, financial_status, fulfillment_status, cancelled_at, line_items_json
            FROM orders WHERE order_number = $1`, [t.order_number])).rows[0] : null;
@@ -207,7 +231,7 @@ async function factsOf(t) {
         comments.length ? `Comments (newest first):\n${comments.map(c => `- ${day(c.created_at)} ${String(c.created_by || '').split('@')[0]}: ${String(c.body).replace(/\s+/g, ' ').slice(0, 300)}`).join('\n')}` : null,
         order ? `Order ${order.order_number}: placed ${day(order.created_at)}, ₹${order.total_price}, payment ${order.financial_status}, ${order.fulfillment_status || 'unfulfilled'}${order.cancelled_at ? ', CANCELLED' : ''}. Items: ${items.join('; ') || '-'}` : 'No order on the ticket.',
         money ? `Payments (Shopify): paid online ₹${money.paid_online}, due on delivery ₹${money.due_on_delivery}, refunded ₹${money.refunded}${money.refunds.length ? ` (${money.refunds.map(r => `₹${r.amount} on ${r.date}`).join(', ')})` : ''}${money.partial_cod ? ', partial COD' : ''}.` : null,
-        ships.length ? `Shipments (oldest first):\n${ships.map(s => `- ${s.direction} AWB ${s.awb}: ${s.bucket} (${s.status || '-'}${s.status_location ? ` at ${s.status_location}` : ''}${s.status_at ? `, ${day(s.status_at)}` : ''})${s.instructions ? ` "${s.instructions}"` : ''}${s.picked_up_at ? `, picked up ${day(s.picked_up_at)}` : ''}${s.expected_delivery && !s.delivered_at ? `, expected ${day(s.expected_delivery)}` : ''}${s.delivered_at ? `, delivered ${day(s.delivered_at)}` : ''}${s.ndr_reason ? `, delivery failed: ${s.ndr_reason} (${s.ndr_attempts || 1} tries)` : ''}. Tracking ${track(s.awb)}`).join('\n')}` : 'No shipments yet.',
+        ships.length ? `Shipments (oldest first):\n${ships.map(s => `- ${s.direction} AWB ${s.awb}: ${s.bucket} (${s.status || '-'}${s.status_location ? ` at ${s.status_location}` : ''}${s.status_at ? `, ${day(s.status_at)}` : ''})${s.instructions ? ` "${s.instructions}"` : ''}${s.picked_up_at ? `, picked up ${day(s.picked_up_at)}` : ''}${s.expected_delivery && !s.delivered_at ? `, expected ${day(s.expected_delivery)}` : ''}${s.delivered_at ? `, delivered ${day(s.delivered_at)}` : ''}${s.ndr_reason ? `, delivery failed: ${s.ndr_reason} (${s.ndr_attempts || 1} tries)` : ''}${s.carrier === 'shiprocket' ? ` Sent through ${s.label}.` : ''} Tracking ${s.tracking_url || track(s.awb)}`).join('\n')}` : 'No shipments yet.',
         override ? `Changed in the shipment details (what ships): ${[override.products_desc && `products: ${override.products_desc}`, override.address && `address: ${[override.name, override.address, override.city, override.state, override.pincode, override.phone].filter(Boolean).join(', ')}`].filter(Boolean).join('; ')}` : null,
         others.length ? `Other tickets on this order: ${others.map(o => `${ref(o.ref_no)} ${o.reason} ${o.status}${o.action ? ` (${o.action})` : ''}`).join('; ')}` : null,
     ].filter(Boolean).join('\n');
@@ -259,6 +283,7 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
     const results = [];
     try {
         await ensureSchema();
+        if (!dry && !only) { const n = await reopenCancelled(); if (n) console.log(`🤖 Ticket review: reopened ${n} whose AWB was cancelled`); }
         const lines = require('./wa-line');
         const line = lines.get('normless');
         const settings = line?.id ? await require('./nl-settings').readSettings(line.id) : null;
@@ -287,12 +312,12 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         if (job && !total) job.log(`All ${tickets.length} open tickets are unchanged since the last review`);
         const told = new Set();   // orders whose customer has heard it shipped, this pass
         for (const { t, p } of shipped) {
-            job?.now(`${ref(t.ref_no)} · ${t.order_number} has shipped`);
+            job?.now(`${ref(t.ref_no)} · ${t.order_number} is booked or shipped`);
             const quiet = told.has(t.order_number);
             told.add(t.order_number);
             const message = dry ? (quiet ? null : shippedMessage(t, p)) : await closeShipped(t, p, { quiet });
-            results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `Shipped (AWB ${p.awb})` });
-            job?.step(`${ref(t.ref_no)} closed: ${t.order_number} has shipped`, 'closed');
+            results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `${p.bucket === 'booked' ? 'Booked' : 'Shipped'} (AWB ${p.awb})` });
+            job?.step(`${ref(t.ref_no)} closed: ${t.order_number} ${p.bucket === 'booked' ? 'is booked' : 'has shipped'}`, 'closed');
         }
         for (const { t, f, maybe } of todo) {
             job?.now(`Reading ${ref(t.ref_no)} · ${t.reason}${t.order_number ? ` · ${t.order_number}` : ''}`);
@@ -378,4 +403,4 @@ function start() {
     setInterval(() => review().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
 }
 
-module.exports = { review, start, factsOf, parcelGone, shippedMessage };
+module.exports = { review, start, factsOf, parcelGone, shippedMessage, reopenCancelled };

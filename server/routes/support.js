@@ -301,7 +301,8 @@ router.get('/order/:number', async (req, res) => {
                 `SELECT awb, bucket, status, status_code, payment_mode, cod_amount, consignee_name, consignee_phone, consignee_address, consignee_city,
                         consignee_state, consignee_pincode, delivered_at, COALESCE(manifested_at, created_at) AS made_at
                    FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward'
-                  ORDER BY (bucket = 'cancelled'), COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [orderNumber])).rows[0] || null,
+                  ORDER BY (bucket = 'cancelled'), COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 1`, [orderNumber])).rows[0]
+                || await require('../services/sr-parcel').srParcel(orderNumber),
             // Everything this customer has asked for before — the context that makes a third
             // replacement request read differently from a first.
             history: (await db.query(

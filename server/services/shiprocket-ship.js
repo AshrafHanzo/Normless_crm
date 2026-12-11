@@ -137,6 +137,7 @@ async function shipOne(num, courier, s, pickup, actor) {
     catch (e) { if (!/already/i.test(e.message)) warning = `AWB made, but the pickup wasn’t booked: ${e.message}`; }
     // Booked: it is Ready for pickup, without waiting for the next sync.
     if (!warning) await db.query(`UPDATE shiprocket_orders SET status = 'PICKUP SCHEDULED' WHERE order_number = $1`, [num]);
+    await require('./shiprocket').tellCustomer(num, awb, name);
     return { order: num, awb, courier: name, shipment_id: ids.shipmentId, warning };
 }
 
@@ -176,17 +177,18 @@ async function ship(picks, actor) {
 }
 
 /** What the CSV import did, read from the API instead: where every order stands in Shiprocket. */
-async function sync(actor) {
+async function sync(actor, { pages = 200 } = {}) {
     const entries = [];
-    for (let page = 1; page <= 200; page++) {
+    let all = false;
+    for (let page = 1; page <= pages; page++) {
         const data = await api.get(`/orders?per_page=200&page=${page}`);
         for (const o of data?.data || []) {
             const sh = shipmentOf(o);
             entries.push({ id: o.channel_order_id, status: o.status, courier: sh.courier, awb: sh.awb, shipmentId: sh.id });
         }
-        if (page >= (data?.meta?.pagination?.total_pages || 1)) break;
+        if (page >= (data?.meta?.pagination?.total_pages || 1)) { all = true; break; }
     }
-    return applyStates(entries, actor);
+    return applyStates(entries, actor, { partial: !all });
 }
 
 module.exports = { quote, ship, labels, sync };

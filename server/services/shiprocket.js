@@ -170,8 +170,22 @@ function stateOf(status) {
     return 'shipped';
 }
 
+/** The tracking link of a Shiprocket parcel, once per AWB, for an order still waiting for it. Never throws. */
+async function tellCustomer(num, awb, courier) {
+    try {
+        const o = (await db.query('SELECT shopify_id, fulfillment_status, cancelled_at FROM orders WHERE order_number = $1', [num])).rows[0];
+        const { srParcel } = require('./sr-parcel');
+        const p = await srParcel(num);
+        if (!o?.shopify_id || o.cancelled_at || o.fulfillment_status === 'FULFILLED' || !p || !['waiting_pickup', 'in_transit'].includes(p.bucket)) return null;
+        return await require('./nl-automations').sendTrackingUpdate(o.shopify_id, awb, { courier: courier || 'our courier partner', url: p.tracking_url });
+    } catch (err) {
+        console.error('shiprocket tracking message:', err.message);
+        return null;
+    }
+}
+
 /** Note where each order stands in Shiprocket: entries are { id, status, courier, awb, shipmentId }. */
-async function applyStates(entries, actor) {
+async function applyStates(entries, actor, { partial = false } = {}) {
     const s = await shipping.getSettings();
     const prefix = String(s.shiprocket_order_prefix ?? 'SR');
     const rank = { shipped: 4, self: 3, new: 2, canceled: 1 };
@@ -194,11 +208,14 @@ async function applyStates(entries, actor) {
         if (!/^\d+$/.test(key)) continue;
         const num = `#${key}`;
         if (f.state === 'shipped') {
+            const had = (await db.query('SELECT awb FROM shiprocket_orders WHERE order_number = $1', [num])).rows[0];
             await db.query(`INSERT INTO shiprocket_orders (order_number, state, status, courier, awb, shipment_id, seen_at) VALUES ($1,'shipped',$2,$3,$4,$5,CURRENT_TIMESTAMP)
                             ON CONFLICT (order_number) DO UPDATE SET status = EXCLUDED.status, courier = EXCLUDED.courier, awb = EXCLUDED.awb,
                                 shipment_id = COALESCE(EXCLUDED.shipment_id, shiprocket_orders.shipment_id), seen_at = CURRENT_TIMESTAMP`,
                 [num, f.status, f.courier || null, f.awb || null, f.shipmentId]);
             stored++;
+            // An AWB seen for the first time: the customer gets the tracking link.
+            if (f.awb && !had?.awb) await tellCustomer(num, f.awb, f.courier);
         } else {
             await db.query('DELETE FROM shiprocket_orders WHERE order_number = $1', [num]);
         }
@@ -207,6 +224,7 @@ async function applyStates(entries, actor) {
     const tally = { in_shiprocket: stored, checked: mine.length, shipped: 0, new: 0, self: 0, canceled: 0, none: 0 };
     for (const u of mine) {
         const f = best.get(String(u.order_number).replace(/[^A-Za-z0-9]/g, ''));
+        if (!f && partial) continue;   // only the newest orders were read
         const state = f?.state || 'none';
         tally[state]++;
         await db.query(`UPDATE shipping_unserviceable SET sr_state = $2, sr_status = $3, sr_courier = $4, sr_awb = $5, sr_checked_at = CURRENT_TIMESTAMP WHERE order_number = $1`,
@@ -219,4 +237,4 @@ async function applyStates(entries, actor) {
     return tally;
 }
 
-module.exports = { build, sheetFor, importExport, applyStates, stateOf, describe };
+module.exports = { build, sheetFor, importExport, applyStates, stateOf, describe, tellCustomer };

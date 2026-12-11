@@ -192,7 +192,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
 
   // Where the parcels on this ticket are, from the CRM's Delhivery tracking.
   useEffect(() => {
-    const awbs = [form.forward_awb, form.return_awb].map(x => String(x || '').trim()).filter(x => /^\d{8,}$/.test(x))
+    const awbs = [form.forward_awb, form.return_awb].map(x => String(x || '').trim()).filter(x => /^[A-Za-z0-9]{8,}$/.test(x))
     if (!awbs.length) { setShipping(null); return }
     const timer = setTimeout(async () => {
       const r = await apiFetch(`/api/shipping/track-status?awbs=${encodeURIComponent(awbs.join(','))}`)
@@ -214,7 +214,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.order_number])
-  const pickedUp = orderShip && !['waiting_pickup', 'cancelled'].includes(orderShip.bucket)
+  const pickedUp = orderShip && (orderShip.carrier === 'shiprocket' || !['waiting_pickup', 'cancelled'].includes(orderShip.bucket))
   const submitChange = async (v) => {
     setChangeBusy(true)
     const r = await apiFetch('/api/shipping/customer-change', { method: 'POST', body: JSON.stringify({ order_number: form.order_number, ...v }) })
@@ -451,8 +451,9 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                       <span>
                         Parcel <b className="ship-mono">{lookup.parcel.awb}</b>{' '}
                         <span className={`status-badge ${BUCKET_BADGE[lookup.parcel.bucket] || 'pending'}`}>{shipLabel(lookup.parcel)}</span>
+                        {lookup.parcel.carrier === 'shiprocket' ? ` · ${lookup.parcel.label}` : ''}
                         {lookup.parcel.payment_mode ? ` · ${lookup.parcel.payment_mode}${Number(lookup.parcel.cod_amount) > 0 ? ` ${rupees(lookup.parcel.cod_amount)}` : ''}` : ''}
-                        {' · '}<a href={trackingFor(lookup.parcel.awb)} target="_blank" rel="noreferrer">Track ↗</a>
+                        {' · '}<a href={trackingFor(lookup.parcel.awb, lookup.parcel)} target="_blank" rel="noreferrer">Track ↗</a>
                       </span>
                     ) : lookup.dispatch?.awb ? <span>Parcel <b className="ship-mono">{lookup.dispatch.awb}</b></span> : <span>No AWB yet</span>}
                     {lookup.parcel?.consignee_address && (
@@ -592,7 +593,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
               </div>
               <div className="form-row">
                 <AwbField label="Forward AWB" hint="parcel going out" value={form.forward_awb} disabled={ro}
-                  link={trackingFor(form.forward_awb, lookup?.dispatch)} status={shipping?.forward}
+                  link={shipping?.forward?.tracking_url || trackingFor(form.forward_awb, lookup?.dispatch)} status={shipping?.forward}
                   onUseNew={(awb) => setF({ forward_awb: awb })}
                   onChange={e => setF({ forward_awb: e.target.value })} />
                 <AwbField label="Return AWB" hint="parcel coming back" value={form.return_awb} disabled={ro}
@@ -612,6 +613,7 @@ export default function TicketDrawer({ ticket, options, onClose, onSaved, onDele
                     <p className="packed-sub" style={{ maxWidth: 'none', margin: '2px 0 0' }}>
                       {orderShip === undefined ? 'Checking the parcel…'
                         : !orderShip ? 'No AWB yet: any detail can change, and the new details are used when it ships.'
+                          : orderShip.carrier === 'shiprocket' ? `AWB ${orderShip.awb} is booked through ${orderShip.label}. Change the details in Shiprocket.`
                           : orderShip.bucket === 'waiting_pickup' ? `AWB ${orderShip.awb} is waiting for pickup: name, phone, address and products can still change with Delhivery. A new pincode needs a new AWB.`
                             : orderShip.bucket === 'cancelled' ? `AWB ${orderShip.awb} was cancelled: the new details are used when it is re-created.`
                               : `Already picked up by Delhivery (AWB ${orderShip.awb}, ${orderShip.label}). It can't be changed from here now.`}

@@ -92,7 +92,7 @@ function Parcel({ p }) {
         <span className="packed-sub" style={sub}>{p.direction === 'return' ? 'Return from the customer' : 'To the customer'}{p.delhivery_order ? ` · ${p.delhivery_order}` : ''}{p.made_at ? ` · made ${dateOf(p.made_at)}` : ''}</span>
         {!p.this_order && p.order_number && <span className="status-badge pending" title="Another order from the same customer">Other order {p.order_number}</span>}
         <span style={{ flex: 1 }} />
-        <a href={p.tracking_url} target="_blank" rel="noreferrer" style={{ fontSize: 12.5 }}>Delhivery ↗</a>
+        <a href={p.tracking_url} target="_blank" rel="noreferrer" style={{ fontSize: 12.5 }}>{p.carrier === 'shiprocket' ? 'Shiprocket' : 'Delhivery'} ↗</a>
         {p.scans?.length > 0 && <button type="button" className="mini-btn" onClick={() => setOpen(o => !o)}>{open ? 'Hide scans' : `${p.scans.length} scans`}</button>}
       </div>
       <p className="packed-sub" style={{ ...sub, marginTop: 4 }}>

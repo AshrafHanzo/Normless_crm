@@ -80,12 +80,17 @@ async function parcelsOf(t) {
           ORDER BY COALESCE(manifested_at, created_at) DESC NULLS LAST LIMIT 60`,
         [num, awbs, phone])).rows;
     const shipping = require('./shipping');
-    return rows.map(r => ({
+    const sr = await require('./sr-parcel').srParcel(num);
+    const other = sr ? [{
+        ...sr, id: `sr-${sr.awb}`, delhivery_order: null, instructions: sr.label, status_location: null, status_at: null, scans: [],
+        label: `${sr.bucket === 'waiting_pickup' ? 'Ready for pickup' : LABEL[sr.bucket] || sr.status} · ${sr.label}`, this_order: true, rto_reason: null,
+    }] : [];
+    return [...other, ...rows.map(r => ({
         ...r, label: r.bucket === 'waiting_pickup' ? (!r.status_code || r.status_code === 'X-UCI' ? 'Ready to ship' : 'Ready for pickup') : LABEL[r.bucket] || r.status || r.bucket,
         tracking_url: shipping.trackingUrl(r.awb),
         this_order: !!num && r.order_number === num, rto_reason: rtoReason(r.scans)?.text || null,
         scans: (Array.isArray(r.scans) ? r.scans : []).slice().reverse(),
-    }));
+    }))];
 }
 
 /**
@@ -125,7 +130,9 @@ async function state(id, { light = false } = {}) {
     const forward = parcels.filter(p => p.direction !== 'return');
     const live = forward.filter(p => p.this_order).find(p => p.bucket !== 'cancelled');
     const mine = forward.filter(p => p.this_order);
-    const back = mine.find(p => p.bucket === 'rto_returned') || mine.find(p => p.bucket === 'rto_transit');
+    // Reshipping is a Delhivery action, so it only starts from a Delhivery parcel.
+    const own = mine.filter(p => p.carrier !== 'shiprocket');
+    const back = own.find(p => p.bucket === 'rto_returned') || own.find(p => p.bucket === 'rto_transit');
     const returnParcel = parcels.find(p => p.direction === 'return' && (!t.return_awb || p.awb === clean(t.return_awb))) || null;
 
     let pay = null, payError = null;
@@ -161,7 +168,7 @@ async function state(id, { light = false } = {}) {
     const pct = live || doom ? 50 : 80;
     const cancel = !order ? { allowed: false, why: 'The order isn\'t in the CRM' }
         : order.cancelled_at || t.order_cancelled_at ? { allowed: false, why: 'The order is already cancelled' }
-            : picked ? { allowed: false, why: `Picked up by Delhivery (AWB ${live.awb}, ${live.label}): the customer refuses it at the door and the refund follows once it is back` }
+            : picked ? { allowed: false, why: `Picked up by ${live.carrier === 'shiprocket' ? live.label : 'Delhivery'} (AWB ${live.awb}, ${live.label}): the customer refuses it at the door and the refund follows once it is back` }
                 : {
                     allowed: true, pct, amount: refundable != null ? money(refundable * pct / 100) : null,
                     basis: `${pct}% of ₹${refundable ?? '?'} paid online${pay?.partial_cod ? ' (partial COD: the advance is not refunded)' : ''} — ${live ? `AWB ${live.awb} made, not picked up` : doom ? 'Dr Doom Hoodie order' : 'no AWB yet'}`,
@@ -178,7 +185,7 @@ async function state(id, { light = false } = {}) {
     // A parcel that will never reach the customer though Delhivery doesn't say it is coming back:
     // lost, marked delivered but not received, damaged on the way. The team can reship anyway,
     // saying why (Delhivery usually refunds us for a lost parcel).
-    if (!reship.allowed && live && LOST_FROM.includes(live.bucket)) {
+    if (!reship.allowed && live && live.carrier !== 'shiprocket' && LOST_FROM.includes(live.bucket)) {
         reship.anyway = {
             from: { id: live.id, awb: live.awb, bucket: live.bucket, label: live.label, payment_mode: live.payment_mode, cod_amount: Number(live.cod_amount) || 0 },
             reasons: LOST_REASONS, suggested: live.bucket === 'lost' ? LOST_REASONS[0] : t.courier_issue && LOST_REASONS.includes(t.courier_issue) ? t.courier_issue : null,

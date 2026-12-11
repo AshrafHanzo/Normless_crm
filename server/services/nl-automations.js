@@ -907,7 +907,7 @@ function start() {
  * "Shipped with tracking" message again with the new number. Once per AWB. Returns the send row,
  * or null when the message isn't set up.
  */
-async function sendTrackingUpdate(shopifyOrderId, awb) {
+async function sendTrackingUpdate(shopifyOrderId, awb, { courier = 'Delhivery', url = null } = {}) {
     const line = lines.get('normless');
     if (!line?.id) return null;
     const id = String(shopifyOrderId || '').match(/(\d+)\s*$/)?.[1];
@@ -917,8 +917,8 @@ async function sendTrackingUpdate(shopifyOrderId, awb) {
     if (!res.ok) throw new Error(`Shopify ${res.status}`);
     const o = (await res.json()).order;
     const facts = orderFacts(o);
-    const trackUrl = `https://www.delhivery.com/track-v2/package/${encodeURIComponent(awb)}`;
-    return fire(line.id, 'fulfilled', `awb:${awb}`, { ...facts, courier: 'Delhivery', tracking_number: String(awb), urls: { ...facts.urls, tracking: trackUrl } },
+    const trackUrl = url || `https://www.delhivery.com/track-v2/package/${encodeURIComponent(awb)}`;
+    return fire(line.id, 'fulfilled', `awb:${awb}`, { ...facts, courier, tracking_number: String(awb), urls: { ...facts.urls, tracking: trackUrl } },
         { label: o.name, force: true });
 }
 

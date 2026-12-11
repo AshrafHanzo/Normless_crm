@@ -766,6 +766,8 @@ async function changeForCustomer(orderNumber, fields = {}, actor) {
         `SELECT * FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
           ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
     if (!live) {
+        const sr = await require('./sr-parcel').srParcel(num);
+        if (sr) throw Object.assign(new Error(`${num} is booked through ${sr.label} (AWB ${sr.awb}): change it in Shiprocket, it can't be changed from here.`), { status: 409 });
         const saved = await patchOverride(num, fields, actor);
         return { applied: 'crm', message: saved ? `Saved. ${num} has no AWB yet, so these details are used when it is shipped.` : 'Changes removed.' };
     }
@@ -1550,7 +1552,15 @@ async function statusOf({ awbs = [], orders = [] } = {}) {
         // The order's latest parcel to the customer, a live one before a cancelled one.
         const mine = rows.filter(r => r.order_number === num && r.direction !== 'return')
             .sort((x, y) => (x.bucket === 'cancelled') - (y.bucket === 'cancelled') || new Date(y.made_at) - new Date(x.made_at));
-        if (mine[0]) byOrder[num] = { ...view(mine[0]), shipments: mine.length };
+        // Sent through Shiprocket, with no live Delhivery parcel.
+        const sr = !mine[0] || mine[0].bucket === 'cancelled' ? await require('./sr-parcel').srParcel(num) : null;
+        if (sr) byOrder[num] = { ...sr, shipments: mine.length + 1 };
+        else if (mine[0]) byOrder[num] = { ...view(mine[0]), shipments: mine.length };
+    }
+    for (const x of a.filter(x => !byAwb[x])) {
+        const so = (await db.query('SELECT order_number FROM shiprocket_orders WHERE UPPER(awb) = UPPER($1) LIMIT 1', [x]).catch(() => ({ rows: [] }))).rows[0];
+        const sr = so && await require('./sr-parcel').srParcel(so.order_number);
+        if (sr) byAwb[x] = sr;
     }
     return { by_awb: byAwb, by_order: byOrder };
 }
@@ -1974,6 +1984,8 @@ function start() {
             if (!dlv.configured()) return;
             const s = await getSettings();
             if (s.sync_enabled) await sync();
+            // Where Shiprocket's parcels stand: its newest orders are enough, the older ones are delivered.
+            if (s.sync_enabled && require('./shiprocket-api').configured()) await require('./shiprocket-ship').sync('Automatic', { pages: 5 }).catch(e => console.error('shiprocket sync:', e.message));
             if (s.auto_pickup) {
                 const ist = new Date(Date.now() + 5.5 * 3600000);
                 const today = ist.toISOString().slice(0, 10);

@@ -457,6 +457,8 @@ async function trackShipment(orderNumber) {
     try { live = known.length ? await delhivery.track(known) : []; } catch (err) { return { error: `Delhivery didn't answer: ${err.message}` }; }
     try { remade = await delhivery.trackByOrder([`${digits}A`]); } catch { /* no re-made shipment */ }
     const shipments = [...live.map(shapeTrack), ...remade.filter(x => !known.includes(String(x.AWB))).map(x => ({ ...shapeTrack(x), remade: true }))];
+    const sr = await require('./sr-parcel').srParcel(num);
+    if (sr) shipments.push({ awb: sr.awb, ref: num, status: sr.status, courier: sr.label, tracking_url: sr.tracking_url, note: 'Sent through Shiprocket: give this tracking ID and link.' });
     if (!shipments.length) return { order: num, shipments: [], note: 'No shipment has been made for this order yet: it has not been dispatched.' };
     return {
         order: num, shipments,
