@@ -693,6 +693,10 @@ function piecesIn(desc) {
 
 function withOverride(facts, ov) {
     if (!ov) return facts;
+    if (ov.collect_amount != null) {
+        const n = Number(ov.collect_amount);
+        facts = { ...facts, payment_mode: n > 0 ? 'COD' : 'Prepaid', cod_amount: n };
+    }
     const qty = Number(ov.quantity) > 0 ? Number(ov.quantity) : ov.products_desc ? piecesIn(ov.products_desc) : null;
     return {
         ...facts,
@@ -727,7 +731,7 @@ async function saveOverride(orderNumber, fields = {}, actor) {
     if (v.address && v.address.length < 8) throw Object.assign(new Error('That address is too short'), { status: 400 });
     if (!Object.entries(v).some(([k, x]) => k !== 'note' && x)) {
         // Only the delivery details are cleared: a Surface / Express choice on the order stays.
-        await db.query(`DELETE FROM shipping_overrides WHERE order_number = $1 AND shipping_mode IS NULL`, [num]);
+        await db.query(`DELETE FROM shipping_overrides WHERE order_number = $1 AND shipping_mode IS NULL AND collect_amount IS NULL`, [num]);
         await db.query(`UPDATE shipping_overrides SET name = NULL, phone = NULL, address = NULL, city = NULL, state = NULL, pincode = NULL,
                                products_desc = NULL, note = NULL, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE order_number = $1`, [num, actor || null]);
         return null;
@@ -752,6 +756,44 @@ async function patchOverride(orderNumber, fields = {}, actor) {
     const next = { ...fields };
     for (const k of keep) if (next[k] === undefined && !(k === 'address' && next.add !== undefined)) next[k] = had[k] ?? undefined;
     return saveOverride(orderNumber, next, actor);
+}
+
+/**
+ * Change what the courier collects on delivery, from a support ticket (an amount dispute). 0 makes
+ * the parcel prepaid. With an AWB it goes to Delhivery, which takes it until the parcel is out for
+ * delivery; either way it is kept for the order, so an AWB made (or made again) later carries it.
+ */
+async function setCollectable(orderNumber, amount, actor) {
+    const num = orderOf(orderNumber);
+    if (!num) throw Object.assign(new Error('The ticket needs an order number first'), { status: 400 });
+    const n = Math.round(Number(amount) * 100) / 100;
+    if (amount === '' || amount === null || !Number.isFinite(n) || n < 0 || n > 100000) throw Object.assign(new Error('Enter the amount to collect, or 0 for nothing'), { status: 400 });
+    const ship = (await db.query(
+        `SELECT * FROM shipments WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
+          ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [num])).rows[0];
+    if (!ship) {
+        const sr = await require('./sr-parcel').srParcel(num);
+        if (sr) throw Object.assign(new Error(`${num} is booked through ${sr.label} (AWB ${sr.awb}): change the amount in Shiprocket, it can't be changed from here.`), { status: 409 });
+    } else if (!['waiting_pickup', 'in_transit', 'ndr', 'out_for_delivery'].includes(ship.bucket)) {
+        throw Object.assign(new Error(`AWB ${ship.awb} is ${ship.bucket.replace(/_/g, ' ')}: the amount can't be changed any more.`), { status: 409 });
+    }
+    const mode = n > 0 ? 'COD' : 'Prepaid';
+    const warnings = [];
+    if (ship) {
+        try { await dlv.edit(ship.awb, { pt: n > 0 ? 'COD' : 'Pre-paid', cod: n }); }
+        catch (err) { throw Object.assign(new Error(`Delhivery didn't take the new amount: ${err.message}`), { status: 502 }); }
+        // Delhivery can answer "done" and keep the old value, so read it back.
+        const seen = await dlv.track([ship.awb]).then(r => r[0]?.CODAmount).catch(() => undefined);
+        if (seen !== undefined && Math.abs((Number(seen) || 0) - n) > 0.5) {
+            warnings.push(`Delhivery still shows ₹${Number(seen) || 0} on AWB ${ship.awb}. Check it in the Delhivery portal before it is delivered.`);
+        } else {
+            await db.query('UPDATE shipments SET payment_mode = $2, cod_amount = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1', [ship.id, mode, n]);
+        }
+        if (ship.bucket === 'waiting_pickup') warnings.push('If the label is already printed, print it again: it shows the old amount.');
+    }
+    await db.query(`INSERT INTO shipping_overrides (order_number, collect_amount, updated_by, updated_at) VALUES ($1,$2,$3,CURRENT_TIMESTAMP)
+                    ON CONFLICT (order_number) DO UPDATE SET collect_amount = $2, updated_by = $3, updated_at = CURRENT_TIMESTAMP`, [num, n, actor || null]);
+    return { order: num, amount: n, awb: ship?.awb || null, before: ship ? Number(ship.cod_amount) || 0 : null, warnings };
 }
 
 /**
@@ -930,7 +972,7 @@ async function setModes(orderNumbers, mode, actor) {
              ON CONFLICT (order_number) DO UPDATE SET shipping_mode = $2, updated_by = $3, updated_at = CURRENT_TIMESTAMP`, [nums, m, actor || null]);
     } else {
         await db.query(`UPDATE shipping_overrides SET shipping_mode = NULL, updated_by = $2, updated_at = CURRENT_TIMESTAMP WHERE order_number = ANY($1)`, [nums, actor || null]);
-        await db.query(`DELETE FROM shipping_overrides WHERE order_number = ANY($1) AND shipping_mode IS NULL
+        await db.query(`DELETE FROM shipping_overrides WHERE order_number = ANY($1) AND shipping_mode IS NULL AND collect_amount IS NULL
                           AND name IS NULL AND phone IS NULL AND address IS NULL AND city IS NULL AND state IS NULL AND pincode IS NULL AND products_desc IS NULL`, [nums]);
     }
     return { updated: nums.length, mode: m || 'auto' };
@@ -2005,7 +2047,7 @@ function start() {
 
 module.exports = {
     unserviceableList, unserviceableCount, resolveUnserviceable, recheckUnserviceable, noteUnserviceable, checkPendingPincodes,
-    shopifyUnfulfil, estimate, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, patchOverride, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
+    shopifyUnfulfil, estimate, getSettings, saveSettings, sync, quote, createMany, setModes, modesForOrders, createManual, statusOf, bulkCheck, linkTracking, saveOverride, patchOverride, setCollectable, overrideFor, changeForCustomer, fillCharges, catalog, packFor, RETURN_BUCKETS, recreate, markNotShipping, cancelOne, reattempt, editOne, bookPickup, holdOrders, releaseOrders,
     moveToUnserviceable, labelsFor: (awbs) => dlv.labels(awbs, '4R'), bucketOf, fromTracking, trackingUrl, start,
     shopifyOrder, orderFacts, orderOf, applyTracking, remakeWithItems, piecesIn, withOverride,
 };

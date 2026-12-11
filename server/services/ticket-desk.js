@@ -195,6 +195,14 @@ async function state(id, { light = false } = {}) {
     const phone = await phoneOf(t);
     const related = await relatedOf(t);
 
+    // What the courier will collect: the parcel's amount, or before an AWB the amount set here or Shopify's balance.
+    const kept = num ? (await db.query('SELECT collect_amount FROM shipping_overrides WHERE order_number = $1', [num])).rows[0]?.collect_amount : null;
+    const open = live && ['waiting_pickup', 'in_transit', 'ndr', 'out_for_delivery'].includes(live.bucket);
+    const collect = !order || order.cancelled_at ? null
+        : live?.carrier === 'shiprocket' ? { allowed: false, why: 'Sent through Shiprocket: change it there', awb: live.awb, amount: null }
+            : live ? { allowed: !!open, why: open ? null : `The parcel is ${live.label.toLowerCase()}`, awb: live.awb, amount: Number(live.cod_amount) || 0 }
+                : { allowed: true, awb: null, amount: kept != null ? Number(kept) : pay ? money(pay.due_on_delivery) : null };
+
     // The customer's other orders, by phone.
     const others = phone ? (await db.query(
         `SELECT order_number, TO_CHAR(created_at, 'YYYY-MM-DD') AS created, total_price, financial_status, fulfillment_status, cancelled_at IS NOT NULL AS cancelled
@@ -202,7 +210,7 @@ async function state(id, { light = false } = {}) {
 
     return {
         ticket: { id: t.id, ref: ref(t.ref_no), nature: t.nature, reason: t.reason, status: t.status },
-        related, other_orders: others, phone,
+        related, other_orders: others, phone, collect,
         order: order && { number: order.order_number, total: money(order.total_price), cancelled: !!order.cancelled_at || !!t.order_cancelled_at, on_hold: order.on_hold, hold_reason: order.hold_reason,
             created: order.created_at, financial_status: order.financial_status, fulfillment_status: order.fulfillment_status, tags: order.tags,
             shopify_url: order.shopify_id ? `https://admin.shopify.com/store/${String(process.env.SHOPIFY_STORE_DOMAIN || '').replace('.myshopify.com', '')}/orders/${String(order.shopify_id).match(/(\d+)$/)?.[1]}` : null,
@@ -519,6 +527,15 @@ async function qcPassed(id, actor) {
 }
 
 /** Drop the held replacement (QC failed, or the customer changed their mind); its order is cancelled. */
+/** An amount dispute: change what the courier collects. Noted on the ticket. */
+async function setCollectable(id, { amount, note: why = '' } = {}, actor) {
+    const t = await ticketOf(id);
+    const r = await require('./shipping').setCollectable(t.order_number, amount, actor);
+    const was = r.before === null ? '' : ` (was ₹${r.before})`;
+    await note(t, `Amount to collect on ${r.order} changed to ₹${r.amount}${was}${r.awb ? ` on AWB ${r.awb}` : ', used when the AWB is made'}${clean(why) ? `: ${clean(why)}` : ''}.${r.warnings.length ? ` ${r.warnings.join(' ')}` : ''}`, actor);
+    return { ...r, ticket: { id: t.id } };
+}
+
 async function dropReplacement(id, why, actor) {
     const t = await ticketOf(id);
     if (t.replacement_status !== 'waiting_qc') throw fail('No replacement is waiting on this ticket', 409);
@@ -789,4 +806,4 @@ function start() {
     setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
 }
 
-module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, refundUpi, payoutSweep, arrangeReturn, qcPassed, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };
+module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, refundUpi, payoutSweep, arrangeReturn, qcPassed, setCollectable, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

@@ -165,6 +165,8 @@ async function ensureShippingSchema() {
             -- Surface or Express chosen for one order by the team, over the Express rules.
             ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS shipping_mode TEXT;
             ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS quantity INTEGER;
+            -- What the courier is to collect, changed by hand (an amount dispute). 0 = prepaid. NULL = Shopify's.
+            ALTER TABLE shipping_overrides ADD COLUMN IF NOT EXISTS collect_amount NUMERIC;
             -- Packed: the packing bench scanned this AWB (Ready to ship → Packed → Ready for pickup).
             ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_at TIMESTAMPTZ;
             ALTER TABLE shipments ADD COLUMN IF NOT EXISTS packed_by TEXT;

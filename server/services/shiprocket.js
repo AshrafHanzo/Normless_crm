@@ -69,9 +69,11 @@ async function describe(orderNumber) {
     const itemsTotal = lines.reduce((t, l) => t + l.price * l.qty, 0);
     const total = money(old?.total_amount || o.total_price) || itemsTotal;
     const gap = money(total - itemsTotal);
-    const codAmount = cod ? money(old?.cod_amount || total) : 0;
-    const paid = cod ? Math.max(0, money(total - codAmount)) : 0;
-    return { order: orderNumber, problems, facts, lines, cod, codAmount, paid, extra: gap > 0 ? { shipping: gap } : gap < 0 ? { discount: -gap } : {}, created_at: o.created_at, email: o.email || o.cust_email || '' };
+    // An amount to collect set on a ticket (an amount dispute) wins.
+    const useCod = facts.payment_mode ? facts.payment_mode === 'COD' : cod;
+    const codAmount = !useCod ? 0 : facts.payment_mode ? money(facts.cod_amount) : money(old?.cod_amount || total);
+    const paid = useCod ? Math.max(0, money(total - codAmount)) : 0;
+    return { order: orderNumber, problems, facts, lines, cod: useCod, codAmount, paid, extra: gap > 0 ? { shipping: gap } : gap < 0 ? { discount: -gap } : {}, created_at: o.created_at, email: o.email || o.cust_email || '' };
 }
 
 /**

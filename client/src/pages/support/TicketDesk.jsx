@@ -150,6 +150,7 @@ export default function TicketDesk({ ticket, onSaved }) {
   const [pay, setPay] = useState('')
   const [cod, setCod] = useState('')
   const [track, setTrack] = useState(null)
+  const [collect, setCollect] = useState(null)   // the new amount to collect, while it is being edited
 
   const load = useCallback(async () => {
     const r = await apiFetch(`/api/support/tickets/${ticket.id}/desk`)
@@ -215,6 +216,28 @@ export default function TicketDesk({ ticket, onSaved }) {
         {!d.stage?.ready_at && d.stage?.waiting_for && <p className="packed-sub" style={{ ...sub, marginTop: 4 }}>
           Waiting for {d.stage.waiting_for === 'rto' ? 'the RTO parcel' : 'the return pickup'} to reach us; this ticket moves to Approve & refund by itself when it does.</p>}
       </div>
+
+      {d.collect && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
+          <span>To collect on delivery: <b>{d.collect.amount == null ? 'not known' : d.collect.amount > 0 ? money(d.collect.amount) : 'nothing (prepaid)'}</b></span>
+          {!d.collect.allowed ? <span className="packed-sub" style={sub}>{d.collect.why}</span>
+            : collect === null ? <button type="button" className="mini-btn" disabled={ro} onClick={() => setCollect(String(d.collect.amount ?? ''))}>Change</button>
+              : <>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>₹
+                    <input className="input" type="number" min="0" step="0.01" style={{ width: 110 }} value={collect} disabled={ro} autoFocus onChange={e => setCollect(e.target.value)} />
+                  </label>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={ro || collect === '' || Number(collect) < 0}
+                    onClick={async () => {
+                      await act('collectable', { amount: Number(collect) },
+                        `${Number(collect) > 0 ? `The courier will collect ${money(Number(collect))} for ${num}` : `Nothing will be collected for ${num}`}${d.collect.awb ? ` (AWB ${d.collect.awb})` : ', once the AWB is made'}. Shopify's balance is not changed.`,
+                        (r) => `Amount to collect is now ${money(r.amount)}.`)
+                      setCollect(null)
+                    }}>{busy ? 'Saving…' : 'Save'}</button>
+                  <button type="button" className="mini-btn" disabled={busy} onClick={() => setCollect(null)}>Cancel</button>
+                  <span className="packed-sub" style={sub}>0 makes it prepaid.</span>
+                </>}
+        </div>
+      )}
 
       <div className="chip-picker">
         {ACTIONS.map(a => (

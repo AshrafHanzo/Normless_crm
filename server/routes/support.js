@@ -631,6 +631,9 @@ router.post('/tickets/:id/desk/refund', canEdit, ownerOnly, async (req, res) => 
 router.post('/tickets/:id/desk/return', canEdit, ownerOnly, async (req, res) => {
     try { res.json(await withTicket(await desk().arrangeReturn(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'book the return'); }
 });
+router.post('/tickets/:id/desk/collectable', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().setCollectable(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'change the amount to collect'); }
+});
 router.post('/tickets/:id/desk/qc-passed', canEdit, ownerOnly, async (req, res) => {
     try { res.json(await withTicket(await desk().qcPassed(tid(req), actor(req)))); } catch (err) { deskReply(res, err, 'send the replacement'); }
 });
