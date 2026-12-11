@@ -42,7 +42,9 @@ const MOVING = ['in_transit', 'dispatched', 'pending', 'out_for_delivery'];
 // A refund under way is the team's to finish or withdraw.
 const refundOpen = (t) => !!t.refund_status && !['rejected', 'withdrawn'].includes(t.refund_status);
 // Before pickup an order can still be cancelled (for half back), so a booked parcel doesn't settle these.
-const wantsCancel = (t) => /cancel/i.test(`${t.reason} ${t.request || ''}`);
+// Asked for in words: "AWB cancelled" or "cancelled by seller" in a request is not the customer asking.
+const ASKS_CANCEL = /\b(want(s|ed)?|ask(s|ed)?|confirm(s|ed)?|request(s|ed)?|decided|demand(s|ed)?)\b[^.]{0,30}\b(to cancel|cancellation|cancel (the |my |this |her |his |their )?order)|\bplease cancel\b/i;
+const wantsCancel = (t) => /cancel/i.test(t.reason || '') || ASKS_CANCEL.test(t.request || '');
 
 /**
  * The order's parcel, once it is booked with a courier (AWB made), on its way, or delivered since the
