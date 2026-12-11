@@ -30,6 +30,74 @@ const day = (v) => (v ? new Date(v).toLocaleString('en-IN', { timeZone: 'Asia/Ko
 // Never closed by the review itself (it may still tell the customer where things stand).
 const NEVER_CLOSE = ['Damaged product', 'Wrong product', 'Initiate Return', 'Initiate Replacement', 'Return QC'];
 
+/* ── Tickets about waiting, once the parcel has left ──────────────────────────────────────── */
+
+// Only ever about waiting: ship it faster, it's late, or cancel it before it comes. Once the courier has
+// the parcel there is nothing left to do, so these close by rule, with a fixed message.
+const WAIT_REASONS = ['Priority order', 'Cancel & Refund', 'Order Cancelled'];
+// These may be about waiting too; the model says whether that is all they are about.
+const MAYBE_WAIT = ['Other', 'Legal complaint'];
+const MOVING = ['in_transit', 'dispatched', 'pending', 'out_for_delivery'];
+const SR_MOVING = /^(PICKED UP|SHIPPED|IN TRANSIT|REACHED AT DESTINATION|OUT FOR DELIVERY)/i;
+// A refund under way is the team's to finish or withdraw.
+const refundOpen = (t) => !!t.refund_status && !['rejected', 'withdrawn'].includes(t.refund_status);
+
+/**
+ * The order's parcel, if the courier has it (or has delivered it since the ticket was raised), else
+ * null. Parcels coming back or lost don't count, and neither does one delivered before the ticket:
+ * that ticket is about something after delivery.
+ */
+async function parcelGone(t) {
+    if (!t.order_number) return null;
+    const s = (await db.query(
+        `SELECT awb, bucket, delivered_at, picked_up_at FROM shipments
+          WHERE order_number = $1 AND COALESCE(direction, 'forward') = 'forward' AND bucket <> 'cancelled'
+          ORDER BY COALESCE(manifested_at, created_at) DESC LIMIT 1`, [t.order_number])).rows[0];
+    if (s) {
+        if (s.bucket === 'delivered') {
+            return s.delivered_at && new Date(s.delivered_at) > new Date(t.created_at) ? { awb: s.awb, bucket: 'delivered', at: s.delivered_at, url: track(s.awb) } : null;
+        }
+        const moving = MOVING.includes(s.bucket) || (s.bucket === 'waiting_pickup' && !!s.picked_up_at);
+        return moving ? { awb: s.awb, bucket: s.bucket, url: track(s.awb) } : null;
+    }
+    const sr = (await db.query('SELECT awb, status FROM shiprocket_orders WHERE order_number = $1', [t.order_number]).catch(() => ({ rows: [] }))).rows[0];
+    if (!sr?.awb || !SR_MOVING.test(String(sr.status || '').trim())) return null;
+    return { awb: sr.awb, bucket: /^OUT FOR DELIVERY/i.test(sr.status) ? 'out_for_delivery' : 'in_transit', url: `https://shiprocket.co/tracking/${sr.awb}` };
+}
+
+/** What the customer is told when a ticket about waiting closes because the parcel left. */
+function shippedMessage(t, p) {
+    const cancel = /cancel/i.test(`${t.reason} ${t.request || ''}`);
+    if (p.bucket === 'delivered') {
+        return `Your order ${t.order_number} was delivered on ${day(p.at)}.${cancel ? ' Since it has already reached you, it can no longer be cancelled.' : ''} Sorry for the wait.`;
+    }
+    const where = p.bucket === 'out_for_delivery' ? 'is out for delivery' : 'has been picked up by the courier and is on its way';
+    return `Your order ${t.order_number} ${where}. Track it here: ${p.url}${cancel ? ' Since it has shipped, it can no longer be cancelled.' : ''} Sorry for the wait.`;
+}
+
+/**
+ * Close a ticket and tell the customer, unless `quiet` (they have been told on another ticket of the
+ * same order) or their last update already had this tracking link.
+ */
+async function closeShipped(t, p, { quiet = false } = {}) {
+    const msg = quiet || String(t.customer_message || '').includes(p.awb) ? null : shippedMessage(t, p);
+    const done = await db.query(
+        `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = COALESCE(action, 'Shipped'),
+                resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
+                ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $2::text)), updated_at = CURRENT_TIMESTAMP
+          WHERE id = $1 AND status NOT IN ('Closed','Cancelled') RETURNING *`,
+        [t.id, `[AI agent] Closed: shipped (AWB ${p.awb}).`]);
+    if (!done.rows[0]) return null;
+    await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+        [t.id, `Closed by the AI agent: the parcel has left (AWB ${p.awb}), so nothing is left to do.${msg ? `\nTold the customer: "${msg}"` : ''}`]);
+    if (msg) {
+        await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
+        const row = { ...done.rows[0], customer_message: msg };
+        await require('./nl-agent').ticketUpdated(row, row, { message: msg }).catch(err => console.error('ticket review message:', err.message));
+    }
+    return msg;
+}
+
 let client = null;
 const anthropic = () => (client ||= new (Anthropic.default || Anthropic)({ timeout: 90_000, maxRetries: 2 }));
 
@@ -91,8 +159,14 @@ Decide:
 - "keep" when there is nothing new, or it needs the team (a decision, a refund, a dispute: Delhivery says
   delivered but the customer says not received, a lost parcel, a damaged item, a legal threat before delivery).
 
+Also say whether the ticket is only about waiting ("only_waiting"): true when all it asks is to ship or
+deliver faster, that the order is late or not dispatched, or to cancel before it arrives (a legal threat made
+only over that delay counts). false when there is anything else: a payment or refund dispute, cash asked at
+the door, a wrong, damaged or missing item, a size or address problem, not received, a delivery problem.
+
 Reply with ONLY a JSON object:
 {"decision":"close"|"update"|"keep",
+ "only_waiting": true|false,
  "do": [ ...changes as above, or empty ],
  "customer_message": "for close/update: 1 to 3 short friendly sentences to the customer, with facts only (tracking link if shipped), no ticket number needed; else null",
  "team_note": "one line for the team: what you saw and did, or what the team must do",
@@ -192,23 +266,50 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         if (!process.env.ANTHROPIC_API_KEY) return { error: 'No Anthropic key' };
         const tickets = (await db.query(
             `SELECT * FROM support_tickets WHERE status NOT IN ('Closed','Cancelled') AND COALESCE(courier_status, '') <> 'open'
-               ${only ? 'AND ref_no = ANY($1)' : ''} ORDER BY priority = 'Top' DESC, id LIMIT ${Number(limit) || 80}`, only ? [only] : [])).rows;
-        // Only tickets whose shipments, notes or comments changed since the last look.
-        const todo = [];
+               ${only ? 'AND ref_no = ANY($1)' : ''} ORDER BY priority = 'Top' DESC, id`, only ? [only] : [])).rows;
+        // Waiting tickets whose parcel has left close by rule. The rest: only those whose shipments,
+        // notes or comments changed since the last look, up to the limit.
+        const shipped = [];
+        let todo = [];
         for (const t of tickets) {
+            const gone = refundOpen(t) ? null : await parcelGone(t);
+            if (gone && WAIT_REASONS.includes(t.reason)) { shipped.push({ t, p: gone }); continue; }
             const f = await factsOf(t);
-            if (dry || only || t.ai_review_hash !== f.hash) todo.push({ t, f });
+            const maybe = gone && MAYBE_WAIT.includes(t.reason) ? gone : null;
+            // One more look at these, even if nothing else changed since the last review.
+            if (maybe) f.hash = `${f.hash}:w`;
+            if (dry || only || t.ai_review_hash !== f.hash) todo.push({ t, f, maybe });
         }
+        todo = todo.slice(0, Number(limit) || 80);
+        const total = shipped.length + todo.length;
         // A job on the Jobs page, live: a quiet automatic pass with nothing to read shows nothing.
-        const job = (!dry && (todo.length || by)) ? await require('./jobs').start('ticket_review', 'AI ticket review', { actor: by || 'Automatic', total: todo.length }) : null;
-        if (job && !todo.length) job.log(`All ${tickets.length} open tickets are unchanged since the last review`);
-        for (const { t, f } of todo) {
+        const job = (!dry && (total || by)) ? await require('./jobs').start('ticket_review', 'AI ticket review', { actor: by || 'Automatic', total }) : null;
+        if (job && !total) job.log(`All ${tickets.length} open tickets are unchanged since the last review`);
+        const told = new Set();   // orders whose customer has heard it shipped, this pass
+        for (const { t, p } of shipped) {
+            job?.now(`${ref(t.ref_no)} · ${t.order_number} has shipped`);
+            const quiet = told.has(t.order_number);
+            told.add(t.order_number);
+            const message = dry ? (quiet ? null : shippedMessage(t, p)) : await closeShipped(t, p, { quiet });
+            results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `Shipped (AWB ${p.awb})` });
+            job?.step(`${ref(t.ref_no)} closed: ${t.order_number} has shipped`, 'closed');
+        }
+        for (const { t, f, maybe } of todo) {
             job?.now(`Reading ${ref(t.ref_no)} · ${t.reason}${t.order_number ? ` · ${t.order_number}` : ''}`);
             let v;
             try { v = await decide(model, f.text, line?.id); } catch (err) {
                 results.push({ ref: ref(t.ref_no), error: err.message });
                 job?.step(`${ref(t.ref_no)}: couldn't review (${String(err.message).slice(0, 120)})`, 'errors');
                 if (require('./ai-outage').isOutage(err)) { job?.log('The AI service is unavailable; the rest waits for the next run', 'failed'); break; }
+                continue;
+            }
+            // A ticket that was only about waiting closes now the parcel has left, whatever else the model said.
+            if (maybe && v.only_waiting === true && !(Array.isArray(v.do) && v.do.length)) {
+                const quiet = told.has(t.order_number);
+                told.add(t.order_number);
+                const message = dry ? (quiet ? null : shippedMessage(t, maybe)) : await closeShipped(t, maybe, { quiet });
+                results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `Shipped (AWB ${maybe.awb})` });
+                job?.step(`${ref(t.ref_no)} closed: ${t.order_number} has shipped`, 'closed');
                 continue;
             }
             // The team's own decisions stay theirs.
@@ -264,7 +365,7 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         const n = (d) => results.filter(r => r.decision === d).length;
         const summary = `${n('close')} closed, ${n('update')} customers updated, ${n('keep')} kept for the team`;
         if (!dry && results.length) console.log(`🤖 Ticket review: ${summary}`);
-        await job?.finish(todo.length ? summary : 'Nothing changed since the last review');
+        await job?.finish(total ? summary : 'Nothing changed since the last review');
         return { results };
     } finally {
         running = false;
@@ -277,4 +378,4 @@ function start() {
     setInterval(() => review().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
 }
 
-module.exports = { review, start, factsOf };
+module.exports = { review, start, factsOf, parcelGone, shippedMessage };
