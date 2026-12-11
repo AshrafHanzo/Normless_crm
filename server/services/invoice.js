@@ -402,6 +402,15 @@ function renderQuote(doc, quote) {
     rule(y);
   });
 
+  // A zero shipping figure is not free delivery: it is billed later, so the quote has to say so.
+  const shippingLater = !(Number(quote.shipping_charge) > 0);
+  if (shippingLater) {
+    const text = 'Shipping charges will be calculated on delivery, based on the location and mode of transport.';
+    y += 8;
+    doc.font('Helvetica-Bold').fontSize(8.5).fillColor(INK).text(text, L, y, { width: W });
+    y += doc.heightOfString(text, { width: W }) + 4;
+  }
+
   if (quote.notes) {
     y += 8;
     doc.font('Helvetica-Oblique').fontSize(8.5).fillColor(MUTED)
@@ -425,7 +434,7 @@ function renderQuote(doc, quote) {
     if (!opts.shade) rule(y);
   };
   totalRow('Product Subtotal', money(quote.product_total));
-  totalRow('Shipping Charges', money(quote.shipping_charge));
+  totalRow('Shipping Charges', shippingLater ? 'Extra (see note)' : money(quote.shipping_charge));
   totalRow('GST (5%)', money(quote.gst_amount));
   totalRow('Grand Total', money(grand), { bold: true, shade: true });
   totalRow(`Advance Payable (${ADVANCE_PCT}%)`, money(advance));
@@ -436,7 +445,7 @@ function renderQuote(doc, quote) {
   if (y > 620) { doc.addPage(); y = 50; }
   y = heading('Payment terms', y);
   const terms = `${ADVANCE_PCT}% advance is payable to confirm the order and begin production. `
-    + `The balance ${100 - ADVANCE_PCT}%, including the shipping shown above, is payable before dispatch.`
+    + `The balance ${100 - ADVANCE_PCT}%${shippingLater ? '' : ', including the shipping shown above,'} is payable before dispatch.`
     + (quote.delivery_date ? ` Delivery is scheduled for ${fullDate(quote.delivery_date)}.` : '');
   doc.font('Helvetica').fontSize(9).fillColor('#333').text(terms, L, y, { width: W });
   y += doc.heightOfString(terms, { width: W }) + 18;
