@@ -770,4 +770,26 @@ router.delete('/tickets/:id', canEdit, async (req, res) => {
 });
 
 module.exports = router;
+/* ── The AI agent: preview, approve, and what it has been doing ──────────────────────────── */
+
+const aiDesk = () => require('../services/ai-desk');
+router.get('/ai/overview', async (req, res) => {
+    try { res.json(await aiDesk().overview()); } catch (err) { deskReply(res, err, 'read the AI agent\'s work'); }
+});
+router.post('/ai/preview', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await aiDesk().preview(actor(req))); } catch (err) { deskReply(res, err, 'start the preview'); }
+});
+router.get('/ai/plan', async (req, res) => {
+    try { res.json({ plan: await aiDesk().latest() }); } catch (err) { deskReply(res, err, 'read the preview'); }
+});
+router.post('/ai/plan/:id/apply', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await aiDesk().apply(tid(req), req.body?.keys, actor(req))); } catch (err) { deskReply(res, err, 'apply the preview'); }
+});
+router.post('/ai/plan/:id/discard', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await aiDesk().discard(tid(req))); } catch (err) { deskReply(res, err, 'discard the preview'); }
+});
+router.put('/ai/auto', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await aiDesk().setAuto(!!req.body?.auto, actor(req))); } catch (err) { deskReply(res, err, 'change the setting'); }
+});
+
 module.exports.VOCAB = { SOURCES, NATURES, REASONS, PAYMENTS, STATUSES, PROGRESS, ACTIONS };

@@ -142,6 +142,7 @@ export default function Support() {
           <p style={{ color: 'var(--text-muted)' }}>Returns, replacements, reships and refunds arranged by hand</p>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+          <Link className="btn btn-secondary" to="/support/ai"><Icon name="spark" size={15} /> AI agent</Link>
           <Link className="btn btn-secondary" to="/support/email"><Icon name="mail" size={15} /> Email{emailNeeds > 0 ? ` (${emailNeeds})` : ''}</Link>
           <DateRangeFilter startDate={from} endDate={to}
             onApply={(s, e) => { setFrom(s); setTo(e); t.resetPage() }}

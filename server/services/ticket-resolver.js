@@ -96,7 +96,7 @@ function messageFor(t, p) {
 let running = false;
 
 /** One pass over the open tickets. Returns what it closed. */
-async function sweep({ dry = false, by = null } = {}) {
+async function sweep({ dry = false, by = null, only = null } = {}) {
     if (running) return { busy: true };
     running = true;
     const closed = [];
@@ -106,6 +106,7 @@ async function sweep({ dry = false, by = null } = {}) {
               WHERE status NOT IN ('Closed','Cancelled') AND order_number IS NOT NULL
                 AND reason = ANY($1) AND COALESCE(courier_status, '') <> 'open'
               ORDER BY id`, [[...new Set([...ON_DELIVERY, ...ON_PICKUP])]])).rows;
+        if (only) tickets.splice(0, tickets.length, ...tickets.filter(t => only.includes(t.id)));
         // On the Jobs page only when it closes something, or someone started it by hand.
         let job = (!dry && by) ? await require('./jobs').start('ticket_resolver', 'Close delivered / shipped tickets', { actor: by, total: tickets.length }) : null;
         for (const t of tickets) {
@@ -113,7 +114,7 @@ async function sweep({ dry = false, by = null } = {}) {
             const p = await parcelOf(t.order_number);
             const v = verdict(t, p);
             if (!v) { job?.step(null, 'open'); continue; }
-            closed.push({ ref: ref(t.ref_no), order: t.order_number, reason: t.reason, why: v.why });
+            closed.push({ id: t.id, ref: ref(t.ref_no), order: t.order_number, reason: t.reason, why: v.why, message: messageFor(t, p) });
             if (dry) continue;
             if (!job) job = await require('./jobs').start('ticket_resolver', 'Close delivered / shipped tickets', { actor: 'Automatic', total: tickets.length });
             job.step(`${ref(t.ref_no)} closed: ${v.why}`, 'closed');
@@ -145,8 +146,9 @@ async function sweep({ dry = false, by = null } = {}) {
 }
 
 function start() {
-    setTimeout(() => sweep().catch(e => console.error('ticket resolver:', e.message)), 3 * 60_000);
-    setInterval(() => sweep().catch(e => console.error('ticket resolver:', e.message)), EVERY_MS);
+    const run = async () => (await require('./ai-desk').autoOn()) && sweep();
+    setTimeout(() => run().catch(e => console.error('ticket resolver:', e.message)), 3 * 60_000);
+    setInterval(() => run().catch(e => console.error('ticket resolver:', e.message)), EVERY_MS);
 }
 
 module.exports = { sweep, verdict, start, messageFor };

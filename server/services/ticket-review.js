@@ -45,6 +45,9 @@ const refundOpen = (t) => !!t.refund_status && !['rejected', 'withdrawn'].includ
 // Asked for in words: "AWB cancelled" or "cancelled by seller" in a request is not the customer asking.
 const ASKS_CANCEL = /\b(want(s|ed)?|ask(s|ed)?|confirm(s|ed)?|request(s|ed)?|decided|demand(s|ed)?)\b[^.]{0,30}\b(to cancel|cancellation|cancel (the |my |this |her |his |their )?order)|\bplease cancel\b/i;
 const wantsCancel = (t) => /cancel/i.test(t.reason || '') || ASKS_CANCEL.test(t.request || '');
+// A ticket raised to get an order out first. A booked parcel settles it (it is picked up within a day),
+// even where the customer said they would cancel otherwise: cancelling has its own ticket.
+const isPriority = (t) => t.reason === 'Priority order' || /^\s*priority order\b/i.test(t.request || '');
 
 /**
  * The order's parcel, once it is booked with a courier (AWB made), on its way, or delivered since the
@@ -63,12 +66,12 @@ async function parcelGone(t) {
         return s.delivered_at && new Date(s.delivered_at) > new Date(t.created_at) ? { awb: s.awb, bucket: 'delivered', at: s.delivered_at, url: s.url } : null;
     }
     if (MOVING.includes(s.bucket) || (s.bucket === 'waiting_pickup' && !!s.picked_up_at)) return { awb: s.awb, bucket: s.bucket, url: s.url };
-    return s.bucket === 'waiting_pickup' && !wantsCancel(t) ? { awb: s.awb, bucket: 'booked', url: s.url } : null;
+    return s.bucket === 'waiting_pickup' && (isPriority(t) || !wantsCancel(t)) ? { awb: s.awb, bucket: 'booked', url: s.url } : null;
 }
 
 /** What the customer is told when a ticket about waiting closes because the parcel is booked or gone. */
 function shippedMessage(t, p) {
-    const cancel = wantsCancel(t);
+    const cancel = wantsCancel(t) && !isPriority(t);
     if (p.bucket === 'booked') {
         return `Your order ${t.order_number} is booked with the courier and will be picked up soon. Tracking ID ${p.awb}: ${p.url} It will show movement once the courier collects it. Sorry for the wait.`;
     }
@@ -276,12 +279,62 @@ async function decide(model, facts, lineId) {
     return v;
 }
 
+/** Carry out one decision on a ticket: its changes, the ticket, the comment and the customer's message. */
+async function applyDecision({ t, v, hash, decision, msg, todoChanges, job = null }) {
+            // The changes it decided to make, in the shipment details, on the ticket's own order.
+            if (todoChanges.length) {
+                const actions = require('./ticket-actions');
+                const owner = { trusted: true, convId: t.wa_conversation_id, phone: t.customer_phone, threadId: t.email_thread_id, email: t.customer_email };
+                for (const d of todoChanges) {
+                    job?.now?.(`${ref(t.ref_no)}: ${d.tool === 'change_size' ? `size ${d.from_size || ''} → ${d.to_size}` : 'new address'} in the shipment details`);
+                    const r = d.tool === 'change_size'
+                        ? await actions.changeSize({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }))
+                        : await actions.changeAddress({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }));
+                    if (r.error || r.not_in_stock || (!r.size_changed && !r.address_changed)) {
+                        // It couldn't: the team takes it, and the customer hears nothing new yet.
+                        decision = 'keep'; msg = '';
+                        v.team_note = `${v.team_note || ''} Tried ${d.tool.replace('_', ' ')} but: ${r.error || r.note || (r.not_in_stock ? `not in stock (in stock: ${(r.sizes_in_stock || []).join(', ')})` : 'no change made')}`.trim();
+                        break;
+                    }
+                    job?.log(`${ref(t.ref_no)}: ${r.size_changed || 'address changed'} in the shipment details`, 'closed');
+                }
+            }
+            const WORD = { close: 'closed', update: 'updated', keep: 'kept' };
+            job?.step(`${ref(t.ref_no)} ${WORD[decision]}: ${String(v.team_note || '').slice(0, 220)}`, WORD[decision]);
+
+            await db.query(`UPDATE support_tickets SET ai_review_hash = $2, ai_reviewed_at = CURRENT_TIMESTAMP, ai_review = $3 WHERE id = $1`,
+                [t.id, hash, `${decision}: ${String(v.team_note || '').slice(0, 400)}`]);
+            if (decision === 'keep') return decision;
+            if (decision === 'close') {
+                const action = ['Shipped', 'Refunded'].includes(v.action) && !t.action ? v.action : null;
+                await db.query(
+                    `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = COALESCE($2, action),
+                            resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
+                            ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP
+                      WHERE id = $1 AND status NOT IN ('Closed','Cancelled')`,
+                    [t.id, action, `[AI agent] Closed: ${String(v.team_note || '').slice(0, 300)}`]);
+            }
+            await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
+                [t.id, `${decision === 'close' ? 'Closed by the AI agent' : 'AI agent update'}: ${v.team_note || ''}${msg ? `\nTold the customer: "${msg}"` : ''}`]);
+            if (msg) {
+                const row = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
+                await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
+                await require('./nl-agent').ticketUpdated(row, row, { message: msg }).catch(err => console.error('ticket review message:', err.message));
+            }
+    return decision;
+}
+
 let running = false;
 
 /** One pass. `dry` decides but changes nothing; `only` limits it to these ticket numbers. */
-async function review({ dry = false, only = null, limit = 80, by = null } = {}) {
+/**
+ * `plan` is a preview for approval: it picks the same tickets a real run would, changes nothing, and
+ * gives back what applyPlan() needs to carry out exactly what was shown.
+ */
+async function review({ dry = false, plan = false, only = null, skip = [], limit = 80, by = null, onProgress = null } = {}) {
     if (running) return { busy: true };
     running = true;
+    if (plan) dry = true;
     const results = [];
     try {
         await ensureSchema();
@@ -299,13 +352,15 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         const shipped = [];
         let todo = [];
         for (const t of tickets) {
+            if (skip.includes(t.id)) continue;
             const gone = refundOpen(t) ? null : await parcelGone(t);
-            if (gone && WAIT_REASONS.includes(t.reason)) { shipped.push({ t, p: gone }); continue; }
+            if (gone && (WAIT_REASONS.includes(t.reason) || isPriority(t))) { shipped.push({ t, p: gone }); continue; }
             const f = await factsOf(t);
             const maybe = gone && MAYBE_WAIT.includes(t.reason) ? gone : null;
             // One more look at these, even if nothing else changed since the last review.
             if (maybe) f.hash = `${f.hash}:w`;
-            if (dry || only || t.ai_review_hash !== f.hash) todo.push({ t, f, maybe });
+            if ((dry && !plan) || only || t.ai_review_hash !== f.hash) todo.push({ t, f, maybe });
+            else if (plan && t.ai_review) results.push({ id: t.id, ref: ref(t.ref_no), reason: t.reason, order: t.order_number, unchanged: true, decision: 'keep', note: String(t.ai_review).replace(/^\w+: /, '') });
         }
         todo = todo.slice(0, Number(limit) || 80);
         const total = shipped.length + todo.length;
@@ -313,15 +368,20 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
         const job = (!dry && (total || by)) ? await require('./jobs').start('ticket_review', 'AI ticket review', { actor: by || 'Automatic', total }) : null;
         if (job && !total) job.log(`All ${tickets.length} open tickets are unchanged since the last review`);
         const told = new Set();   // orders whose customer has heard it shipped, this pass
+        let done = 0;
+        const progress = () => onProgress?.(++done, total);
         for (const { t, p } of shipped) {
+            progress();
             job?.now(`${ref(t.ref_no)} · ${t.order_number} is booked or shipped`);
             const quiet = told.has(t.order_number);
             told.add(t.order_number);
             const message = dry ? (quiet ? null : shippedMessage(t, p)) : await closeShipped(t, p, { quiet });
-            results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `${p.bucket === 'booked' ? 'Booked' : 'Shipped'} (AWB ${p.awb})` });
+            results.push({ id: t.id, ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `${p.bucket === 'booked' ? 'Booked' : 'Shipped'} (AWB ${p.awb})`,
+                apply: plan ? { kind: 'shipped', p, quiet } : undefined });
             job?.step(`${ref(t.ref_no)} closed: ${t.order_number} ${p.bucket === 'booked' ? 'is booked' : 'has shipped'}`, 'closed');
         }
         for (const { t, f, maybe } of todo) {
+            progress();
             job?.now(`Reading ${ref(t.ref_no)} · ${t.reason}${t.order_number ? ` · ${t.order_number}` : ''}`);
             let v;
             try { v = await decide(model, f.text, line?.id); } catch (err) {
@@ -335,7 +395,8 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
                 const quiet = told.has(t.order_number);
                 told.add(t.order_number);
                 const message = dry ? (quiet ? null : shippedMessage(t, maybe)) : await closeShipped(t, maybe, { quiet });
-                results.push({ ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `Shipped (AWB ${maybe.awb})` });
+                results.push({ id: t.id, ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision: 'close', message, note: `Shipped (AWB ${maybe.awb})`,
+                    apply: plan ? { kind: 'shipped', p: maybe, quiet } : undefined });
                 job?.step(`${ref(t.ref_no)} closed: ${t.order_number} has shipped`, 'closed');
                 continue;
             }
@@ -346,48 +407,10 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
                 || (t.reason === 'Legal complaint' && !delivered))) decision = v.customer_message ? 'update' : 'keep';
             let msg = String(v.customer_message || '').trim();
             const todoChanges = (Array.isArray(v.do) ? v.do : []).filter(d => ['change_size', 'change_address'].includes(d?.tool));
-            results.push({ ref: ref(t.ref_no), reason: t.reason, decision, message: msg || null, note: v.team_note || null, do: todoChanges.length ? todoChanges : undefined });
+            results.push({ id: t.id, ref: ref(t.ref_no), reason: t.reason, order: t.order_number, decision, message: msg || null, note: v.team_note || null, do: todoChanges.length ? todoChanges : undefined,
+                apply: plan ? { kind: 'decision', v, hash: f.hash, todoChanges } : undefined });
             if (dry) continue;
-            // The changes it decided to make, in the shipment details, on the ticket's own order.
-            if (todoChanges.length) {
-                const actions = require('./ticket-actions');
-                const owner = { trusted: true, convId: t.wa_conversation_id, phone: t.customer_phone, threadId: t.email_thread_id, email: t.customer_email };
-                for (const d of todoChanges) {
-                    job?.now(`${ref(t.ref_no)}: ${d.tool === 'change_size' ? `size ${d.from_size || ''} → ${d.to_size}` : 'new address'} in the shipment details`);
-                    const r = d.tool === 'change_size'
-                        ? await actions.changeSize({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }))
-                        : await actions.changeAddress({ ...d, order_number: t.order_number }, owner).catch(e => ({ error: e.message }));
-                    if (r.error || r.not_in_stock || (!r.size_changed && !r.address_changed)) {
-                        // It couldn't: the team takes it, and the customer hears nothing new yet.
-                        decision = 'keep'; msg = '';
-                        v.team_note = `${v.team_note || ''} Tried ${d.tool.replace('_', ' ')} but: ${r.error || r.note || (r.not_in_stock ? `not in stock (in stock: ${(r.sizes_in_stock || []).join(', ')})` : 'no change made')}`.trim();
-                        break;
-                    }
-                    job?.log(`${ref(t.ref_no)}: ${r.size_changed || 'address changed'} in the shipment details`, 'closed');
-                }
-            }
-            const WORD = { close: 'closed', update: 'updated', keep: 'kept' };
-            job?.step(`${ref(t.ref_no)} ${WORD[decision]}: ${String(v.team_note || '').slice(0, 220)}`, WORD[decision]);
-
-            await db.query(`UPDATE support_tickets SET ai_review_hash = $2, ai_reviewed_at = CURRENT_TIMESTAMP, ai_review = $3 WHERE id = $1`,
-                [t.id, f.hash, `${decision}: ${String(v.team_note || '').slice(0, 400)}`]);
-            if (decision === 'keep') continue;
-            if (decision === 'close') {
-                const action = ['Shipped', 'Refunded'].includes(v.action) && !t.action ? v.action : null;
-                await db.query(
-                    `UPDATE support_tickets SET status = 'Closed', progress = 'Completed', action = COALESCE($2, action),
-                            resolved_on = (now() AT TIME ZONE 'Asia/Kolkata')::date,
-                            ops_note = TRIM(BOTH ' ' FROM CONCAT(ops_note, ' ', $3::text)), updated_at = CURRENT_TIMESTAMP
-                      WHERE id = $1 AND status NOT IN ('Closed','Cancelled')`,
-                    [t.id, action, `[AI agent] Closed: ${String(v.team_note || '').slice(0, 300)}`]);
-            }
-            await db.query(`INSERT INTO comments (entity, entity_id, body, created_by, mentions) VALUES ('support_ticket', $1, $2, 'ai-agent', '[]')`,
-                [t.id, `${decision === 'close' ? 'Closed by the AI agent' : 'AI agent update'}: ${v.team_note || ''}${msg ? `\nTold the customer: "${msg}"` : ''}`]);
-            if (msg) {
-                const row = (await db.query('SELECT * FROM support_tickets WHERE id = $1', [t.id])).rows[0];
-                await db.query(`UPDATE support_tickets SET customer_message = $2, customer_message_at = CURRENT_TIMESTAMP, customer_message_by = 'ai-agent' WHERE id = $1`, [t.id, msg]);
-                await require('./nl-agent').ticketUpdated(row, row, { message: msg }).catch(err => console.error('ticket review message:', err.message));
-            }
+            await applyDecision({ t, v, hash: f.hash, decision, msg, todoChanges, job });
         }
         const n = (d) => results.filter(r => r.decision === d).length;
         const summary = `${n('close')} closed, ${n('update')} customers updated, ${n('keep')} kept for the team`;
@@ -401,8 +424,49 @@ async function review({ dry = false, only = null, limit = 80, by = null } = {}) 
 
 function start() {
     // Soon after start-up: a deploy or a memory restart must not keep pushing the first pass back.
-    setTimeout(() => review().catch(e => console.error('ticket review:', e.message)), 3 * 60_000);
-    setInterval(() => review().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
+    // Off when the team wants to approve every pass from Support → AI agent.
+    // A cancelled AWB reopens its ticket either way: nothing is sent.
+    const run = async () => ((await require('./ai-desk').autoOn()) ? review() : ensureSchema().then(reopenCancelled));
+    setTimeout(() => run().catch(e => console.error('ticket review:', e.message)), 3 * 60_000);
+    setInterval(() => run().catch(e => console.error('ticket review:', e.message)), EVERY_MS);
 }
 
-module.exports = { review, start, factsOf, parcelGone, shippedMessage, reopenCancelled };
+/**
+ * Carry out the approved lines of a preview. A ticket that was closed, or changed since the preview
+ * (a new comment, the parcel moved), is left for the next look.
+ */
+async function applyPlan(items, { job = null } = {}) {
+    if (running) return { busy: true };
+    running = true;
+    const out = { closed: 0, updated: 0, kept: 0, skipped: [] };
+    try {
+        await ensureSchema();
+        for (const it of items) {
+            const a = it.apply;
+            const left = (why) => { out.skipped.push({ ref: it.ref, why }); job?.step(`${it.ref} left alone: ${why}`, 'kept'); };
+            const t = (await db.query(`SELECT * FROM support_tickets WHERE id = $1 AND status NOT IN ('Closed','Cancelled')`, [it.id])).rows[0];
+            if (!t) { left('already closed'); continue; }
+            try {
+                if (a.kind === 'shipped') {
+                    const p = refundOpen(t) ? null : await parcelGone(t);
+                    if (!p || p.awb !== a.p.awb) { left('the parcel changed since the preview'); continue; }
+                    // One message per order: quiet only if another line of this order carries it.
+                    const quiet = a.quiet && items.some(x => x !== it && x.order === it.order && x.apply?.kind === 'shipped' && !x.apply.quiet);
+                    await closeShipped(t, p, { quiet });
+                    out.closed++; job?.step(`${it.ref} closed: ${it.note}`, 'closed');
+                } else {
+                    const f = await factsOf(t);
+                    if (f.hash !== String(a.hash).replace(/:w$/, '')) { left('it changed since the preview'); continue; }
+                    const decision = await applyDecision({ t, v: { ...a.v }, hash: a.hash, decision: it.decision, msg: it.message || '', todoChanges: a.todoChanges || [], job });
+                    const word = { close: 'closed', update: 'updated', keep: 'kept' }[decision];
+                    out[word]++; job?.step(`${it.ref} ${word}`, word);
+                }
+            } catch (err) { left(err.message); }
+        }
+        return out;
+    } finally {
+        running = false;
+    }
+}
+
+module.exports = { review, applyPlan, reviewing: () => running, start, factsOf, parcelGone, shippedMessage, reopenCancelled };

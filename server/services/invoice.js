@@ -103,17 +103,24 @@ function documentHeader(doc, order, { title, number, date, numberLabel }) {
   doc.text(`State: ${SELLER.state} (${SELLER.stateCode})`, 40, 215);
 
   doc.fontSize(9).fillColor('#888').text('BILLED TO', 320, 132);
-  doc.fontSize(10).fillColor('#1a1a1a').text(order.billing_name || order.customer_name || '-', 320, 146);
+  // Each entry starts below the measured height of the one before it: a company name or an address
+  // can run to any number of lines, and a fixed offset printed the GSTIN across it.
+  let by = 146;
+  const buyer = (text, gap = 1) => {
+    doc.text(text, 320, by, { width: 235 });
+    by += doc.heightOfString(text, { width: 235 }) + gap;
+  };
+  doc.fontSize(10).fillColor('#1a1a1a');
+  buyer(order.billing_name || order.customer_name || '-', 3);
   doc.fontSize(9).fillColor('#444');
-  let by = 160;
-  if (order.contact_person) { doc.text(order.contact_person, 320, by, { width: 235 }); by += 13; }
-  doc.text(order.billing_address || order.delivery_location || '-', 320, by, { width: 235 });
-  by += 28;
-  doc.text(`GSTIN: ${order.gst_number || 'Unregistered'}`, 320, by); by += 13;
-  doc.text(`Place of Supply: ${order.place_of_supply || SELLER.state}`, 320, by); by += 13;
-  doc.text(`Phone: ${order.billing_mobile || order.contact_number || '-'}`, 320, by);
+  if (order.contact_person) buyer(order.contact_person, 2);
+  buyer(order.billing_address || order.delivery_location || '-', 5);
+  buyer(`GSTIN: ${order.gst_number || 'Unregistered'}`);
+  buyer(`Place of Supply: ${order.place_of_supply || SELLER.state}`);
+  buyer(`Phone: ${order.billing_mobile || order.contact_number || '-'}`);
 
-  return 250;
+  // A short address keeps the table where it has always been; a long one pushes it down.
+  return Math.max(250, Math.ceil(by) + 14);
 }
 
 /** The line-item table. Returns the y below it. */
@@ -136,14 +143,16 @@ function itemsTable(doc, order, y) {
     : [{ product: order.product, color: order.color, qty: order.qty, unit_price: order.unit_price, product_total: order.product_total }];
 
   doc.fontSize(9).fillColor('#1a1a1a');
+  const rowHeight = (text) => Math.max(16, doc.heightOfString(text, { width: 190 }) + 5);
   items.forEach((it, i) => {
     doc.text(String(i + 1), 40, y, { width: 20 });
-    doc.text(`${it.product || '-'}${it.color ? ` (${it.color})` : ''}`, 65, y, { width: 190 });
+    const desc = `${it.product || '-'}${it.color ? ` (${it.color})` : ''}`;
+    doc.text(desc, 65, y, { width: 190 });
     doc.text(it.hsn || HSN_CODE, 260, y, { width: 50 });
     doc.text(String(it.qty || 0), 315, y, { width: 40, align: 'right' });
     doc.text(money(it.unit_price), 360, y, { width: 60, align: 'right' });
     doc.text(money(it.product_total), 460, y, { width: 95, align: 'right' });
-    y += 16;
+    y += rowHeight(desc);
   });
   // Charged on to the customer, so it is named on the bill rather than folded into a product rate
   // nobody can reconcile. Printed by the proforma and the tax invoice alike, which share this table.
@@ -156,7 +165,7 @@ function itemsTable(doc, order, y) {
   for (const c of chargesOf(order)) {
     doc.text(c.label, 65, y, { width: 190 });
     doc.text(money(c.amount), 460, y, { width: 95, align: 'right' });
-    y += 16;
+    y += rowHeight(c.label);
   }
   if (order.shipping) {
     doc.text('Shipping & Handling', 65, y, { width: 190 });
