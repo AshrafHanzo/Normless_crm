@@ -1308,6 +1308,34 @@ async function productChoices() {
         .sort((a, b) => b.waiting - a.waiting);
 }
 
+/**
+ * Everyone in the top group (top-priority and urgent tickets, customers cancelling over the delay)
+ * who is waiting for a piece we can send, whatever the product: what the team should bring in
+ * first. Needs the same reading of the tickets as an allocation, so it is as slow as one on the
+ * first look and quick after (the AI's reads are kept on the tickets). Nothing is saved.
+ */
+async function priorityWaiting() {
+    await ensureSchema();
+    const stocked = new Set((await productChoices()).map(p => clean(p.product).toLowerCase()));
+    const units = (await candidates(stocked)).filter(u => u.tier === 1 && !u.blocked && !u.wait_return && !u.no_courier && !u.on_hold && !u.shopify_hold);
+    units.sort((a, b) => new Date(a.ordered_at) - new Date(b.ordered_at));
+    const need = new Map();
+    for (const u of units) for (const n of u.needs) {
+        const k = `${n.product}|${n.size || 'One size'}`;
+        const e = need.get(k) || { product: n.product, size: n.size || 'One size', qty: 0, orders: 0 };
+        e.qty += n.qty; e.orders++;
+        need.set(k, e);
+    }
+    return {
+        orders: units.map(u => ({
+            order_number: u.order_number, ticket_ref: u.ticket_ref || null, ordered_at: u.ordered_at, customer: u.customer || null,
+            city: u.city || null, how: u.how, payment: u.payment, note: u.note || null, needs: u.needs, others: u.others || [],
+        })),
+        needs: [...need.values()].sort((a, b) => a.product.localeCompare(b.product) || sizeRank(a.size) - sizeRank(b.size)),
+        pieces: [...need.values()].reduce((n, x) => n + x.qty, 0),
+    };
+}
+
 /** A Prepare failure in plain words, and what the team does about it. */
 function failReason(error, other = null) {
     const e = String(error || '');
@@ -1381,7 +1409,7 @@ async function pickSheet(batchId, tiers = null) {
 }
 
 module.exports = {
-    pickSheet, undo, undoPreview, setUrgent,
+    pickSheet, undo, undoPreview, setUrgent, priorityWaiting,
     ensureSchema, preview, save, setCancelWhy, failReason, failFix, list, get, discard, setRowNeeds, prepare, moveToPickup, duplicateCheck, productChoices, pickList,
     // for tests
     _internal: { sizeSwap, ticketNeeds, allocate, sizeOf },

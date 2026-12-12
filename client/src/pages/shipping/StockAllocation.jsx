@@ -91,6 +91,29 @@ export default function StockAllocation({ canManage, changed, open }) {
     toast.success(urgent === false ? 'Saved: not urgent' : 'The AI decides again')
     runPreview()
   }
+  // What the top group is waiting for: offered before any stock is typed, to add as lines.
+  const [prio, setPrio] = useState(null)
+  const [prioBusy, setPrioBusy] = useState(false)
+  const loadPrio = useCallback(async () => {
+    setPrioBusy(true)
+    const r = await apiFetch('/api/stock-allocation/priority')
+    setPrioBusy(false)
+    setPrio(r && !r.error ? r : { error: r?.error || 'Could not read the priority orders' })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  useEffect(() => { loadPrio() }, [loadPrio])
+  // Lines for what they need; a size already typed keeps its quantity.
+  const addNeeds = (needs) => {
+    setLines(ls => {
+      const have = ls.filter(l => !l.combo && l.product)
+      const fresh = needs.filter(n => !have.some(l => l.product === n.product && (l.size || 'One size') === n.size))
+        .map(n => ({ product: n.product, size: n.size === 'One size' ? '' : n.size, qty: String(n.qty) }))
+      if (!fresh.length) return ls
+      return [...ls.filter(l => l.combo || l.product || l.qty), ...fresh]
+    })
+    setPreview(null)
+    toast.success('Added. Change each number to what actually came in.')
+  }
   const saveBatch = async () => {
     setBusy('save')
     const r = await apiFetch('/api/stock-allocation/batches', { method: 'POST', body: JSON.stringify({ stock }) })
@@ -103,6 +126,7 @@ export default function StockAllocation({ canManage, changed, open }) {
 
   return (
     <>
+      <PrioritySuggestions prio={prio} busy={prioBusy} onReload={loadPrio} onAdd={canManage ? addNeeds : null} />
       <section className="ship-card">
         <div>
           <h3 style={{ margin: 0, fontSize: 16 }}>New stock in hand</h3>
@@ -246,6 +270,65 @@ function Summary({ summary, rows }) {
       <p className="packed-sub" style={{ margin: 0, maxWidth: 'none' }}>
         {groups.filter(g => g.all.length).map(g => `${['', 'Top priority', 'Tickets', 'Waiting labels', 'Pending AWB', 'Auto-cancelled'][g.t]}: ${g.given.length} of ${g.all.length}`).join(' · ')}
       </p>
+    </section>
+  )
+}
+
+/**
+ * The customers who go first, shown before stock is typed: what each is waiting for, the totals per
+ * product and size, and a button that adds those as stock lines.
+ */
+function PrioritySuggestions({ prio, busy, onReload, onAdd }) {
+  const [all, setAll] = useState(false)
+  if (!prio) return <section className="ship-card"><div className="packed-sub" style={{ margin: 0 }}>Looking for priority orders…</div></section>
+  if (prio.error) return <section className="ship-card"><div className="ship-err"><span>{prio.error}</span></div><button className="btn btn-secondary btn-sm" onClick={onReload}>Try again</button></section>
+  if (!prio.orders.length) return null
+  const byProduct = prio.needs.reduce((m, n) => { (m[n.product] = m[n.product] || []).push(n); return m }, {})
+  const shown = all ? prio.orders : prio.orders.slice(0, 6)
+  return (
+    <section className="ship-card" style={{ borderLeft: '4px solid var(--danger)', background: 'color-mix(in srgb, var(--danger) 5%, transparent)' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+        <div style={{ flex: 1, minWidth: 240 }}>
+          <h3 style={{ margin: 0, fontSize: 16 }}>Priority orders waiting <span className="status-badge cancelled" style={{ marginLeft: 6 }}>{prio.orders.length}</span></h3>
+          <p className="packed-sub" style={{ margin: '4px 0 0', maxWidth: 'none' }}>
+            Top-priority tickets, customers the AI reads as urgent, and those cancelling over the delay: {plural(prio.pieces, 'piece')} to send first.
+            Add them as stock lines, then set each number to what actually arrived.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn btn-secondary btn-sm" onClick={onReload} disabled={busy}>{busy ? 'Checking…' : 'Refresh'}</button>
+          {onAdd && <button className="btn btn-primary btn-sm" onClick={() => onAdd(prio.needs)}><Icon name="plus" size={14} /> Add all to stock</button>}
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 }}>
+        {Object.entries(byProduct).map(([product, sizes]) => (
+          <div key={product} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: 'var(--surface, transparent)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <strong style={{ fontSize: 14 }}>{product}</strong>
+              {onAdd && <button className="mini-btn" onClick={() => onAdd(sizes)}>Add</button>}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+              {sizes.map(n => (
+                <span key={n.size} className="ship-chip" title={`${plural(n.orders, 'order')} need ${n.size}`}>{n.size} <b>× {n.qty}</b></span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        {shown.map(o => (
+          <div key={o.order_number} style={{ display: 'grid', gridTemplateColumns: 'minmax(150px, 1fr) minmax(0, 2fr) auto', gap: 12, alignItems: 'center', fontSize: 13, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
+            <span><b>{o.order_number}</b>{o.ticket_ref ? <span className="packed-sub" style={{ display: 'inline', margin: 0 }}> · {ticketRef(o.ticket_ref)}</span> : null}
+              <span className="packed-sub" style={{ display: 'block', margin: 0 }}>{[o.customer, o.city].filter(Boolean).join(' · ')}{o.ordered_at ? ` · ordered ${day(o.ordered_at)}` : ''}</span></span>
+            <span>{o.needs.map((n, i) => <span key={i} style={{ display: 'block' }}>{n.product} · {n.size || 'One size'} × {n.qty}</span>)}
+              {o.note && <span className="packed-sub" style={{ display: 'block', margin: 0 }}>{o.note}</span>}</span>
+            <span className="status-badge pending">{HOW[o.how]?.text || o.how}</span>
+          </div>
+        ))}
+        {prio.orders.length > 6 && <button className="mini-btn" style={{ alignSelf: 'flex-start' }} onClick={() => setAll(a => !a)}>{all ? 'Show fewer' : `Show all ${prio.orders.length}`}</button>}
+      </div>
     </section>
   )
 }

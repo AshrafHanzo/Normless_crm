@@ -28,6 +28,11 @@ router.get('/products', async (req, res) => {
     try { res.json({ products: await alloc.productChoices() }); } catch (err) { fail(res, err, 'list the products'); }
 });
 
+/** GET /priority — who in the top group is waiting, and for which pieces. Reads only. */
+router.get('/priority', async (req, res) => {
+    try { res.json(await alloc.priorityWaiting()); } catch (err) { fail(res, err, 'list the priority orders'); }
+});
+
 /** POST /preview { stock } — who would get the pieces, nothing saved. */
 router.post('/preview', async (req, res) => {
     try { res.json(await alloc.preview(req.body?.stock)); } catch (err) { fail(res, err, 'work out the allocation'); }
