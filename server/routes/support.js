@@ -42,6 +42,9 @@ const PAYMENTS = ['Paid', 'Pending', 'Not applicable'];
 // Cancelled: the customer no longer wants it (the AI agent cancels a ticket when they say so).
 const STATUSES = ['Open', 'Closed', 'Cancelled'];
 const FINISHED = `status IN ('Closed','Cancelled')`;
+// A top-priority ticket nobody has started lives in the Top priority tab only; once someone starts
+// it, it moves to In progress like any other.
+const TOP_WAITING = `(priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')`;
 const PROGRESS = ['Pending', 'In Progress', 'Completed'];
 const ACTIONS = [
     'Return Initiated', 'Replacement Initiated', 'Reshipped', 'Size Updated', 'Address Changed',
@@ -176,9 +179,9 @@ router.get('/tickets', async (req, res) => {
         else if (!search) where.push(`(${FINISHED} OR NOT ${LATER(1)})`);
         // Keeps $1 typed in the count query when nothing else uses it.
         else where.push(`$1::text IS NOT NULL`);
-        if (view === 'open') where.push(`NOT ${FINISHED}`);
+        if (view === 'open') where.push(`NOT ${FINISHED} AND NOT ${TOP_WAITING}`);
         else if (view === 'closed') where.push(FINISHED);
-        else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress'`);
+        else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress' AND NOT ${TOP_WAITING}`);
         else if (view === 'in_progress') where.push(`NOT ${FINISHED} AND progress = 'In Progress'`);
         // Top priority is what nobody has started yet: once a ticket is In progress it leaves the tab.
         else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress'`);
@@ -213,7 +216,7 @@ router.get('/tickets', async (req, res) => {
 
         // The whole desk at a glance, not just the page being looked at.
         const s = (await db.query(
-            `SELECT COUNT(*) FILTER (WHERE NOT ${FINISHED})::int AS open,
+            `SELECT COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${TOP_WAITING})::int AS open,
                     COUNT(*) FILTER (WHERE ${FINISHED})::int AS closed,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
@@ -221,7 +224,7 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND (refund_status = 'proposed' OR ready_at IS NOT NULL))::int AS refunds,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND assigned_to = $1)::int AS mine,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND courier_status = 'open')::int AS courier,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS pending,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND COALESCE(progress, 'Pending') <> 'In Progress' AND NOT ${TOP_WAITING})::int AS pending,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND progress = 'In Progress')::int AS in_progress,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${LATER(1)})::int AS later,
                     COUNT(*)::int AS total
@@ -243,7 +246,7 @@ router.get('/open-count', async (req, res) => {
                FROM support_tickets
               WHERE NOT ${FINISHED} AND NOT ${LATER(1)}
                 AND COALESCE(progress, 'Pending') <> 'In Progress'
-                AND priority IS DISTINCT FROM 'Top' AND reason IS DISTINCT FROM 'Priority order'`);
+                AND NOT ${TOP_WAITING}`);
         res.json({ open: r.rows[0].open, stale: r.rows[0].stale });
     } catch (err) {
         console.error('support open-count error:', err);
