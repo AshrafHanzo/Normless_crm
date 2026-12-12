@@ -59,7 +59,9 @@ function ItemLines({ lines, setLines, disabled }) {
       {lines.map((l, k) => (
         <div key={k} style={{ display: 'grid', gridTemplateColumns: '18px minmax(0,1fr) 220px 76px 150px', gap: 10, alignItems: 'center' }}>
           <input type="checkbox" checked={l.include} disabled={disabled} title="Send this item" onChange={e => set(k, { include: e.target.checked })} />
-          <span style={{ fontSize: 13, opacity: l.include ? 1 : 0.5 }}><b>{l.title}</b>{l.copy ? <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · extra</span> : <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · ordered {l.variant || '—'} × {l.ordered_qty}</span>}</span>
+          {l.custom ? (
+            <input className="input" value={l.title} placeholder="Item name, e.g. Doom Legacy Tee" disabled={disabled || !l.include} onChange={e => set(k, { title: e.target.value })} />
+          ) : <span style={{ fontSize: 13, opacity: l.include ? 1 : 0.5 }}><b>{l.title}</b>{l.copy ? <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · extra</span> : <span className="packed-sub" style={{ ...sub, display: 'inline' }}> · ordered {l.variant || '—'} × {l.ordered_qty}</span>}</span>}
           {(l.variants || []).length ? (
             <select className="input" value={l.variant_id || ''} disabled={disabled || !l.include} onChange={e => set(k, { variant_id: e.target.value })}>
               {(l.variants || []).map(v => <option key={v.id} value={v.id}>{v.title}{v.stock != null ? ` · ${v.stock} in stock` : ''}</option>)}
@@ -70,14 +72,16 @@ function ItemLines({ lines, setLines, disabled }) {
           <input className="input" type="number" min="1" value={l.quantity} disabled={disabled || !l.include} onChange={e => set(k, { quantity: e.target.value })} />
           <span style={{ display: 'flex', gap: 4 }}>
             <button type="button" className="mini-btn" disabled={disabled} title="Add another of this product" onClick={() => setLines(ls => [...ls.slice(0, k + 1), { ...l, copy: true, include: true, quantity: 1 }, ...ls.slice(k + 1)])}>+ Duplicate</button>
-            {l.copy && <button type="button" className="mini-btn" disabled={disabled} onClick={() => setLines(ls => ls.filter((_, i) => i !== k))}>Remove</button>}
+            {(l.copy || l.custom) && <button type="button" className="mini-btn" disabled={disabled} onClick={() => setLines(ls => ls.filter((_, i) => i !== k))}>Remove</button>}
           </span>
         </div>
       ))}
+      <button type="button" className="mini-btn" style={{ alignSelf: 'flex-start' }} disabled={disabled}
+        onClick={() => setLines(ls => [...ls, { custom: true, include: true, title: '', variant_title: '', variants: [], quantity: 1 }])}>+ Add a custom item</button>
     </div>
   )
 }
-const chosenItems = (lines) => lines.filter(l => l.include && Number(l.quantity) > 0)
+const chosenItems = (lines) => lines.filter(l => l.include && Number(l.quantity) > 0 && String(l.title || '').trim())
   .map(l => ({ title: l.title, quantity: Number(l.quantity), variant_title: (l.variants || []).find(v => v.id === l.variant_id)?.title || l.variant_title || l.variant || '' }))
 const itemWords = (items) => items.map(i => `${i.title}${i.variant_title ? ` - ${i.variant_title}` : ''} x${i.quantity}`).join(', ')
 
