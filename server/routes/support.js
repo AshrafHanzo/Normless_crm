@@ -42,9 +42,11 @@ const PAYMENTS = ['Paid', 'Pending', 'Not applicable'];
 // Cancelled: the customer no longer wants it (the AI agent cancels a ticket when they say so).
 const STATUSES = ['Open', 'Closed', 'Cancelled'];
 const FINISHED = `status IN ('Closed','Cancelled')`;
-// A top-priority ticket nobody has started lives in the Top priority tab only; once someone starts
-// it, it moves to In progress like any other.
-const TOP_WAITING = `(priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')`;
+// Top priority is for faster shipping: a delayed dispatch, an angry customer. A ticket nobody has
+// started lives in that tab only. Reships, returns, replacements and refunds are work for the team
+// whatever their priority, so they stay with the open tickets.
+const TEAM_WORK = `('Reship', 'Return & Replacement', 'Return & Refund', 'Refund')`;
+const TOP_WAITING = `(priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress' AND COALESCE(nature, '') NOT IN ${TEAM_WORK})`;
 const PROGRESS = ['Pending', 'In Progress', 'Completed'];
 const ACTIONS = [
     'Return Initiated', 'Replacement Initiated', 'Reshipped', 'Size Updated', 'Address Changed',
@@ -184,7 +186,7 @@ router.get('/tickets', async (req, res) => {
         else if (view === 'pending') where.push(`NOT ${FINISHED} AND COALESCE(progress, 'Pending') <> 'In Progress' AND NOT ${TOP_WAITING}`);
         else if (view === 'in_progress') where.push(`NOT ${FINISHED} AND progress = 'In Progress'`);
         // Top priority is what nobody has started yet: once a ticket is In progress it leaves the tab.
-        else if (view === 'top') where.push(`NOT ${FINISHED} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress'`);
+        else if (view === 'top') where.push(`NOT ${FINISHED} AND ${TOP_WAITING}`);
         // Only open tickets: a closed or cancelled one is in Closed & cancelled, whatever its refund says.
         else if (view === 'refunds') where.push(`NOT ${FINISHED} AND (refund_status = 'proposed' OR ready_at IS NOT NULL)`);
         else if (view === 'courier') where.push(`NOT ${FINISHED} AND courier_status = 'open'`);
@@ -220,7 +222,7 @@ router.get('/tickets', async (req, res) => {
                     COUNT(*) FILTER (WHERE ${FINISHED})::int AS closed,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND ${AGING} > 7)::int AS stale,
                     COUNT(*) FILTER (WHERE raised_on = CURRENT_DATE)::int AS today,
-                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND priority = 'Top' AND COALESCE(progress, 'Pending') <> 'In Progress')::int AS top,
+                    COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND ${TOP_WAITING})::int AS top,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND (refund_status = 'proposed' OR ready_at IS NOT NULL))::int AS refunds,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND assigned_to = $1)::int AS mine,
                     COUNT(*) FILTER (WHERE NOT ${FINISHED} AND NOT ${LATER(1)} AND courier_status = 'open')::int AS courier,
