@@ -287,7 +287,7 @@ async function refund(id, { amount, kind = 'refund', cancel_order = false, note:
         action: cancel_order ? 'Cancelled' : 'Refunded', status: 'Closed', progress: 'Completed', ready_at: null,
         resolved_on: today(),
         ops_note: addNote(fresh, `${today()}: ${cancel_order ? 'Cancelled' : 'Refunded'}${value > 0 ? ` ₹${value} (Razorpay ${refunded.id})` : ''} by ${String(actor || '').split('@')[0]}.`),
-    }, `${what}${value > 0 ? ' It reaches the account in 5 to 7 business days.' : ''}`, actor);
+    }, `${what}${value > 0 ? ` Refund ID: ${refunded.id}. It reaches the account in 5 to 7 business days, and your bank can trace it with this ID.` : ''}`, actor);
     return { refunded: value || 0, refund_id: refunded?.id || null, cancel: cancelled, ticket: after };
 }
 

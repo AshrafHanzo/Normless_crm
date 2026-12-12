@@ -988,7 +988,11 @@ const ACTION_WORDS = {
 
 /** In plain words, what changed on a ticket that the customer would want to hear. Null if nothing. */
 function ticketNews(before, after) {
-    if (after.action && after.action !== before.action && ACTION_WORDS[after.action]) return ACTION_WORDS[after.action];
+    if (after.action && after.action !== before.action && ACTION_WORDS[after.action]) {
+        // A refund carries its reference, so the customer can ask their bank to trace it.
+        const rid = ['Refunded', 'Cancelled'].includes(after.action) && Number(after.refund_amount) > 0 && after.refund_status === 'done' && String(after.refund_id || '').trim();
+        return rid ? `${ACTION_WORDS[after.action]}. Refund ID: ${rid} (the bank can use it to trace the refund)` : ACTION_WORDS[after.action];
+    }
     if (after.status === 'Closed' && before.status !== 'Closed') return 'it has been resolved';
     if (after.progress === 'In Progress' && before.progress !== 'In Progress') return 'our team has started working on it';
     return null;
