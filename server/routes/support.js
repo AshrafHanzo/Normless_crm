@@ -32,7 +32,7 @@ const router = express.Router();
 const SOURCES = ['WhatsApp', 'Email', 'Instagram', 'Phone', 'Other'];
 const NATURES = [
     'Order Edits (Pre-fulfilment)', 'Return & Replacement', 'Return & Refund', 'Refund', 'Cancel & Refund', 'Reship',
-    'Store Pickup', 'Other',
+    'Priority Request', 'Store Pickup', 'Other',
 ];
 const REASONS = [
     'Size Change', 'Address update', 'Initiate Return', 'Initiate Replacement', 'Initiate Refund',

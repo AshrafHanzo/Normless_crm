@@ -73,7 +73,7 @@ const TICKET_REASONS = {
     // No 'Store pickup': collecting in person is paused (high volume); the playbook says so.
     'Return QC': 'Return & Replacement',                 // return reached us: team confirms QC, releases replacement/refund
     'Amount dispute': 'Refund',                          // the customer disputes a refund or payment amount: team checks and replies
-    'Priority order': 'Order Edits (Pre-fulfilment)',    // ship it first: the order shows Priority in Shipping for the next manifest
+    'Priority order': 'Priority Request',                // ship it first: the order shows Priority in Shipping for the next manifest
     'Other': 'Other',
 };
 // Reasons whose ticket also puts the order on hold, so it doesn't ship while the team decides.
@@ -200,6 +200,9 @@ const AFTER_DELIVERY = `- After delivery, returns and exchanges go through our R
   itself so it doesn't ship meanwhile; it can't be cancelled once Delhivery has picked it up.
 - When a customer asks us to hold their order (they are away, or an address is being sorted out), raise
   "Hold order" with why and until when; the order is held by itself.
+- A customer who is upset about a delay and wants their order faster (or is angry that it is late) and has
+  not asked to cancel: raise reason "Priority order" with top_priority true, so the team ships it first
+  in the next manifest. Never file it as a size or address change.
 - Set top_priority on raise_ticket when the customer is very angry, or the delay is on our side and
   they have already waited long, so the team does it first. Always set it when a customer wants to
   cancel or get a refund because their order is late: when stock arrives we ship these first rather
@@ -229,7 +232,7 @@ async function chartUrl(handle) {
 /** After a ticket is raised: top priority, and the hold its reason asks for. Returns what to tell the agent. */
 async function afterTicket(id, ref, reason, num, input) {
     const out = {};
-    if (input.top_priority) {
+    if (input.top_priority || reason === 'Priority order') {
         await db.query(`UPDATE support_tickets SET priority = 'Top' WHERE id = $1`, [id]);
         out.priority = 'top';
     }
