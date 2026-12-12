@@ -221,6 +221,15 @@ export default function TicketDesk({ ticket, onSaved }) {
           Waiting for {d.stage.waiting_for === 'rto' ? 'the RTO parcel' : 'the return pickup'} to reach us; this ticket moves to Approve & refund by itself when it does.</p>}
       </div>
 
+      {d.shiprocket && !['Closed', 'Cancelled'].includes(d.ticket.status) && /reship|replacement|failed shipment/i.test(`${d.ticket.nature} ${d.ticket.reason}`) && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 13, border: '1px solid var(--border)', borderRadius: 8, padding: '8px 12px' }}>
+          <span>Sent through Shiprocket{d.shiprocket.courier ? ` · ${d.shiprocket.courier}` : ''} · AWB <b className="ship-mono">{d.shiprocket.awb}</b></span>
+          <button type="button" className="btn btn-primary btn-sm" disabled={ro || busy}
+            onClick={() => act('shiprocket-shipped', {}, `Close this ticket as shipped and send the customer the Shiprocket tracking for AWB ${d.shiprocket.awb}.`,
+              (r) => `Closed. The customer is told: AWB ${r.awb}.`)}>{busy ? 'Working…' : 'Close and tell the customer'}</button>
+        </div>
+      )}
+
       {d.collect && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 13 }}>
           <span>To collect on delivery: <b>{d.collect.amount == null ? 'not known' : d.collect.amount > 0 ? money(d.collect.amount) : 'nothing (prepaid)'}</b></span>

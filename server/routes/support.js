@@ -648,6 +648,11 @@ router.post('/tickets/:id/desk/qc-passed', canEdit, ownerOnly, async (req, res) 
 router.post('/tickets/:id/desk/drop-replacement', canEdit, ownerOnly, async (req, res) => {
     try { res.json(await withTicket(await desk().dropReplacement(tid(req), req.body?.note, actor(req)))); } catch (err) { deskReply(res, err, 'drop the replacement'); }
 });
+/** POST /tickets/:id/desk/shiprocket-shipped — the reship or replacement went out through Shiprocket: close it and tell the customer. */
+router.post('/tickets/:id/desk/shiprocket-shipped', canEdit, ownerOnly, async (req, res) => {
+    try { res.json(await withTicket(await desk().shippedViaShiprocket(tid(req), actor(req)))); } catch (err) { deskReply(res, err, 'close the ticket'); }
+});
+
 router.post('/tickets/:id/desk/reship', canEdit, ownerOnly, async (req, res) => {
     try { res.json(await withTicket(await desk().reship(tid(req), req.body || {}, actor(req)))); } catch (err) { deskReply(res, err, 'reship'); }
 });

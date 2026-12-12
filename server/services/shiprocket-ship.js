@@ -138,6 +138,7 @@ async function shipOne(num, courier, s, pickup, actor) {
     // Booked: it is Ready for pickup, without waiting for the next sync.
     if (!warning) await db.query(`UPDATE shiprocket_orders SET status = 'PICKUP SCHEDULED' WHERE order_number = $1`, [num]);
     await require('./shiprocket').tellCustomer(num, awb, name);
+    await require('./ticket-desk').shiprocketAwbMade(num, actor);
     return { order: num, awb, courier: name, shipment_id: ids.shipmentId, warning };
 }
 

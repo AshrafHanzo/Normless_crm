@@ -211,6 +211,7 @@ async function state(id, { light = false } = {}) {
     return {
         ticket: { id: t.id, ref: ref(t.ref_no), nature: t.nature, reason: t.reason, status: t.status },
         related, other_orders: others, phone, collect,
+        shiprocket: live?.carrier === 'shiprocket' ? { awb: live.awb, courier: live.courier, url: live.tracking_url, status: live.status } : null,
         order: order && { number: order.order_number, total: money(order.total_price), cancelled: !!order.cancelled_at || !!t.order_cancelled_at, on_hold: order.on_hold, hold_reason: order.hold_reason,
             created: order.created_at, financial_status: order.financial_status, fulfillment_status: order.fulfillment_status, tags: order.tags,
             shopify_url: order.shopify_id ? `https://admin.shopify.com/store/${String(process.env.SHOPIFY_STORE_DOMAIN || '').replace('.myshopify.com', '')}/orders/${String(order.shopify_id).match(/(\d+)$/)?.[1]}` : null,
@@ -604,6 +605,39 @@ async function reship(id, { payment_mode, cod_amount, anyway_reason, lines } = {
     return { awb, warnings: r.warnings, label: r.labels?.[0]?.url || null, ticket: after };
 }
 
+/**
+ * A reship or replacement that went out through Shiprocket (Delhivery wouldn't take the pincode):
+ * the ticket gets that AWB, closes as shipped, and the customer is sent the Shiprocket tracking.
+ * Used by the button on the ticket and by Shiprocket's own AWB hook.
+ */
+async function shippedViaShiprocket(id, actor) {
+    const t = await ticketOf(id);
+    if (['Closed', 'Cancelled'].includes(t.status)) throw fail('This ticket is already closed', 409);
+    const sr = await require('./sr-parcel').srParcel(orderKey(t.order_number));
+    if (!sr?.awb) throw fail('This order has no Shiprocket parcel with an AWB yet', 409);
+    const reship = /reship/i.test(t.nature || '') || /failed shipment/i.test(t.reason || '');
+    const via = `Shiprocket${sr.courier ? ` (${sr.courier})` : ''}`;
+    await note(t, `${reship ? 'Reshipped' : 'Replacement sent'} through ${via}: AWB ${sr.awb}.`, actor);
+    const after = await update(t, {
+        forward_awb: sr.awb, action: reship ? 'Reshipped' : 'Shipped', progress: 'Completed', status: 'Closed', resolved_on: today(), ready_at: null, waiting_for: null,
+        ...(t.replacement_status === 'waiting_qc' ? { replacement_status: 'sent' } : {}), changed_by: actor,
+        ops_note: addNote(t, `${today()}: ${reship ? 'reshipped' : 'replacement sent'} through ${via}, AWB ${sr.awb}.`),
+    }, `We've ${reship ? 'shipped your order' : 'shipped your replacement'} ${t.order_number} again${sr.courier ? ` with ${sr.courier}` : ''}: AWB ${sr.awb}. Track it here: ${sr.tracking_url}`, actor);
+    return { awb: sr.awb, courier: sr.courier || null, tracking_url: sr.tracking_url, ticket: after };
+}
+
+/** When an order's Shiprocket AWB appears: every open reship or replacement ticket on it is sent on. Never throws. */
+async function shiprocketAwbMade(orderNumber, actor = 'system') {
+    const done = [];
+    try {
+        const rows = (await db.query(
+            `SELECT id FROM support_tickets WHERE order_number = $1 AND status NOT IN ('Closed','Cancelled')
+                AND (nature IN ('Reship', 'Return & Replacement')) AND COALESCE(replacement_status, '') <> 'waiting_qc' ORDER BY id`, [orderKey(orderNumber)])).rows;
+        for (const r of rows) { try { await shippedViaShiprocket(r.id, actor); done.push(r.id); } catch (e) { console.error('ticket shiprocket:', e.message); } }
+    } catch (err) { console.error('ticket shiprocket:', err.message); }
+    return done;
+}
+
 /* ── Tracking ───────────────────────────────────────────────────────────────────────────── */
 
 /** The ticket's parcels with their scans, after asking Delhivery for the latest. */
@@ -816,4 +850,4 @@ function start() {
     setInterval(() => stageSweep().catch(e => console.error('ticket stages:', e.message)), STAGE_EVERY_MS);
 }
 
-module.exports = { related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, refundUpi, payoutSweep, arrangeReturn, qcPassed, setCollectable, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };
+module.exports = { shippedViaShiprocket, shiprocketAwbMade, related, setStage, closeDuplicate, COURIER_ISSUES, courierRaise, courierUpdate, state, refund, refundUpi, payoutSweep, arrangeReturn, qcPassed, setCollectable, dropReplacement, reship, track, stageSweep, team, assign, start, rtoReason };

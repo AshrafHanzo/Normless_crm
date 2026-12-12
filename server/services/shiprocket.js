@@ -217,7 +217,7 @@ async function applyStates(entries, actor, { partial = false } = {}) {
                 [num, f.status, f.courier || null, f.awb || null, f.shipmentId]);
             stored++;
             // An AWB seen for the first time: the customer gets the tracking link.
-            if (f.awb && !had?.awb) await tellCustomer(num, f.awb, f.courier);
+            if (f.awb && !had?.awb) { await tellCustomer(num, f.awb, f.courier); await require('./ticket-desk').shiprocketAwbMade(num, actor || 'system'); }
         } else {
             await db.query('DELETE FROM shiprocket_orders WHERE order_number = $1', [num]);
         }
