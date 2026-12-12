@@ -47,8 +47,6 @@ export default function StockAllocation({ canManage, changed, open }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  if (batchId) return <Batch id={batchId} canManage={canManage} changed={changed} open={open} onBack={() => { setBatchId(null); loadBatches() }} />
-
   const sizesOf = (product) => products.find(p => p.product === product)?.sizes || []
   const setLine = (i, patch) => { setLines(ls => ls.map((l, j) => (j === i ? { ...l, ...patch } : l))); setPreview(null) }
   // One line per size people are waiting for, keeping any quantity already typed.
@@ -123,6 +121,9 @@ export default function StockAllocation({ canManage, changed, open }) {
     setPreview(null); setLines([{ product: '', size: '', qty: '' }])
     setBatchId(r.id)
   }
+
+  // After every hook above: returning earlier changes how many hooks run and crashes the page.
+  if (batchId) return <Batch id={batchId} canManage={canManage} changed={changed} open={open} onBack={() => { setBatchId(null); loadBatches() }} />
 
   return (
     <>
