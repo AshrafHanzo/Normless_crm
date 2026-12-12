@@ -15,6 +15,7 @@ import SortTh from '../components/SortTh'
 import Pagination from '../components/Pagination'
 import { cleanMobile, mobileError, mobileInputProps } from '../utils/phone'
 import ManualShipDrawer from './shipping/ManualShipDrawer'
+import { confirmWallet, openLabels } from './shipping/common'
 import { BUCKET_BADGE } from './shipping/common'
 
 const pad = (n) => String(n).padStart(2, '0')
@@ -329,6 +330,26 @@ function OrderDrawer({ target, meta, influencers, products, productsError, onClo
   const parcel = shipStatus?.[String(dispatch.awb || '').trim()]
   // The shipment is created and saved on the order by the server; mirror it here so the drawer
   // doesn't think it has unsaved changes.
+  const [shipping, setShipping] = useState(false)
+  /** One click: make the shipment from what is on the form. If something is missing, say what. */
+  const quickShip = async () => {
+    const wallet = await confirmWallet(apiFetch, toast, { parcels: [{ pin: (String(form.address || '').match(/\b[1-9]\d{5}\b/) || [])[0] || '', weight_g: undefined }] },
+      'The label is made right away and the order is marked dispatched.')
+    if (!wallet) return
+    setShipping(true)
+    const r = await apiFetch(`/api/marketing/orders/${target.id}/ship`, { method: 'POST', body: JSON.stringify({
+      name: form.name, phone: form.contact_number, address: form.address, items: form.items, shopify_order_number: dispatch.shopify_order_number }) })
+    setShipping(false)
+    if (!r || r.error) {
+      toast.error(r?.error || 'Could not make the shipment')
+      if (r?.open_form) setShipOpen(true)
+      return
+    }
+    shipped(r)
+    toast.success(`AWB ${r.awb} created`)
+    for (const w of r.warnings || []) toast.warning(w)
+    if (r.label_url) openLabels(apiFetch, toast, { awbs: [r.awb] })
+  }
   const shipped = (r) => {
     const next = { ...dispatch, shipping_partner: 'Delhivery', awb: r.awb, tracking_link: r.tracking_url,
       status: ['Pending Approval', 'Dispatch Pending'].includes(dispatch.status) ? 'Dispatched' : dispatch.status }
@@ -509,8 +530,9 @@ function OrderDrawer({ target, meta, influencers, products, productsError, onClo
               )}
               {canShip && !isNew && !dispatch.awb && dispatch.status !== 'Cancelled' && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => setShipOpen(true)}><Icon name="truck" size={14} /> Create Delhivery shipment</button>
-                  <span className="img-upload-hint" style={{ margin: 0 }}>Gets the AWB and label, and marks the order dispatched.</span>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={shipping} onClick={quickShip}><Icon name="truck" size={14} /> {shipping ? 'Creating…' : 'Create Delhivery shipment'}</button>
+                  <button type="button" className="btn btn-link btn-sm" onClick={() => setShipOpen(true)}>Edit details first</button>
+                  <span className="img-upload-hint" style={{ margin: 0 }}>Uses the details above (₹500 declared a piece). Gets the AWB and label and marks the order dispatched.</span>
                 </div>
               )}
               {shipOpen && (

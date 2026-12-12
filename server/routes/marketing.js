@@ -628,6 +628,62 @@ router.post('/orders/:id/dispatch', async (req, res) => {
   }
 });
 
+/**
+ * POST /api/marketing/orders/:id/ship — one click: a Delhivery shipment from the details on the
+ * order form (the body carries them, so edits not yet saved are used). City and state come from
+ * Delhivery's pincode list; the declared value is DECLARED_PER_PIECE a piece, as these are gifts.
+ * Sending a fuller form (the drawer) is the way out when something here can't be worked out.
+ */
+const DECLARED_PER_PIECE = 500;
+router.post('/orders/:id/ship', async (req, res) => {
+  try {
+    if (!(await canDispatch(req)) && !(await hasPermission(req, 'can_manage_shipping'))) {
+      return res.status(403).json({ error: 'You need dispatch or shipping access to make a shipment' });
+    }
+    const cur = (await db.query('SELECT id, status, awb FROM marketing_orders WHERE id = $1', [req.params.id])).rows[0];
+    if (!cur) return res.status(404).json({ error: 'Order not found' });
+    if (cur.status === AWAITING_APPROVAL) return res.status(409).json({ error: 'This order has not been approved yet' });
+    if (cur.status === 'Cancelled') return res.status(409).json({ error: 'This order is cancelled' });
+    if (trim(cur.awb)) return res.status(409).json({ error: `It already has AWB ${cur.awb}` });
+
+    const b = req.body || {};
+    const address = trim(b.address);
+    const pincode = (address.match(/\b[1-9]\d{5}\b/) || [])[0] || '';
+    const items = (Array.isArray(b.items) ? b.items : []).filter(i => trim(i?.product));
+    const qty = items.reduce((n, i) => n + (Number(i.qty) || 1), 0) || 1;
+    const missing = [];
+    if (!trim(b.name)) missing.push('name');
+    if (!/^[6-9]\d{9}$/.test(String(b.phone || '').replace(/\D/g, '').slice(-10))) missing.push('a valid mobile number');
+    if (address.length < 8) missing.push('address');
+    if (!pincode) missing.push('a 6-digit pincode in the address');
+    if (!items.length) missing.push('the products');
+    if (missing.length) return res.status(400).json({ error: `Add ${missing.join(', ')} to the order, then try again`, open_form: true });
+
+    const dlv = require('../services/delhivery');
+    let pin;
+    try { pin = await dlv.pincode(pincode); } catch (e) { return res.status(502).json({ error: `Couldn't check the pincode with Delhivery (${e.message})` }); }
+    if (!pin?.serviceable) return res.status(400).json({ error: `Delhivery doesn't deliver to ${pincode}`, open_form: true });
+    // The city is usually the last word group before the pincode; Delhivery's district is the fallback.
+    const before = address.slice(0, address.indexOf(pincode)).replace(/[,\s-]+$/, '');
+    const guess = trim(before.split(/[,\n]/).pop()).replace(/\b(india)\b/i, '').trim();
+    const city = (guess && guess.length <= 40 && !/\d/.test(guess) ? guess : '') || pin.district || '';
+
+    const made = await require('../services/shipping').createManual({
+      name: b.name, phone: b.phone, address, city, state: pin.state || '', pincode,
+      products: items.map(i => `${i.product}${i.variant ? ` - ${i.variant}` : ''}${Number(i.qty) > 1 ? ` x${i.qty}` : ''}`).join(', '),
+      quantity: qty, value: DECLARED_PER_PIECE * qty, payment_mode: 'Prepaid',
+      order_number: trim(b.shopify_order_number), source_ref: `marketing:${cur.id}`,
+    }, { actor: req.user?.username || null });
+
+    const row = (await db.query(`SELECT ${ORDER_COLUMNS} FROM marketing_orders WHERE id = $1`, [cur.id])).rows[0];
+    const stock = row ? await applyStock(row) : null;
+    res.json({ success: true, awb: made.awb, tracking_url: made.tracking_url, label_url: made.label_url, warnings: made.warnings, order: row ? hydrateOrder(row) : null, inventory: stock });
+  } catch (err) {
+    console.error('Error making the marketing shipment:', err.message);
+    res.status(err.status || 500).json({ error: err.message || 'Could not make the shipment' });
+  }
+});
+
 // DELETE /api/marketing/orders/:id
 router.delete('/orders/:id', async (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Only the account owner can do this' });
