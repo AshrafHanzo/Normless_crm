@@ -233,8 +233,8 @@ export default function TicketDesk({ ticket, onSaved }) {
                   <button type="button" className="btn btn-primary btn-sm" disabled={ro || collect === '' || Number(collect) < 0}
                     onClick={async () => {
                       await act('collectable', { amount: Number(collect) },
-                        `${Number(collect) > 0 ? `The courier will collect ${money(Number(collect))} for ${num}` : `Nothing will be collected for ${num}`}${d.collect.awb ? ` (AWB ${d.collect.awb})` : ', once the AWB is made'}. Shopify's balance is not changed.`,
-                        (r) => `Amount to collect is now ${money(r.amount)}.`)
+                        `${Number(collect) > 0 ? `The courier will collect ${money(Number(collect))} for ${num}` : `Nothing will be collected for ${num}`}${d.collect.awb ? ` (AWB ${d.collect.awb})` : ', once the AWB is made'}. Shopify's balance is not changed. The customer is sent a message with the new amount.`,
+                        (r) => `Amount to collect is now ${money(r.amount)}.${r.told ? ' The customer is told.' : ''}`)
                       setCollect(null)
                     }}>{busy ? 'Saving…' : 'Save'}</button>
                   <button type="button" className="mini-btn" disabled={busy} onClick={() => setCollect(null)}>Cancel</button>

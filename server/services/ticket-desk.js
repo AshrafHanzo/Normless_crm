@@ -533,7 +533,17 @@ async function setCollectable(id, { amount, note: why = '' } = {}, actor) {
     const r = await require('./shipping').setCollectable(t.order_number, amount, actor);
     const was = r.before === null ? '' : ` (was ₹${r.before})`;
     await note(t, `Amount to collect on ${r.order} changed to ₹${r.amount}${was}${r.awb ? ` on AWB ${r.awb}` : ', used when the AWB is made'}${clean(why) ? `: ${clean(why)}` : ''}.${r.warnings.length ? ` ${r.warnings.join(' ')}` : ''}`, actor);
-    return { ...r, ticket: { id: t.id } };
+    // The customer is told what the courier will now ask for, so the amount at the door is no surprise.
+    let told = false;
+    if (Number(r.before) !== Number(r.amount)) {
+        const amt = Number(r.amount) || 0;
+        const msg = amt > 0
+            ? `The amount to pay on delivery for your order ${t.order_number} has been updated to ₹${amt}${r.before !== null ? ` (it was ₹${r.before})` : ''}. Please keep this amount ready for the delivery partner.`
+            : `Nothing is to be paid on delivery for your order ${t.order_number} now; the delivery partner will not collect any amount.`;
+        try { await update(t, { changed_by: actor }, msg); told = true; } catch (e) { console.error('collectable notice:', e.message); }
+        if (told) await note(t, `Customer told the amount to collect is ${amt > 0 ? `₹${amt}` : 'nothing'}.`, actor);
+    }
+    return { ...r, told, ticket: { id: t.id } };
 }
 
 async function dropReplacement(id, why, actor) {
