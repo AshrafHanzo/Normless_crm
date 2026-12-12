@@ -234,13 +234,16 @@ router.get('/tickets', async (req, res) => {
     }
 });
 
-/** The sidebar badge: tickets nobody has closed. */
+/** The sidebar badge: tickets nobody has started. Top priority and in-progress ones have their own tabs. */
 router.get('/open-count', async (req, res) => {
     try {
         const r = await db.query(
             `SELECT COUNT(*)::int AS open,
                     COUNT(*) FILTER (WHERE ${AGING} > 7)::int AS stale
-               FROM support_tickets WHERE NOT ${FINISHED}`);
+               FROM support_tickets
+              WHERE NOT ${FINISHED} AND NOT ${LATER(1)}
+                AND COALESCE(progress, 'Pending') <> 'In Progress'
+                AND priority IS DISTINCT FROM 'Top' AND reason IS DISTINCT FROM 'Priority order'`);
         res.json({ open: r.rows[0].open, stale: r.rows[0].stale });
     } catch (err) {
         console.error('support open-count error:', err);
